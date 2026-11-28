@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-gatecore — 自研 VPN Gate 家宽出口核心 v1（纯 Python 标准库，零依赖）
+gatecore — 自研 VPN Gate 家宽出口核心 v5.4.1（纯 Python 标准库，零依赖）
 
 功能：拉取 VPN Gate 公开节点列表 → 探测/排序（历史数据加权）→ OpenVPN 隧道管理
      → 本地混合网关（SOCKS5 + HTTP，同口，出站绑定 tun 设备）
@@ -25,9 +25,10 @@ API_URLS = [
     "https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@latest/data/vpngate.csv",
     "https://fastly.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@latest/data/vpngate.csv",
     # v5.4 自建镜像（2026-11-28）：本机每小时抓官方 CSV，file:// 本地文件，
-    # 替代第三方镜像依赖；文件不存在或校验失败时 _fetch_one 抛异常，fetch_nodes
-    # 容忍单个源失败，不影响其余 4 个源与旧池。
-    "file:///opt/gatecore/mirror/vpngate.csv",
+    # 替代第三方镜像依赖；路径可用环境变量 GATECORE_MIRROR_FILE 覆盖，默认
+    # /opt/gatecore/mirror/vpngate.csv；文件不存在或校验失败时 _fetch_one 抛异常，
+    # fetch_nodes 容忍单个源失败，不影响其余 4 个源与旧池。
+    "file://" + os.environ.get("GATECORE_MIRROR_FILE", "/opt/gatecore/mirror/vpngate.csv"),
 ]
 POOL_TTL = 172800   # 累积池：保留最后在线 48 小时内的节点
 # --- E2 调低（2026-11-27，用户要求：E2 只有 1/8 核 CPU、1 GB 内存，

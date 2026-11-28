@@ -2,14 +2,16 @@
 
 基于 [VPN Gate](https://www.vpngate.net/) 公开节点的**家宽出口核心**：自动拉取节点列表、区分家宽/机房、按质量排序，经 OpenVPN 建立隧道，再以本地 SOCKS5 / HTTP 网关把流量灌出去——出口 IP 就是志愿者家里的宽带 IP。
 
-**纯 Python 标准库、零第三方依赖、单文件实现、全源码可审计。**
+**纯 Python 标准库、零第三方依赖、全源码可审计。**
 
-同类工具的核心多以闭源二进制分发，行为不可审计。gatecore 是为「可审计」而写的开源替代：不到一千行 Python，任何人都可以逐行检查它做了什么、没做什么。
+> 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork），在上游基础上增加了双隧道零间隙切换、可达轮探、自建节点镜像等功能，面向中文用户维护。原始作者与 MIT 许可见下方 License。
+
+同类工具的核心多以闭源二进制分发，行为不可审计。gatecore 是为「可审计」而写的开源替代：约两千行 Python，任何人都可以逐行检查它做了什么、没做什么。
 
 ## 一行部署
 
 ```bash
-git clone https://github.com/Geokkk/gatecore.git && cd gatecore && sudo bash deploy.sh
+git clone https://github.com/lizqiang272750/gatecore.git && cd gatecore && sudo bash deploy.sh
 ```
 
 回车式向导四步走完（选入口 → Argo 备用入口 → 域名证书 → 面板挂域名），最后依次打印客户端链接与面板网址。装完 SSH 登录输入 `gk` 打开交互面板。细节见下方「快速开始」。第一次装、想照着一步一步来的，看 [新手部署教程](docs/tutorial.html)（从准备、放行防火墙到手机导入与验收的完整八步，下载后用浏览器打开）。
@@ -25,7 +27,7 @@ git clone https://github.com/Geokkk/gatecore.git && cd gatecore && sudo bash dep
   Web 面板（仅回环 + 秘密路径 + Basic 认证）：选国家、看归属、一键切换
 ```
 
-- **节点供给**：多源抓取（官方 API 双路径 + 第三方镜像双 CDN）并入 48 小时累积池——官方每次只返回全部志愿者的一小部分子集，多源、跨时并集才凑得齐；48 小时未再出现的节点淘汰，全部源失败时沿用旧池。
+- **节点供给**：多源抓取（官方 API 双路径 + 第三方镜像双 CDN + 自建镜像）并入 48 小时累积池——官方每次只返回全部志愿者的一小部分子集，多源、跨时并集才凑得齐；48 小时未再出现的节点淘汰，全部源失败时沿用旧池。自建镜像由 `fetch-mirror.py` 每小时从官方抓取并校验后写入本地，再以 `file://` 接入（路径可用环境变量 `GATECORE_MIRROR_FILE` 覆盖，默认 `/opt/gatecore/mirror/vpngate.csv`）。
 - **家宽分类**：多信号判定（主机名/运营者字段 + ISP/组织关键词），把真正的住宅节点与项目方/机房节点分开，面板有徽标与「只看家宽」筛选。
 - **排序**：综合 API 评分、速度、历史连接成功率、经隧道实测时延（EWMA 平滑）、UDP 加成；连接前有并发预探测，死节点直接跳过、不计惩罚。
 - **网关**：SOCKS5（含 UDP ASSOCIATE）+ HTTP 混合网关，出站 socket 绑定 tun 设备，物理上不可能绕过隧道；DNS 只走隧道内解析器，失败即报错、绝不回退系统解析（fail-closed）。
@@ -36,12 +38,22 @@ git clone https://github.com/Geokkk/gatecore.git && cd gatecore && sudo bash dep
 - **出口实测**：面板状态区显示当前出口的实测速度与网页延时——网页延时随每轮健康检查计时，实测速度每 10 分钟经隧道下载 1 MB 测试文件测得（`gatecore.py speedtest` 可随时手动测一次）。
 - **可达轮探**：后台每分钟并行轻探一批节点（1200 个的池约 25 分钟轮完一遍），面板在节点行以圆点标注可达 / 不可达 / 未知（tls-auth 节点裸探不了），并提供「只看可达」筛选，不用再逐个手点试错；连接前的预探测照旧兜底。
 
+## 本仓库与上游的区别（v5.2–v5.4）
+
+- **v5.2**：节点池上限 800 → 1200；修复 save_json 并发竞态；新增后台可达轮探（面板圆点标注 +「只看可达」筛选）；双隧道路由修复。
+- **v5.3**：修复「选国家连错节点」——试连顺序改为本国收藏 → 本国候选 → 他国收藏兜底。
+- **v5.4**：自建 VPN Gate 镜像作为第 5 个节点源（`fetch-mirror.py` 每小时抓官方 CSV 到本地，`file://` 接入），替代第三方镜像依赖。
+- **v5.4.1**：仓库整理——修正 README（克隆地址、节点源数量、行数说法）；自建镜像路径改为环境变量 `GATECORE_MIRROR_FILE` 可配置；新增 CI 与 CHANGELOG。
+- 另有面向低配服务器的调低：轮探 5 分钟一轮、每批 24 个（上游为 60 秒 / 48 个），避免小内存机器被探死。
+
+详情见 [CHANGELOG.md](CHANGELOG.md)。
+
 ## 快速开始
 
 要求：Linux（需要 `/dev/net/tun`）、Python 3.9+、OpenVPN、以 root 运行（创建 tun 设备所需）。
 
 ```bash
-git clone https://github.com/Geokkk/gatecore.git
+git clone https://github.com/lizqiang272750/gatecore.git
 cd gatecore
 sudo python3 gatecore.py serve
 ```
@@ -166,4 +178,4 @@ MIT
 
 ## English summary
 
-gatecore is a single-file, zero-dependency, fully auditable residential-egress core built on the public [VPN Gate](https://www.vpngate.net/) relay network. It fetches and classifies relay nodes (residential vs datacenter, multi-signal), ranks them by connection history and measured through-tunnel latency, brings up an OpenVPN tunnel, and exposes an authenticated SOCKS5 (TCP + UDP) / HTTP gateway bound to the tunnel device with fail-closed DNS. A loopback web panel (secret path + Basic auth) offers country filtering, one-click switching, four run modes, and a notify-only country watch that never auto-connects. Written as an open-source alternative to closed-binary cores of the same kind. MIT licensed.
+This is a maintained fork of Geokkk/gatecore: a zero-dependency, fully auditable residential-egress core built on the public [VPN Gate](https://www.vpngate.net/) relay network. It fetches and classifies relay nodes (residential vs datacenter, multi-signal), ranks them by connection history and measured through-tunnel latency, brings up an OpenVPN tunnel, and exposes an authenticated SOCKS5 (TCP + UDP) / HTTP gateway bound to the tunnel device with fail-closed DNS. A loopback web panel (secret path + Basic auth) offers country filtering, one-click switching, four run modes, and a notify-only country watch that never auto-connects. This fork adds make-before-break dual tunnels, a background reachability sweep, and a self-hosted node-list mirror as a fifth pool source. MIT licensed.

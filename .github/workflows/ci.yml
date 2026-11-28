@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile all Python files
+        run: python3 -m py_compile gatecore.py fetch-mirror.py test_udp.py test_country_fix.py test_switch-v5.2.py test_v52_direct.py test_probe_e2.py
+      - name: Run test suite (157 assertions)
+        run: |
+          python3 test_country_fix.py
+          python3 test_switch-v5.2.py
+          python3 test_v52_direct.py
+          python3 test_probe_e2.py
