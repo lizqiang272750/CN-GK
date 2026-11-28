@@ -24,10 +24,28 @@ API_URLS = [
     # 全部志愿者的一小部分子集，各快照差异很大，多源并集能显著扩大节点池。
     "https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@latest/data/vpngate.csv",
     "https://fastly.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@latest/data/vpngate.csv",
+    # v5.4 自建镜像（2026-11-28）：本机每小时抓官方 CSV，file:// 本地文件，
+    # 替代第三方镜像依赖；文件不存在或校验失败时 _fetch_one 抛异常，fetch_nodes
+    # 容忍单个源失败，不影响其余 4 个源与旧池。
+    "file:///opt/gatecore/mirror/vpngate.csv",
 ]
 POOL_TTL = 172800   # 累积池：保留最后在线 48 小时内的节点
-POOL_MAX = 1200     # 累积池上限，超出丢最久未见的（1200 约 16 MB 池文件，小机内存可承受）
+# --- E2 调低（2026-11-27，用户要求：E2 只有 1/8 核 CPU、1 GB 内存，
+#     当天已因资源耗尽宕机两次，任何新增后台任务都必须在 E2 承受范围内，
+#     宁可少功能也不可再卡死。上游默认值：轮探每 60 秒、每批 48 个、池上限 1200）---
+POOL_MAX = 1200     # 累积池上限，超出丢最久未见的（跟上游 1200；用户定：池子扩大是本次更新的主要点，不压）
+PROBE_INTERVAL_SEC = 300  # 可达轮探间隔秒（上游 60；E2 改 5 分钟一轮，线程 churn 约降 10 倍）
+PROBE_BATCH = 24    # 每轮轮探节点数（上游 48；E2 改 24）
 TUN_DEV = os.environ.get("GATECORE_TUN", "geotun0")
+# v5 双隧道：主/备 tun 设备与策略路由（fwmark + ip rule/路由表）。
+# 主标记 0x1 走“当前活动表”：两条 ip rule（0x1→100 优先 100，0x1→101 优先 101）
+# 常驻，翻转只删/加其中一条（单条 netlink 操作，原子）；0x2/0x3 是固定指向
+# 表 100/101 的验证标记，供备用隧道出口验证用（不扰动主路由）。两张表平时
+# 默认都是 blackhole——无隧道时标记流量直接丢掉，绝不漏到直连（fail-closed）。
+TUN_DEV_A = TUN_DEV
+TUN_DEV_B = os.environ.get("GATECORE_TUN2", "geotun1")
+TABLE_A, TABLE_B = 100, 101
+FW_MARK_MAIN, FW_MARK_A, FW_MARK_B = 0x1, 0x2, 0x3
 EXIT_CHECK_URL = "http://ip-api.com/json/?fields=status,query,country,countryCode,isp,org"
 
 def p(*names): return os.path.join(DATA, *names)
@@ -83,7 +101,9 @@ def get_state():
     return load_json(p("state.json"), {"mode": "manual", "cc": "", "current": None,
                                        "fail_count": 0, "events": [],
                                        "watch": [], "watch_interval": 900, "watch_hits": [],
-                                       "favorites": [], "fav_status": {}})
+                                       "favorites": [], "fav_status": {},
+                                       "dual": {"available": False, "active_dev": None, "standby_dev": None},
+                                       "standby": None})
 def set_state(st): save_json(p("state.json"), st)
 
 def add_event(msg):
@@ -92,6 +112,22 @@ def add_event(msg):
     st["events"] = st["events"][-50:]
     set_state(st)
     print("[event]", msg, flush=True)
+
+def set_switch(node, status, msg):
+    """写切换状态（面板顶部横幅用）：status=connecting/success/failed/refused。"""
+    st = get_state()
+    st["switch"] = {"target": node.get("ip", ""), "cc": node.get("cc", ""),
+                    "status": status, "msg": msg, "t": time.strftime("%H:%M:%S"),
+                    "ts": time.time()}
+    set_state(st)
+
+def switch_busy():
+    """是否有切换正在进行（15 秒内）——防重复点切换，与横幅 15 秒超时一致。"""
+    sw = get_state().get("switch") or {}
+    try:
+        return sw.get("status") == "connecting" and (time.time() - float(sw.get("ts", 0))) < 15
+    except Exception:
+        return False
 
 # ---------------------------------------------------------------- node list
 def _fetch_one(url):
@@ -335,29 +371,128 @@ def probe_node(n, timeout=3.0):
         return (False, None, "udp-empty")
     except Exception as ex: return (False, None, "udp:%s" % type(ex).__name__)
 
-# ---------------------------------------------------------------- openvpn manager
-class Tunnel:
+# ---------------------------------------------------------------- policy routing (v5 双隧道)
+# 策略路由抽象：网关出站 socket 打 fwmark，ip rule 把标记流量指到活动表。
+# 翻转 = 删/加一条 ip rule（单条 netlink 操作，原子）；两张表默认 blackhole，
+# 无隧道时标记流量直接丢掉，绝不漏到主表直连（fail-closed）。
+# 设计取舍（简报未定之处）：简报建议“每 tun 一张表、切换改 ip rule”，本实现
+# 正是如此——但为 fail-closed 又常驻了两条 0x1 规则（100 优先 100，101 优先
+# 101），翻转只删/加其中一条；且两张表始终有决议（真实路由或 blackhole），
+# 标记流量永远不会落到主表。比“单表 + ip route replace”多一张表，但与简报
+# 结构一致，且翻转与验证标记（0x2/0x3）共用同一套表。
+import shutil
+
+def _dev_table(dev):
+    return TABLE_A if dev == TUN_DEV_A else TABLE_B
+
+def _dev_mark(dev):
+    return FW_MARK_A if dev == TUN_DEV_A else FW_MARK_B
+
+class Router:
+    """封装 ip rule/route 操作；所有方法失败返回 False，绝不抛异常。"""
     def __init__(self):
-        self.proc = None; self.lock = threading.Lock()
+        self.available = False
+    def _run(self, args, timeout=5):
+        try:
+            r = subprocess.run(["ip"] + args, capture_output=True, text=True, timeout=timeout)
+            return r.returncode == 0, (r.stdout + r.stderr).strip()
+        except FileNotFoundError:
+            return False, "ip 命令不存在"
+        except Exception as ex:
+            return False, str(ex)
+    def _rule_exists(self, mark, table):
+        ok, out = self._run(["rule", "show"])
+        if not ok: return False
+        for line in out.splitlines():
+            if ("fwmark 0x%x" % mark) in line and ("lookup %d" % table) in line:
+                return True
+        return False
+    def _rule_add(self, mark, table, prio):
+        ok, msg = self._run(["rule", "add", "fwmark", "0x%x" % mark, "lookup", str(table), "priority", str(prio)])
+        # 已存在也算成功（setup 幂等，重启后重复执行不报错）
+        return ok or "exists" in msg.lower() or "RTNETLINK answers: File exists" in msg
+    def _rule_del(self, mark, table):
+        ok, msg = self._run(["rule", "del", "fwmark", "0x%x" % mark, "lookup", str(table)])
+        # 本来就没有也算成功（目标状态就是“没有这条规则”）
+        return ok or "No such file or directory" in msg or "does not exist" in msg.lower()
+    def setup(self):
+        """建好全部规则与 blackhole 基线。成功返回 True，否则 False（调用方回落单隧道）。"""
+        if shutil.which("ip") is None:
+            print("[router] ip 命令不存在，双隧道不可用", flush=True); return False
+        ok = True
+        # 验证标记固定规则（常驻）：0x2→100，0x3→101
+        ok &= self._rule_add(FW_MARK_A, TABLE_A, 90)
+        ok &= self._rule_add(FW_MARK_B, TABLE_B, 91)
+        # 主标记规则（常驻两条，翻转只动其中一条）
+        ok &= self._rule_add(FW_MARK_MAIN, TABLE_A, 100)
+        ok &= self._rule_add(FW_MARK_MAIN, TABLE_B, 101)
+        # 两张表默认 blackhole（fail-closed 基线）
+        ok &= self.clear_route(TUN_DEV_A)
+        ok &= self.clear_route(TUN_DEV_B)
+        self.available = bool(ok)
+        if not ok:
+            print("[router] 策略路由初始化失败，双隧道不可用", flush=True)
+        return self.available
+    def activate(self, dev):
+        """原子翻转主标记路由到 dev 的表。成功返回 True。"""
+        table = _dev_table(dev)
+        if table == TABLE_A:
+            if not self._rule_add(FW_MARK_MAIN, TABLE_A, 100): return False
+        else:
+            if not self._rule_del(FW_MARK_MAIN, TABLE_A): return False
+        return self._rule_exists(FW_MARK_MAIN, table)
+    def set_route(self, dev):
+        """把 dev 的表默认路由指向该 tun 设备（隧道起来后调用）。"""
+        ok, _ = self._run(["route", "replace", "default", "dev", dev, "table", str(_dev_table(dev))])
+        return ok
+    def clear_route(self, dev):
+        """把 dev 的表默认路由设为 blackhole（隧道断开后调用，fail-closed）。"""
+        ok, _ = self._run(["route", "replace", "blackhole", "default", "table", str(_dev_table(dev))])
+        return ok
+    def route_ok(self, dev):
+        """dev 的表里是否有一条非 blackhole 的默认路由经 dev（fail-closed 检查用）。"""
+        ok, out = self._run(["route", "show", "table", str(_dev_table(dev))])
+        if not ok: return False
+        for line in out.splitlines():
+            s = line.strip()
+            if s.startswith("default") and ("dev %s" % dev) in s and "blackhole" not in s:
+                return True
+        return False
+
+ROUTER = Router()
+
+# ---------------------------------------------------------------- openvpn manager
+class TunnelSlot:
+    """一条 tun 设备上的单个 OpenVPN 实例。start 返回 (ok, reason)：
+    reason=ok 成功；dev = tun 设备始终没起来（设备/基础设施问题）；
+    node = 设备起来了但隧道始终没完成（节点连不上 / 被拒）——区分这两者，
+    是为了让双隧道在设备不可用时回落单隧道，而不是把节点问题误判成设备问题。"""
+    def __init__(self, dev, cfg_name="current.ovpn", log_name="openvpn.log", pid_name="openvpn.pid"):
+        self.dev = dev; self.table = _dev_table(dev); self.mark = _dev_mark(dev)
+        self.cfg_name = cfg_name; self.log_name = log_name; self.pid_name = pid_name
+        self.proc = None; self.node = None
+    def is_up(self):
+        return bool(self.proc and self.proc.poll() is None
+                    and os.path.exists("/sys/class/net/" + self.dev))
     def stop(self):
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
             try: self.proc.wait(timeout=8)
             except Exception:
                 self.proc.kill()
-        self.proc = None
+        self.proc = None; self.node = None
         # 跨进程兜底：CLI 与守护进程是两个进程，self.proc 够不着对方拉起的 openvpn，
         # 而对端死后 openvpn 会软重启死循环、一直占着 tun 设备，后续连接全灭。
         # pid 文件实测为空、不可靠；按命令行特征（本核心专属的 config 路径）扫杀才稳，
         # 其它 OpenVPN 实例用的是别的 config 路径，不会误伤。
         try:
-            pat = "openvpn --config " + p("current.ovpn")
+            pat = "openvpn --config " + p(self.cfg_name)
             out = subprocess.run(["pgrep", "-f", pat], capture_output=True, text=True, timeout=5).stdout.split()
             for pid_s in out:
                 try: os.kill(int(pid_s), signal.SIGTERM)
                 except Exception: pass
             for _ in range(16):
-                if not os.path.exists("/sys/class/net/" + TUN_DEV): break
+                if not os.path.exists("/sys/class/net/" + self.dev): break
                 time.sleep(0.5)
             out = subprocess.run(["pgrep", "-f", pat], capture_output=True, text=True, timeout=5).stdout.split()
             for pid_s in out:
@@ -365,7 +500,7 @@ class Tunnel:
                 except Exception: pass
         except Exception: pass
         for _ in range(10):
-            if not os.path.exists("/sys/class/net/" + TUN_DEV): break
+            if not os.path.exists("/sys/class/net/" + self.dev): break
             time.sleep(0.5)
     def start(self, n, timeout=20):
         self.stop()
@@ -375,32 +510,158 @@ class Tunnel:
             s = line.strip()
             if s.startswith(("dev ", "dev-type", "redirect-gateway", "route ", "dhcp-option")): continue
             lines.append(line)
-        lines += ["dev " + TUN_DEV, "dev-type tun", "route-nopull",
+        lines += ["dev " + self.dev, "dev-type tun", "route-nopull",
                   "auth-nocache", "server-poll-timeout 10", "connect-timeout 10",
                   "connect-retry 1 2", "mssfix 1360", "verb 3"]
-        cfg_path = p("current.ovpn")
+        cfg_path = p(self.cfg_name)
         with open(cfg_path, "w", encoding="utf-8") as f: f.write("\n".join(lines) + "\n")
         os.chmod(cfg_path, 0o600)
-        log = open(p("openvpn.log"), "wb")  # 每轮截断：否则上一轮的 Completed 标记会让就绪判断假阳性
+        log = open(p(self.log_name), "wb")  # 每轮截断：否则上一轮的 Completed 标记会让就绪判断假阳性
         self.proc = subprocess.Popen(
-            ["openvpn", "--config", cfg_path, "--writepid", p("openvpn.pid")],
+            ["openvpn", "--config", cfg_path, "--writepid", p(self.pid_name)],
             stdout=log, stderr=log)
+        self.node = n
         t0 = time.time()
         while time.time() - t0 < timeout:
-            if self.proc.poll() is not None: return False
+            if self.proc.poll() is not None:
+                return (False, "dev" if not os.path.exists("/sys/class/net/" + self.dev) else "node")
             try:
-                with open(p("openvpn.log"), "rb") as f:
+                with open(p(self.log_name), "rb") as f:
                     ready = b"Initialization Sequence Completed" in f.read()
-                if ready and os.path.exists("/sys/class/net/" + TUN_DEV): return True
+                if ready and os.path.exists("/sys/class/net/" + self.dev): return (True, "ok")
             except Exception: pass
             time.sleep(0.7)
-        return False
+        return (False, "dev" if not os.path.exists("/sys/class/net/" + self.dev) else "node")
 
-TUNNEL = Tunnel()
+class DualTunnel:
+    """双隧道管理器：两个 TunnelSlot（geotun0/geotun1）+ 策略路由。
+    同一时间只有一条承载流量（active）；另一条空闲，切换时先在空闲槽上
+    建新隧道、验出口，验过才原子翻转路由、再停旧槽——先连后断，零间隙。
+    dual_available=False 时退化为 v4 单隧道行为（start/stop 语义与旧 Tunnel 一致）。"""
+    def __init__(self, router=None):
+        self.slot_a = TunnelSlot(TUN_DEV_A)
+        self.slot_b = TunnelSlot(TUN_DEV_B, "current2.ovpn", "openvpn2.log", "openvpn2.pid")
+        self.lock = threading.Lock()
+        self.active = None
+        self.dual_available = False
+        self.router = router if router is not None else ROUTER
+    @property
+    def is_dual(self):
+        return bool(self.dual_available)
+    def active_slot(self):
+        return self.active
+    def idle_slot(self):
+        if self.active is self.slot_a: return self.slot_b
+        if self.active is self.slot_b: return self.slot_a
+        return self.slot_a
+    def setup_dual(self):
+        """serve 启动时调用：初始化策略路由，写 state['dual']。失败则回落单隧道。"""
+        ok = self.router.setup()
+        self.dual_available = bool(ok)
+        try:
+            st = get_state()
+            st["dual"] = {"available": self.dual_available,
+                          "active_dev": self.active.dev if self.active else None,
+                          "standby_dev": self.idle_slot().dev if self.active else None}
+            set_state(st)
+        except Exception: pass
+        if not ok:
+            add_event("双隧道不可用（策略路由未就绪），回落单隧道模式")
+        return self.dual_available
+    def start(self, n):
+        """单隧道语义（回落/兼容用）：停掉全部，在主槽上建新隧道并激活。返回 bool。"""
+        self.stop()
+        ok, _reason = self.slot_a.start(n)
+        if not ok: return False
+        if getattr(self.router, "available", False):
+            # v5.2: 路由跟随隧道，不跟随 dual 开关。dual_available 曾因空闲槽
+            # “dev”建不起来被置 False（回落单隧道），旧代码以 is_dual 为条件
+            # 跳过 set_route/activate，导致隧道已起、活动表里却是 blackhole：
+            # 面板出口校验走 SO_BINDTODEVICE 能通过、显示“已连接”，但 fwmark
+            # 0x1 流量查活动表无路由（ping -m 1 报 Invalid argument）。
+            # 只要策略路由可用，就始终把活动槽的路由装好并翻转规则。
+            self.router.set_route(self.slot_a.dev)
+            self.router.activate(self.slot_a.dev)
+        self.active = self.slot_a
+        return True
+    def stop(self):
+        for slot in (self.slot_a, self.slot_b):
+            slot.stop()
+        if self.is_dual:
+            self.router.clear_route(self.slot_a.dev)
+            self.router.clear_route(self.slot_b.dev)
+        self.active = None
+    def stop_slot(self, slot):
+        """只停某一个槽（备用隧道验失败时用，绝不碰活动槽）。"""
+        if slot is None: return
+        was_active = (slot is self.active)
+        slot.stop()
+        if self.is_dual:
+            self.router.clear_route(slot.dev)
+        if was_active:
+            self.active = None
+    def start_idle(self, n):
+        """在空闲槽上建新隧道，不碰活动槽。返回 (slot, ok, reason)。"""
+        idle = self.idle_slot()
+        if idle is None: return (None, False, "busy")
+        ok, reason = idle.start(n)
+        return (idle, ok, reason)
+    def verify_slot(self, slot, cfg):
+        """经该槽的验证标记直接验出口（不走网关、不扰动主路由）。返回 dict 或 None。"""
+        return slot_exit_check(slot.dev, cfg)
+    def flip_to(self, slot):
+        """原子翻转主路由到 slot，再停旧活动槽。成功返回 True；失败则旧槽保持不动。"""
+        if not self.is_dual or slot is None: return False
+        old = self.active
+        if old is slot: return True
+        if not self.router.set_route(slot.dev): return False
+        if not self.router.activate(slot.dev): return False
+        self.active = slot
+        if old is not None:
+            old.stop()
+            self.router.clear_route(old.dev)
+        return True
+    def ensure_route(self):
+        """v5.2 兜底：策略路由可用且有活动槽时，校验活动表里有经该槽的默认
+        路由；丢了就重装并再校验。策略路由不可用时返回 True（无表可查，
+        网关走 SO_BINDTODEVICE，不受此约束）。返回 True=路由正常/不适用，
+        False=路由缺失且修复失败。供 _commit_connected 在“宣布已连接”
+        之前调用，杜绝“面板已连接、流量无路由”。"""
+        router = getattr(self, "router", None)
+        if router is None or not getattr(router, "available", False): return True
+        if self.active is None: return False
+        dev = self.active.dev
+        try:
+            if router.route_ok(dev): return True
+        except Exception: pass
+        try:
+            router.set_route(dev)
+            router.activate(dev)
+        except Exception: pass
+        try:
+            return bool(router.route_ok(dev))
+        except Exception:
+            return False
+
+TUNNEL = DualTunnel()
 
 # ---------------------------------------------------------------- DNS via tunnel device
-def dns_query_a(hostname, server="1.1.1.1", timeout=4.0):
-    """经 tun 设备发 DNS 查询取 A 记录（避免本机解析泄漏/污染），失败返回 None"""
+_SO_MARK = getattr(socket, "SO_MARK", 36)
+
+def _set_egress(s, mark=None):
+    """出站 socket 的出口绑定：mark 指定时用该 fwmark；双隧道模式用主标记
+    （策略路由指到活动表）；单隧道用 SO_BINDTODEVICE 钉死 tun 设备。
+    设标记失败时抛异常（fail-closed：宁可连不上，也不让流量无标记走主表漏出去）。"""
+    if mark is not None:
+        s.setsockopt(socket.SOL_SOCKET, _SO_MARK, mark)
+    elif getattr(TUNNEL, "is_dual", False):
+        s.setsockopt(socket.SOL_SOCKET, _SO_MARK, FW_MARK_MAIN)
+    else:
+        s.setsockopt(socket.SOL_SOCKET, 25, TUN_DEV.encode() + b"\x00")  # SO_BINDTODEVICE
+
+def dns_query_a(hostname, server="1.1.1.1", timeout=4.0, mark=None):
+    """经隧道发 DNS 查询取 A 记录（避免本机解析泄漏/污染），失败返回 None。
+    mark 指定时走该标记对应的表（备用隧道验证用）；不指定时走活动隧道。"""
     tid = random.randint(0, 65535)
     q = struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0)
     for part in hostname.rstrip(".").split("."):
@@ -408,7 +669,7 @@ def dns_query_a(hostname, server="1.1.1.1", timeout=4.0):
     q += b"\x00" + struct.pack(">HH", 1, 1)
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(timeout)
     try:
-        s.setsockopt(socket.SOL_SOCKET, 25, TUN_DEV.encode() + b"\x00")  # SO_BINDTODEVICE
+        _set_egress(s, mark)
         s.sendto(q, (server, 53))
         data, _ = s.recvfrom(2048)
     except Exception: return None
@@ -458,7 +719,7 @@ def resolve(host):
 def bound_socket(host, port, timeout=15):
     ip = resolve(host) if not _is_ip(host) else host
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.settimeout(timeout)
-    s.setsockopt(socket.SOL_SOCKET, 25, TUN_DEV.encode() + b"\x00")
+    _set_egress(s)
     s.connect((ip, port)); s.settimeout(None)
     return s
 
@@ -495,7 +756,7 @@ def handle_udp_associate(conn):
     relay_sock.bind(("127.0.0.1", 0)); relay_sock.settimeout(1.0)
     relay_port = relay_sock.getsockname()[1]
     out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    out.setsockopt(socket.SOL_SOCKET, 25, TUN_DEV.encode() + b"\x00")
+    _set_egress(out)
     out.settimeout(1.0)
     stop = threading.Event(); client_addr = [None]
     def to_remote():
@@ -609,7 +870,10 @@ def gateway_loop(cfg):
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", cfg["gateway_port"])); srv.listen(128)
-    print("[gateway] 127.0.0.1:%d （出站绑定 %s）" % (cfg["gateway_port"], TUN_DEV), flush=True)
+    if getattr(TUNNEL, "is_dual", False):
+        print("[gateway] 127.0.0.1:%d （出站 fwmark 0x1，双隧道）" % cfg["gateway_port"], flush=True)
+    else:
+        print("[gateway] 127.0.0.1:%d （出站绑定 %s，单隧道）" % (cfg["gateway_port"], TUN_DEV), flush=True)
     while True:
         conn, _ = srv.accept()
         def dispatch(c=conn):
@@ -656,6 +920,36 @@ def exit_check(cfg, timeout=12):
             except Exception:
                 chunk = s.recv(4096)
                 if not chunk: return None
+                body += chunk
+    except Exception: return None
+
+def slot_exit_check(dev, timeout=12):
+    """经指定 tun 设备直接验出口（备用隧道验证用）：DNS 与 TCP 都打该槽的
+    验证标记（0x2→geotun0，0x3→geotun1），不走网关、不扰动主路由。
+    返回 ip-api 的 dict 或 None。"""
+    mark = _dev_mark(dev)
+    try:
+        ip = dns_query_a("ip-api.com", server="1.1.1.1", timeout=4.0, mark=mark)
+        if not ip:
+            ip = dns_query_a("ip-api.com", server="8.8.8.8", timeout=4.0, mark=mark)
+        if not ip: return None
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.settimeout(timeout)
+        _set_egress(s, mark)
+        s.connect((ip, 80))
+        s.sendall(b"GET /json/?fields=status,query,country,countryCode,isp,org HTTP/1.0\r\nHost: ip-api.com\r\n\r\n")
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk: s.close(); return None
+            buf += chunk
+        body = buf.split(b"\r\n\r\n", 1)[1]
+        while True:
+            try:
+                r = json.loads(body.decode("utf-8", "replace"))
+                s.close(); return r
+            except Exception:
+                chunk = s.recv(4096)
+                if not chunk: s.close(); return None
                 body += chunk
     except Exception: return None
 
@@ -757,14 +1051,34 @@ def _preprobe(cands, timeout=2.5):
         else: unk.append(n)
     return resp, unk
 
-def connect_node(cfg, target, cc_hint=""):
-    """target: 具体节点 dict；或 None 表示按 cc_hint 自动选最优。逐个试候选，验出口。"""
+def connect_node(cfg, target, cc_hint="", track_switch=False):
+    """target: 具体节点 dict；或 None 表示按 cc_hint 自动选最优。逐个试候选，验出口。
+    手动指定目标时先探后切：目标明确无响应则拒绝切换，不断当前隧道；
+    目标试连失败则回切原节点，不断网。track_switch=True 时把切换结果写进
+    state['switch']，供面板顶部横幅展示（只用于面板点“切换”）。"""
     with TUNNEL.lock:
         nodes = enrich(fetch_nodes())
         hist = get_history()
         favs = [ip for ip in get_state().get("favorites", []) if ip]
         favset = set(favs)
+        prev = None
         if target is not None:
+            # 先探后切：目标明确无响应（端口不通）时拒绝切换，当前隧道保持不动。
+            # 探不了的（tls 等）返回 None，不拦截，照常试连。
+            try:
+                pr = probe_node(target, timeout=3.0)
+            except Exception:
+                pr = (None, None, "probe-error")
+            if pr and pr[0] is False:
+                add_event("✗ %s 无响应，未切换（当前连接保持）" % target["ip"])
+                if track_switch:
+                    set_switch(target, "refused", "%s 无响应，未切换，当前连接保持" % target["ip"])
+                return False
+            # 记下原节点：目标试连失败时回切它，不断网
+            cur = get_state().get("current") or {}
+            prev_ip = cur.get("ip")
+            if prev_ip and prev_ip != target["ip"]:
+                prev = next((x for x in nodes if x["ip"] == prev_ip), None)
             cands = [target]
         else:
             # 收藏优先（冷备队列）：收藏按名单顺序排在全局候选之前；带国家提示时
@@ -793,10 +1107,22 @@ def connect_node(cfg, target, cc_hint=""):
                              if node_key(n) in resp_keys or node_key(n) in unk_keys]
             fav_out_trials = [n for n in fav_out
                               if node_key(n) in resp_keys or node_key(n) in unk_keys]
-            # 试连顺序与候选池保持一致：本国收藏 → 全局已响应 → 全局待试 → 他国收藏垫底。
-            # （旧写法把他国收藏并进首段，选了 US 也会先连上 JP 收藏。）
-            cands = (fav_in_trials + [n for n, _m in g_resp]
+            # v4：自动选节点时，有实测（本机连过 ≥3 次）的优先，无实测的只做兜底。
+            # rank_score 对没历史的节点不奖不罚，只看 API 评分/速度/延迟，所以
+            # 刚抓到的新节点常排在实测节点前面——今早智能自动就是这么选中了
+            # 58.3.154.51（刚抓到、没实测），连上几分钟就下线断网。收藏仍排最前。
+            def _measured(nm):
+                e = hist.get(node_key(nm[0])) or {}
+                return (e.get("ok", 0) + e.get("fail", 0)) >= 3
+            g_meas = [n for n, _m in g_resp if _measured((n, _m))]
+            g_new = [n for n, _m in g_resp if not _measured((n, _m))]
+            # v5.3（上游 520863d）：试连顺序与候选池保持一致——本国收藏 → 有实测
+            # 全局 → 无实测全局 → 全局待试 → 他国收藏垫底。旧写法把他国收藏并进首段，
+            # 选了 US 也会先连上 JP 收藏（用户 2026-11-27 报告：连 US 实际落在 JP）。
+            cands = (fav_in_trials + g_meas + g_new
                      + [n for n in unk if n["ip"] not in favset] + fav_out_trials)[:8]
+            add_event("自动选节点：有实测（≥3次）的 %d 个优先，无实测的 %d 个只做兜底"
+                      % (len(g_meas), len(g_new)))
             add_event("预探测：%d 个候选中 %d 个有响应、%d 个待试、%d 个无响应跳过"
                       % (len(pool), len(resp), len(unk), len(pool) - len(resp) - len(unk)))
             if favs:
@@ -805,18 +1131,8 @@ def connect_node(cfg, target, cc_hint=""):
             if not cands: cands = pool[:3]  # 探测全灭时兜底硬试前三名
         if not cands:
             add_event("无可用候选（国家 %s）" % (cc_hint or "全部")); return False
-        for n in cands:
-            add_event("尝试连接 %s (%s, %s:%s/%s)…" % (n["ip"], n["cc"], n.get("remote_host") or n["ip"], n.get("port"), n.get("proto")))
-            t0 = time.time()
-            ok = TUNNEL.start(n)
-            ms = round((time.time() - t0) * 1000)
-            if not ok:
-                hist_update(node_key(n), False); add_event("✗ %s 隧道建立失败" % n["ip"]); continue
-            info = exit_check(cfg)
-            if not info or info.get("status") != "success":
-                hist_update(node_key(n), False); add_event("✗ %s 出口验证失败" % n["ip"])
-                TUNNEL.stop(); continue
-            hist_update(node_key(n), True, ms)
+        def _commit_connected(n, info, ms, dev=None):
+            """连接成功后的统一收尾：写 state、记实测时延、记事件。dev 仅双隧道时写。"""
             st = get_state()
             st["current"] = {"ip": n["ip"], "cc": n["cc"], "country": n["country"],
                              "port": n.get("port"), "proto": n.get("proto"),
@@ -824,8 +1140,23 @@ def connect_node(cfg, target, cc_hint=""):
                              "exit": {"ip": info.get("query"), "cc": info.get("countryCode"),
                                       "country": info.get("country"), "isp": info.get("isp") or info.get("org"),
                                       "checked": time.strftime("%H:%M:%S")}}
+            if dev: st["current"]["dev"] = dev
+            st["standby"] = None
             st["fail_count"] = 0
+            if getattr(TUNNEL, "is_dual", False):
+                act = TUNNEL.active_slot()
+                st["dual"] = {"available": True,
+                              "active_dev": act.dev if act else dev,
+                              "standby_dev": TUNNEL.idle_slot().dev if TUNNEL.idle_slot() else None}
             set_state(st)
+            # v5.2: 宣布已连接之前，确认活动表的路由在位。回落路径曾跳过
+            # set_route 导致“面板已连接、标记流量无路由”；这里校验一次，
+            # 丢了就重装。修不好只记事件，不推翻已建立的隧道连接。
+            try:
+                if not TUNNEL.ensure_route():
+                    add_event("⚠ 活动表路由校验未通过（隧道已通，标记流量可能无路由）")
+            except Exception:
+                pass
             try:  # 经隧道实测时延只是记账，绝不能影响已成功的连接
                 t_d = time.time(); dip = dns_query_a("example.com"); dms = int((time.time() - t_d) * 1000)
                 if dip and 0 < dms < 5000: hist_latency(node_key(n), dms)
@@ -833,13 +1164,104 @@ def connect_node(cfg, target, cc_hint=""):
             if target is None and favset and n["ip"] not in favset:
                 add_event("收藏节点均不可用，已回落全局排行")
             add_event("✓ 已连接 %s，出口 %s (%s, %s)" % (n["ip"], info.get("query"), info.get("country"), info.get("isp") or ""))
+        def try_one_single(n):
+            """v4 单隧道试连：先停旧隧道再建新隧道（切换时有几秒断网）。
+            双隧道不可用、或当前无活动隧道时走这条。"""
+            add_event("尝试连接 %s (%s, %s:%s/%s)…" % (n["ip"], n["cc"], n.get("remote_host") or n["ip"], n.get("port"), n.get("proto")))
+            t0 = time.time()
+            ok = TUNNEL.start(n)
+            ms = round((time.time() - t0) * 1000)
+            if not ok:
+                hist_update(node_key(n), False); add_event("✗ %s 隧道建立失败" % n["ip"]); return False
+            info = exit_check(cfg)
+            if not info or info.get("status") != "success":
+                hist_update(node_key(n), False); add_event("✗ %s 出口验证失败" % n["ip"])
+                TUNNEL.stop(); return False
+            hist_update(node_key(n), True, ms)
+            _commit_connected(n, info, ms)
             return True
-        add_event("全部候选失败"); return False
+        def try_one_dual(n):
+            """v5 双隧道先连后断：在空闲槽上建新隧道、验出口，验过才原子翻转路由、
+            再停旧槽。任何一步失败都只停空闲槽，活动隧道全程不动，零断网。"""
+            add_event("尝试连接 %s (%s, %s:%s/%s)…" % (n["ip"], n["cc"], n.get("remote_host") or n["ip"], n.get("port"), n.get("proto")))
+            t0 = time.time()
+            slot, ok, reason = TUNNEL.start_idle(n)
+            ms = round((time.time() - t0) * 1000)
+            if not ok:
+                hist_update(node_key(n), False)
+                if reason == "dev":
+                    # 第二条 tun 设备建不起来：基础设施问题，回落单隧道并用单隧道重试一次
+                    add_event("双隧道设备不可用，回落单隧道模式")
+                    try: TUNNEL.dual_available = False
+                    except Exception: pass
+                    return try_one_single(n)
+                add_event("✗ %s 隧道建立失败（备用槽）" % n["ip"]); return False
+            _st = get_state()
+            _st["standby"] = {"dev": slot.dev, "ip": n["ip"], "cc": n["cc"], "status": "verifying"}
+            set_state(_st)
+            info = TUNNEL.verify_slot(slot, cfg)
+            if not info or info.get("status") != "success":
+                hist_update(node_key(n), False)
+                add_event("✗ %s 出口验证失败（备用隧道，未影响当前连接）" % n["ip"])
+                TUNNEL.stop_slot(slot)
+                _st = get_state(); _st["standby"] = None; set_state(_st)
+                return False
+            if not TUNNEL.flip_to(slot):
+                hist_update(node_key(n), False)
+                add_event("✗ %s 路由切换失败，当前连接保持" % n["ip"])
+                TUNNEL.stop_slot(slot)
+                _st = get_state(); _st["standby"] = None; set_state(_st)
+                return False
+            hist_update(node_key(n), True, ms)
+            _commit_connected(n, info, ms, dev=slot.dev)
+            return True
+        def try_one(n):
+            """试连单个节点：建隧道 + 验出口。成功返回 True，失败返回 False。
+            双隧道且已有活动隧道时走先连后断（零间隙）；否则走 v4 单隧道流程。"""
+            if getattr(TUNNEL, "is_dual", False) and getattr(TUNNEL, "active_slot", lambda: None)() is not None:
+                return try_one_dual(n)
+            return try_one_single(n)
+        for n in cands:
+            if try_one(n):
+                if track_switch and target is not None:
+                    set_switch(n, "success", "已连接 %s（%s），切换成功" % (n["ip"], n["cc"]))
+                return True
+        # 手动指定目标失败后的处理（分单/双隧道）：
+        # 单隧道：旧隧道已被 try_one 停掉，必须回切原节点 / 冷备节点来恢复上网。
+        # 双隧道：活动隧道全程没动过，当前连接本来就还在，无需回切，直接报失败即可。
+        _dual_kept = getattr(TUNNEL, "is_dual", False) and getattr(TUNNEL, "active_slot", lambda: None)() is not None
+        if target is not None and not _dual_kept:
+            add_event("目标 %s 失败，回切原节点 / 冷备节点…" % target["ip"])
+            fb = []
+            if prev is not None:
+                fb.append(prev)
+            fav_nodes = [x for x in nodes if x["ip"] in favset and x["ip"] != target["ip"]
+                         and (prev is None or x["ip"] != prev["ip"])]
+            if fav_nodes:
+                resp, unk = _preprobe(fav_nodes)
+                fb += [n for n, _m in resp] + list(unk)
+            for cand in fb[:3]:
+                if try_one(cand):
+                    if track_switch:
+                        if prev is not None and cand["ip"] == prev["ip"]:
+                            set_switch(target, "failed", "%s 连接失败，已回切原节点 %s（当前连接保持）" % (target["ip"], prev["ip"]))
+                        else:
+                            set_switch(target, "failed", "%s 连接失败，已自动切换到冷备节点 %s（%s），当前连接保持" % (target["ip"], cand["ip"], cand["cc"]))
+                    return True
+        add_event("全部候选失败")
+        if track_switch and target is not None:
+            if _dual_kept:
+                set_switch(target, "failed", "切换到 %s 失败，当前连接保持（未断网）" % target["ip"])
+            else:
+                set_switch(target, "failed", "切换到 %s 失败，当前无连接" % target["ip"])
+        return False
 
 def disconnect():
     with TUNNEL.lock:
         TUNNEL.stop()
-        st = get_state(); st["current"] = None; set_state(st)
+        st = get_state(); st["current"] = None; st["standby"] = None
+        if isinstance(st.get("dual"), dict): st["dual"]["active_dev"] = None
+        set_state(st)
     add_event("已断开")
 
 # ---------------------------------------------------------------- watch（只守候+通知，绝不自动连接）
@@ -901,7 +1323,7 @@ def fav_probe():
 def get_probe():
     return load_json(p("probe.json"), {})
 
-def probe_sweep(batch=48):
+def probe_sweep(batch=PROBE_BATCH):
     """后台可达轮探一轮：挑最久未探的 batch 个节点并行 probe_node，结果写
     probe.json（{ip: {ok: True/False/None, ms, t}}），并清掉已离开池子的条目。
     只读池文件、不触发抓取、不动隧道；面板据此标注可达状态，免去逐个手点试错。"""
@@ -937,59 +1359,73 @@ def probe_loop():
             if did: print("[probe] 本轮轮探 %d 个节点" % did, flush=True)
         except Exception as ex:
             print("[probe] error:", ex, flush=True)
-        time.sleep(60)
+        time.sleep(PROBE_INTERVAL_SEC)
 
 # ---------------------------------------------------------------- health loop
 def health_loop(cfg):
-    last_watch = 0
-    last_fav = 0
+    ctx = {"last_watch": 0, "last_fav": 0}
     while True:
         time.sleep(30)
         try:
-            stw = get_state()
-            if stw.get("watch") and time.time() - last_watch >= int(stw.get("watch_interval", 900)):
-                last_watch = time.time()
-                try: watch_check()
-                except Exception as ex: print("[watch] error:", ex, flush=True)
-            if stw.get("favorites") and time.time() - last_fav >= 300:
-                last_fav = time.time()
-                try: fav_probe()
-                except Exception as ex: print("[fav] error:", ex, flush=True)
-            st = get_state(); cur = st.get("current")
-            if not cur: 
-                if st.get("mode") == "auto": connect_node(cfg, None, "")
-                continue
-            t_h = time.time()
-            info = exit_check(cfg)
-            if info and info.get("status") == "success":
-                if st.get("fail_count"):
-                    st["fail_count"] = 0; set_state(st)
-                old_ex = cur.get("exit") or {}
-                new_ex = {"ip": info.get("query"), "cc": info.get("countryCode"),
-                          "country": info.get("country"), "isp": info.get("isp") or info.get("org"),
-                          "checked": time.strftime("%H:%M:%S"),
-                          "web_ms": int((time.time() - t_h) * 1000)}
-                if old_ex.get("speed_mbps") is not None:
-                    new_ex["speed_mbps"] = old_ex["speed_mbps"]
-                    new_ex["speed_t"] = old_ex.get("speed_t")
-                cur["exit"] = new_ex
-                st["current"] = cur; set_state(st)
-            else:
-                st["fail_count"] = st.get("fail_count", 0) + 1; set_state(st)
-                add_event("健康检查失败（%d/2）" % st["fail_count"])
-                if st["fail_count"] >= 2:
-                    mode = st.get("mode", "manual")
-                    if mode == "fixed-ip":
-                        nodes = enrich(fetch_nodes())
-                        tgt = next((n for n in nodes if n["ip"] == cur["ip"]), None)
-                        if tgt: connect_node(cfg, tgt)
-                    elif mode in ("auto", "fixed-country"):
-                        connect_node(cfg, None, st.get("cc", "") if mode == "fixed-country" else "")
-                    else:
-                        add_event("手动模式：不自动切换，等面板操作")
-                        st["fail_count"] = 0; set_state(st)
+            _health_tick(cfg, ctx)
         except Exception as ex:
             print("[health] error:", ex, flush=True)
+
+def _health_tick(cfg, ctx):
+    """健康检查单轮（供 health_loop 每 30 秒调用，也供测试直接调用）。
+    ctx 记 last_watch/last_fav。失败累计 2 次后按模式自动重连——双隧道下
+    走 connect_node 的先连后断流程，旧隧道不断。"""
+    stw = get_state()
+    if stw.get("watch") and time.time() - ctx["last_watch"] >= int(stw.get("watch_interval", 900)):
+        ctx["last_watch"] = time.time()
+        try: watch_check()
+        except Exception as ex: print("[watch] error:", ex, flush=True)
+    if stw.get("favorites") and time.time() - ctx["last_fav"] >= 300:
+        ctx["last_fav"] = time.time()
+        try: fav_probe()
+        except Exception as ex: print("[fav] error:", ex, flush=True)
+    st = get_state(); cur = st.get("current")
+    if not cur:
+        if st.get("mode") == "auto": connect_node(cfg, None, "")
+        return
+    t_h = time.time()
+    info = exit_check(cfg)
+    if info and info.get("status") == "success":
+        # 重新读一份最新 state 再写：exit_check 耗时几秒，期间若有切换写入了
+        # state（横幅状态 / 当前节点），直接回写旧 st 会把它覆盖掉——横幅卡在
+        # “切换中”就是这么来的。只在当前节点没变时更新出口信息。
+        _st = get_state(); _cur = _st.get("current")
+        _st["fail_count"] = 0
+        if _cur and _cur.get("ip") == cur.get("ip"):
+            old_ex = _cur.get("exit") or {}
+            new_ex = {"ip": info.get("query"), "cc": info.get("countryCode"),
+                      "country": info.get("country"), "isp": info.get("isp") or info.get("org"),
+                      "checked": time.strftime("%H:%M:%S"),
+                      "web_ms": int((time.time() - t_h) * 1000)}
+            if old_ex.get("speed_mbps") is not None:
+                new_ex["speed_mbps"] = old_ex["speed_mbps"]
+                new_ex["speed_t"] = old_ex.get("speed_t")
+            _cur["exit"] = new_ex
+            _st["current"] = _cur
+        set_state(_st)
+    else:
+        # 同上：重读最新 state 再累加失败计数，避免覆盖切换写入的状态。
+        # 若检查期间已切换到别的节点，本次结果作废，等下一轮再查新节点。
+        _st = get_state(); _cur = _st.get("current")
+        if _cur and _cur.get("ip") == cur.get("ip"):
+            _st["fail_count"] = _st.get("fail_count", 0) + 1; set_state(_st)
+            add_event("健康检查失败（%d/2）" % _st["fail_count"])
+            if _st["fail_count"] >= 2:
+                mode = _st.get("mode", "manual")
+                if mode == "fixed-ip":
+                    nodes = enrich(fetch_nodes())
+                    tgt = next((n for n in nodes if n["ip"] == _cur["ip"]), None)
+                    if tgt: connect_node(cfg, tgt)
+                elif mode in ("auto", "fixed-country"):
+                    connect_node(cfg, None, _st.get("cc", "") if mode == "fixed-country" else "")
+                else:
+                    add_event("手动模式：不自动切换，等面板操作")
+                    _st["fail_count"] = 0; set_state(_st)
 
 # ---------------------------------------------------------------- web panel
 CSS = """*{box-sizing:border-box}
@@ -1013,7 +1449,6 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'PingFang SC
 .logout{display:block;text-align:center;margin-top:12px;padding:8px;border:1px solid #f0c6c2;border-radius:10px;color:#d3382c;font-size:13px;font-weight:600;text-decoration:none;background:#fff}
 .logout:hover{background:#fdf3f2}
 .menu .note{margin-top:10px}
-.pdot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:1px}
 .card{background:#fff;border:1px solid #e3eaf1;border-radius:18px;padding:18px 20px;margin:0 0 14px;box-shadow:0 6px 24px rgba(31,68,120,.06)}
 .card h2{font-size:14px;margin:0 0 12px;color:#24384c;letter-spacing:.3px}
 .hero{display:flex;gap:13px;align-items:flex-start}
@@ -1052,6 +1487,7 @@ tr.cur td{background:#eef7ff}
 .badge{display:inline-block;background:#e7f7ee;color:#14713c;border-radius:999px;padding:2px 9px;font-size:11px;font-weight:600}
 .badge.dc{background:#eef1f5;color:#66788a}
 .badge.now{background:#0a84ff;color:#fff;margin-right:6px}
+.pdot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:1px}
 .rank{display:inline-block;min-width:30px;text-align:center;background:#f2f6fa;border-radius:8px;padding:2px 6px;font-weight:600;color:#33506e}
 .mut{color:#8494a3;font-size:12px}
 .note{color:#8494a3;font-size:12px;line-height:1.65;margin-top:10px}
@@ -1059,6 +1495,11 @@ pre{background:#f4f8fb;border:1px solid #e3eaf1;color:#39536b;border-radius:12px
 .hit{padding:5px 0;border-bottom:1px dashed #e8eff5;font-size:12.5px}
 .hit:last-child{border-bottom:0}
 .err{background:#fdf0ef;border-color:#f3d2cf;color:#a33327}
+.sw{font-size:15px;font-weight:600}
+.sw-ok{background:#e7f7ee;border-color:#bfe6cd;color:#14713c}
+.sw-bad{background:#fdf0ef;border-color:#f3d2cf;color:#a33327}
+.sw-ing{background:#fff8e1;border-color:#ffe08a;color:#8a6d00}
+.sw .mut{font-weight:400}
 """
 
 def esc(x): return str(x if x is not None else "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;").replace("'", "&#39;")
@@ -1085,8 +1526,8 @@ class Panel(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers(); self.wfile.write(body)
-    def _page(self, inner):
-        return "<!DOCTYPE html><html lang=zh><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>gatecore 面板</title><style>%s</style></head><body>%s</body></html>" % (CSS, inner)
+    def _page(self, inner, head_extra=""):
+        return "<!DOCTYPE html><html lang=zh><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>%s<title>gatecore 面板</title><style>%s</style></head><body>%s</body></html>" % (head_extra, CSS, inner)
     def do_GET(self):
         base = "/" + self.cfg["panel_path"]
         if not self.path.startswith(base):
@@ -1110,6 +1551,9 @@ class Panel(BaseHTTPRequestHandler):
         res_only = (q.get("res") or [""])[0] == "1"
         fav_only = (q.get("fav") or [""])[0] == "1"
         alive_only = (q.get("alive") or [""])[0] == "1"
+        # 只看有实测默认开启：取最后一个值（表单里 hidden meas=0 + checkbox meas=1，
+        # 勾上时提交两个值，取后一个；直接打开页面无参数时默认开启）。
+        meas_only = (q.get("meas") or ["1"])[-1] == "1"
         st = get_state(); cur = st.get("current")
         mode = st.get("mode", "manual")
         mode_label = {"manual": "手动模式", "auto": "智能自动", "fixed-country": "固定国家", "fixed-ip": "固定 IP"}.get(mode, mode)
@@ -1127,6 +1571,20 @@ class Panel(BaseHTTPRequestHandler):
             if alive_only:
                 prb0 = get_probe()
                 ranked = [n for n in ranked if (prb0.get(n["ip"]) or {}).get("ok") is True]
+            if meas_only:
+                # 只看有实测：本机连接过 ≥3 次的节点才显示，按真实可靠性排序——
+                # 成功率用 (ok+1)/(tot+2) 平滑，次数少的 100% 不会压过次数多的高成功率，
+                # 再按实测次数、评分排。家宽数按过滤后重算，表头才对得上。
+                _h = get_history()
+                def _tot2(n):
+                    e = _h.get(node_key(n), {})
+                    return e.get("ok", 0) + e.get("fail", 0)
+                def _adj(n):
+                    e = _h.get(node_key(n), {})
+                    return (e.get("ok", 0) + 1.0) / (_tot2(n) + 2.0) if _tot2(n) else 0.0
+                ranked = [n for n in ranked if _tot2(n) >= 3]
+                ranked.sort(key=lambda n: (-_adj(n), -_tot2(n), -n["rank"]))
+                res_ranked = sum(1 for n in ranked if n.get("residential") is True)
         except Exception as ex:
             nodes = []; ranked = []; res_ranked = 0; res_all = 0; cc_all = 0
             err_html = "<div class='card err'>节点列表拉取失败：%s</div>" % esc(ex)
@@ -1147,6 +1605,18 @@ class Panel(BaseHTTPRequestHandler):
             esc((uname[:1] or "G").upper()), esc(uname), base, esc(uname), base)
         # 头像菜单挂到顶栏右端（.top 是 flex，usermenu 插在 </div> 收尾之前）
         top = top[:-len("</div>")] + usermenu + "</div>"
+        # v5：隧道状态行（活动槽 + 备用槽），面板一眼能看到走的是哪条隧道。
+        _dual = st.get("dual") or {}
+        _sb = st.get("standby")
+        if _dual.get("available"):
+            _act = (cur or {}).get("dev") or _dual.get("active_dev") or TUN_DEV_A
+            _sbd = _dual.get("standby_dev") or (TUN_DEV_B if _act == TUN_DEV_A else TUN_DEV_A)
+            if _sb:
+                tun_s = "双隧道 · %s（当前）/ %s（%s %s）" % (_act, _sbd, _sb.get("status", ""), _sb.get("ip", ""))
+            else:
+                tun_s = "双隧道 · %s（当前）/ %s（空闲）" % (_act, _sbd)
+        else:
+            tun_s = "单隧道 · %s（双隧道不可用）" % ((cur or {}).get("dev") or TUN_DEV_A)
         if cur:
             ex = cur.get("exit") or {}
             speed_s = ("%s Mbps" % ex.get("speed_mbps")) if ex.get("speed_mbps") is not None else "—"
@@ -1155,17 +1625,17 @@ class Panel(BaseHTTPRequestHandler):
             <div class=exitip>%s</div>
             <div class=chips><span class='chip green'>已连接</span><span class=chip>%s %s</span><span class=chip>%s</span></div>
             </div><form method=post action='%s/disconnect' style='margin-left:auto'><button class=red>断开</button></form></div>
-            <div class=meta><div><span>经节点</span><b>%s</b></div><div><span>节点归属</span><b>%s</b></div><div><span>连接自</span><b>%s</b></div><div><span>最近验证</span><b>%s</b></div><div><span>实测速度</span><b>%s</b></div><div><span>网页延时</span><b>%s</b></div></div></div>""" % (
+            <div class=meta><div><span>经节点</span><b>%s</b></div><div><span>节点归属</span><b>%s</b></div><div><span>连接自</span><b>%s</b></div><div><span>最近验证</span><b>%s</b></div><div><span>实测速度</span><b>%s</b></div><div><span>网页延时</span><b>%s</b></div><div><span>隧道</span><b>%s</b></div></div></div>""" % (
                 esc(ex.get("ip", "—")), flag(cur.get("country", "")), esc(ex.get("country", "")),
                 esc(ex.get("isp", "")), base,
                 esc(cur.get("ip", "")), esc(cur.get("country", "")), esc(cur.get("since", "")), esc(ex.get("checked", "")),
-                esc(speed_s), esc(web_s))
+                esc(speed_s), esc(web_s), esc(tun_s))
         else:
             status = """<div class=card><div class=hero><div class='dot off'></div><div>
             <div class=exitip>未连接</div>
             <div class=chips><span class=chip>出口未建立</span></div>
-            <div class=mut style='margin-top:8px'>从下方节点列表选一个连接，或按国家自动选最优。</div>
-            </div></div></div>"""
+            <div class=mut style='margin-top:8px'>从下方节点列表选一个连接，或按国家自动选最优。%s</div>
+            </div></div></div>""" % esc(tun_s)
         stats = """<div class=stats><div class=stat><b>%d</b><span>节点总数</span></div><div class=stat><b>%d</b><span>其中家宽</span></div><div class=stat><b>%d</b><span>覆盖国家</span></div><div class=stat><b>%d</b><span>守候国家</span></div></div>""" % (
             len(nodes), res_all, cc_all, len(st.get("watch", [])))
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1177,8 +1647,9 @@ class Panel(BaseHTTPRequestHandler):
         <div class=frow><form method=get action='%s/'><label>筛选国家</label> <input name=cc size=3 value='%s' placeholder='JP/KR/US'>
         <label><input type=checkbox name=res value=1%s> 只看家宽</label>
         <label><input type=checkbox name=fav value=1%s> 只看收藏</label>
+        <input type=hidden name=meas value=0><label><input type=checkbox name=meas value=1%s> 只看有实测（≥3次）</label>
         <label><input type=checkbox name=alive value=1%s> 只看可达</label>
-        <button class=gray>筛选</button></form></div></div>""" % (base, modes, esc(st.get("cc", "")), base, base, esc(cc), " checked" if res_only else "", " checked" if fav_only else "", " checked" if alive_only else "")
+        <button class=gray>筛选</button></form></div></div>""" % (base, modes, esc(st.get("cc", "")), base, base, esc(cc), " checked" if res_only else "", " checked" if fav_only else "", " checked" if meas_only else "", " checked" if alive_only else "")
         wst = load_json(p("watch_state.json"), {})
         wrows = []
         for ccw in st.get("watch", []):
@@ -1224,13 +1695,13 @@ class Panel(BaseHTTPRequestHandler):
             <div class=tblwrap><table class=plain><tr><th>顺位</th><th>IP</th><th>国家</th><th>归属</th><th>状态</th><th></th></tr>%s</table></div>
             <div class=note>智能自动 / 固定国家模式下，主节点断开时按此队列顺序从收藏中顺延连接；收藏全部不可用时回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。状态每 5 分钟轻探刷新。</div></div>""" % "".join(qrows)
         hist = get_history()
-        prb = get_probe()
         favset = set(st.get("favorites", []))
+        prb = get_probe()
         rows = []
         for n in ranked[:60]:
             e = hist.get(node_key(n), {})
             tot = e.get("ok", 0) + e.get("fail", 0)
-            rate = ("%d%%" % round(e["ok"] * 100 / tot)) if tot else "—"
+            rate = ("%d%%（%d次）" % (round(e["ok"] * 100 / tot), tot)) if tot else "—"
             ms = e.get("ms"); ms = ("%s ms" % ms) if ms is not None else "—"
             if n.get("residential") is True: badge = "<span class=badge>家宽</span>"
             elif n.get("residential") is False: badge = "<span class='badge dc'>机房</span>"
@@ -1260,16 +1731,41 @@ class Panel(BaseHTTPRequestHandler):
                 " class=cur" if is_cur else "", dot,
                 esc(n["ip"]), flag(n["cc"]), esc(n["cc"]), own, esc(n.get("proto", "")), n["ping"], round(n["speed"] / 1e6),
                 n["sessions"], cell, n["rank"], now, base, esc(n["ip"]), base, esc(n["ip"]), "★" if n["ip"] in favset else "☆"))
+        if meas_only and not rows:
+            rows.append("<tr><td colspan=10 class=mut>暂无连接过 ≥3 次的节点（本机历史记录不足）。取消「只看有实测」可查看全部节点。</td></tr>")
         auto_btn = ""
         if cc:
             auto_btn = "<form method=post action='%s/auto'><input type=hidden name=cc value='%s'><button>连 %s 最优</button></form>" % (base, esc(cc), esc(cc))
         table = """<div class=card><h2>节点（%s，共 %d 个，家宽 %d 个%s）</h2><div class=frow>%s</div>
         <div class=tblwrap><table><tr><th>IP</th><th>国家</th><th>归属</th><th>协议</th><th>API延迟</th><th>速度</th><th>在线</th><th>实测 / 成功率</th><th>评分</th><th></th></tr>%s</table></div>
-        <div class=note>归属按主机名 / 运营者 / ip-api 多信号判定：vpn+数字主机名或个人运营者 = 家宽，public-vpn 学术服务器与机房归属 = 机房。实测与成功率来自本机历史连接记录，越用越准；评分含家宽 / UDP / 实测时延加权。IP 前的圆点是后台可达轮探（约 25 分钟轮完一遍全池）：绿 = 可达、红 = 不可达、灰 = 未探或 tls-auth 探不了；没有历史记录的节点，实测列直接显示轮探结果，也可用「只看可达」先筛掉死节点。</div></div>""" % (
+        <div class=note>归属按主机名 / 运营者 / ip-api 多信号判定：vpn+数字主机名或个人运营者 = 家宽，public-vpn 学术服务器与机房归属 = 机房。实测与成功率来自本机历史连接记录，越用越准；成功率后的（n次）是实测次数，次数越多越可信。「只看有实测」默认开启，只显示连接过 ≥3 次的节点并按成功率排序；取消勾选可看全部节点。评分含家宽 / UDP / 实测时延加权。IP 前的圆点是后台可达轮探（E2 调低后约 125 分钟轮完一遍全池）：绿 = 可达、红 = 不可达、灰 = 未探或 tls-auth 探不了；没有历史记录的节点，实测列直接显示轮探结果，也可用「只看可达」先筛掉死节点。</div></div>""" % (
             esc(cc or "全部"), len(ranked), res_ranked, "" if cc else "，显示前 60", auto_btn, "".join(rows))
         ev = "\n".join("%s  %s" % (e["t"], e["msg"]) for e in st.get("events", [])[-15:][::-1])
         log = "<div class=card><h2>事件</h2><pre>%s</pre></div>" % esc(ev)
-        self._send(self._page("<div class=wrap>" + top + status + queue_card + stats + err_html + ctrl + watch_card + table + log + "</div>"))
+        # 切换状态横幅：放最上面，点“切换”后一眼就能看到进行中 / 成功 / 失败。
+        # 判定以真实连接为准：若当前节点已经是横幅的目标节点，说明切换其实已成功
+        # （状态写入被并发覆盖时也能自愈）；切换中超过 15 秒仍未接通，判定该节点
+        # 不行，停止自动刷新。进行中时页面每 5 秒刷新一次，最多到 15 秒为止。
+        sw = st.get("switch") or {}
+        sw_html = ""
+        head_extra = ""
+        if sw.get("status"):
+            _status = sw["status"]; _msg = sw.get("msg", ""); _t = sw.get("t", "")
+            _target = sw.get("target", "")
+            if _status == "connecting":
+                _age = time.time() - float(sw.get("ts", 0) or 0)
+                if cur and _target and cur.get("ip") == _target:
+                    _status = "success"
+                    _msg = "已连接 %s（%s），切换成功" % (cur["ip"], cur.get("cc", ""))
+                elif _age > 15:
+                    _status = "timeout"
+                    _msg = "%s 15 秒内未接通，判定为不可用" % _target
+            _cls = {"connecting": "sw-ing", "success": "sw-ok", "timeout": "sw-bad"}.get(_status, "sw-bad")
+            _label = {"connecting": "切换中", "success": "切换成功", "failed": "切换失败", "refused": "未切换", "timeout": "切换超时"}.get(_status, "切换")
+            sw_html = "<div class='card sw %s'><b>%s</b> %s <span class=mut>%s</span></div>" % (_cls, _label, esc(_msg), esc(_t))
+            if _status == "connecting":
+                head_extra = "<meta http-equiv='refresh' content='5'>"
+        self._send(self._page("<div class=wrap>" + top + sw_html + status + queue_card + stats + err_html + ctrl + watch_card + table + log + "</div>", head_extra))
 
     def do_POST(self):
         base = "/" + self.cfg["panel_path"]
@@ -1291,7 +1787,9 @@ class Panel(BaseHTTPRequestHandler):
             ip = val("ip")
             nodes = enrich(fetch_nodes())
             tgt = next((n for n in nodes if n["ip"] == ip), None)
-            if tgt: bg(connect_node, cfg, tgt)
+            if tgt and not switch_busy():
+                set_switch(tgt, "connecting", "正在切换到 %s（%s）…" % (tgt["ip"], tgt["cc"]))
+                bg(lambda: connect_node(cfg, tgt, track_switch=True))
             else:
                 self.send_response(303); self.send_header("Location", base + "/"); self.end_headers()
         elif action == "/mode":
@@ -1348,16 +1846,6 @@ def main():
         import collections
         print("节点 %d 个，国家 %d 个" % (len(nodes), len(set(collections.Counter(n['cc'] for n in nodes)))))
         print(collections.Counter(n["cc"] for n in nodes).most_common(10))
-    elif cmd == "countries":
-        nodes = enrich(fetch_nodes())
-        agg = {}
-        for n in nodes:
-            a = agg.setdefault(n["cc"], {"name": n["country"], "total": 0, "res": 0})
-            a["total"] += 1
-            if n.get("residential") is True: a["res"] += 1
-        print("可选国家（共 %d 个，节点 %d 个）：" % (len(agg), len(nodes)))
-        for cc, a in sorted(agg.items(), key=lambda kv: -kv[1]["total"]):
-            print("  %-3s %-24s %4d 个（家宽 %d）" % (cc, a["name"][:24], a["total"], a["res"]))
     elif cmd == "list":
         cc = (sys.argv[2] if len(sys.argv) > 2 else "").upper() or None
         for n in rank(enrich(fetch_nodes()), cc)[:10]:
@@ -1411,11 +1899,17 @@ def main():
             info = wst.get(ccw, {})
             print(" ", ccw, "家宽", info.get("count", 0), "个 | 最近检查", info.get("checked", "—"))
     elif cmd == "serve":
-        # 启动对账：state 记着已连接、但 tun 设备不在 = 关机/重启前的残影连接，
+        # v5：先初始化策略路由（双隧道可用性）；失败则回落单隧道（setup_dual 内记事件）
+        try:
+            if hasattr(TUNNEL, "setup_dual"): TUNNEL.setup_dual()
+        except Exception as ex:
+            print("[serve] setup_dual error:", ex, flush=True)
+        # 启动对账：state 记着已连接、但两条 tun 设备都不在 = 关机/重启前的残影连接，
         # 清掉让面板与状态如实显示未连接（手动模式下也不会因此自动连接）
         st0 = get_state()
-        if st0.get("current") and not os.path.exists("/sys/class/net/" + TUN_DEV):
-            st0["current"] = None; st0["fail_count"] = 0; set_state(st0)
+        if st0.get("current") and not (os.path.exists("/sys/class/net/" + TUN_DEV_A)
+                                       or os.path.exists("/sys/class/net/" + TUN_DEV_B)):
+            st0["current"] = None; st0["standby"] = None; st0["fail_count"] = 0; set_state(st0)
             add_event("启动对账：无隧道设备，已清除残留的连接状态")
         print("[gatecore] 面板 http://%s:%d/%s/ （账号见 config.json）" % (
             cfg["panel_bind"], cfg["panel_port"], cfg["panel_path"]), flush=True)
