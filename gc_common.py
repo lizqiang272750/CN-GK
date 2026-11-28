@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""gc_common — gatecore v5.5 共享基础：常量、状态文件读写、事件/切换横幅。
+
+不依赖其他 gc_* 模块。_G/_bind 是拆分后的补丁传播机制：入口把
+自身的 globals() 挂到 gc_common._G 上，测试打补丁改入口命名空间后，
+各模块函数在入口用 _bind 重绑定一次，即可看到补丁后的版本
+（生产环境 _G 里的就是本模块的原函数，重绑定是空操作）。"""
+import base64, csv, hashlib, io, ipaddress, json, math, os, random, re
+import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+_G = {}
+
+def _bind(*names):
+    """从入口命名空间（_G）取出一组名字（测试打补丁后可见）。"""
+    return tuple(_G[n] for n in names)
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+
+DATA = os.environ.get("GATECORE_DATA", BASE)
+
+API_URLS = [
+    "https://www.vpngate.net/api/iphone/",   # 官方主源（https）
+    "http://www.vpngate.net/api/iphone/",    # 官方备用路径（http）
+    # 第三方镜像：GitHub + jsDelivr 转存的官方 CSV（每小时更新）。官方每次只返回
+    # 全部志愿者的一小部分子集，各快照差异很大，多源并集能显著扩大节点池。
+    "https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@latest/data/vpngate.csv",
+    "https://fastly.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@latest/data/vpngate.csv",
+    # v5.4 自建镜像（2026-11-28）：本机每小时抓官方 CSV，file:// 本地文件，
+    # 替代第三方镜像依赖；路径可用环境变量 GATECORE_MIRROR_FILE 覆盖，默认
+    # /opt/gatecore/mirror/vpngate.csv；文件不存在或校验失败时 _fetch_one 抛异常，
+    # fetch_nodes 容忍单个源失败，不影响其余 4 个源与旧池。
+    "file://" + os.environ.get("GATECORE_MIRROR_FILE", "/opt/gatecore/mirror/vpngate.csv"),
+]
+
+POOL_TTL = 172800   # 累积池：保留最后在线 48 小时内的节点
+
+# --- E2 调低（2026-11-27，用户要求：E2 只有 1/8 核 CPU、1 GB 内存，
+#     当天已因资源耗尽宕机两次，任何新增后台任务都必须在 E2 承受范围内，
+#     宁可少功能也不可再卡死。上游默认值：轮探每 60 秒、每批 48 个、池上限 1200）---
+POOL_MAX = 1200     # 累积池上限，超出丢最久未见的（跟上游 1200；用户定：池子扩大是本次更新的主要点，不压）
+
+PROBE_INTERVAL_SEC = 300  # 可达轮探间隔秒（上游 60；E2 改 5 分钟一轮，线程 churn 约降 10 倍）
+
+PROBE_BATCH = 24    # 每轮轮探节点数（上游 48；E2 改 24）
+
+TUN_DEV = os.environ.get("GATECORE_TUN", "geotun0")
+
+# v5 双隧道：主/备 tun 设备与策略路由（fwmark + ip rule/路由表）。
+# 主标记 0x1 走“当前活动表”：两条 ip rule（0x1→100 优先 100，0x1→101 优先 101）
+# 常驻，翻转只删/加其中一条（单条 netlink 操作，原子）；0x2/0x3 是固定指向
+# 表 100/101 的验证标记，供备用隧道出口验证用（不扰动主路由）。两张表平时
+# 默认都是 blackhole——无隧道时标记流量直接丢掉，绝不漏到直连（fail-closed）。
+TUN_DEV_A = TUN_DEV
+
+TUN_DEV_B = os.environ.get("GATECORE_TUN2", "geotun1")
+
+TABLE_A, TABLE_B = 100, 101
+
+FW_MARK_MAIN, FW_MARK_A, FW_MARK_B = 0x1, 0x2, 0x3
+
+EXIT_CHECK_URL = "http://ip-api.com/json/?fields=status,query,country,countryCode,isp,org"
+
+
+def p(*names): return os.path.join(DATA, *names)
+
+
+# ---------------------------------------------------------------- config/state
+def load_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f: return json.load(f)
+    except Exception: return default
+
+
+def save_json(path, obj):
+    # 临时名带 pid+线程号：面板/健康/轮探等多个线程（及 CLI 进程）会并发存同一文件，
+    # 共用同一个 .tmp 时 os.replace 会互相抢文件（ENOENT），甚至覆盖彼此内容。
+    tmp = "%s.tmp.%d.%d" % (path, os.getpid(), threading.get_ident())
+    with open(tmp, "w", encoding="utf-8") as f: json.dump(obj, f, ensure_ascii=False, indent=1)
+    # 保留属主与权限: 原文件在则跟随原文件, 否则跟随所在目录。
+    # 否则 root 保存会把属主翻转, 低权限进程 (如守候巡查) 读不到文件时
+    # 可能误判"配置不存在"而重建凭据 (2026-11-22 实际发生过)。
+    try:
+        ref = path if os.path.exists(path) else os.path.dirname(path)
+        st = os.stat(ref)
+        os.chown(tmp, st.st_uid, st.st_gid)
+        if os.path.exists(path): os.chmod(tmp, st.st_mode & 0o7777)
+    except Exception: pass
+    os.replace(tmp, path)
+
+
+def get_config():
+    path = p("config.json")
+    if not os.path.exists(path):
+        cfg = {
+            "gateway_port": int(os.environ.get("GATECORE_PORT", "18500")),
+            "gateway_user": "gate",
+            "gateway_pass": hashlib.sha256(os.urandom(32)).hexdigest()[:16],
+            "panel_port": int(os.environ.get("GATECORE_PANEL_PORT", "18787")),
+            "panel_bind": os.environ.get("GATECORE_PANEL_BIND", "127.0.0.1"),
+            "panel_path": hashlib.sha256(os.urandom(32)).hexdigest()[:10],
+            "panel_user": "admin",
+            "panel_pass": hashlib.sha256(os.urandom(32)).hexdigest()[:16],
+        }
+        save_json(path, cfg)
+        try: os.chmod(path, 0o600)
+        except Exception: pass
+        print("[config] 已生成 config.json（网关/面板凭据在内，0600）", flush=True)
+        return cfg
+    cfg = load_json(path, None)
+    if cfg is None:
+        # 文件存在却读不到/解析失败 (如权限被改、内容损坏): 宁可报错退出,
+        # 绝不静默重建一份新凭据——那会让网关与客户端凭据悄无声息地分家。
+        raise SystemExit("[config] config.json 存在但无法读取或解析, 拒绝静默重建: " + path)
+    return cfg
+
+
+def get_state():
+    return load_json(p("state.json"), {"mode": "manual", "cc": "", "current": None,
+                                       "fail_count": 0, "events": [],
+                                       "watch": [], "watch_interval": 900, "watch_hits": [],
+                                       "favorites": [], "fav_status": {},
+                                       "dual": {"available": False, "active_dev": None, "standby_dev": None},
+                                       "standby": None})
+
+def set_state(st): save_json(p("state.json"), st)
+
+
+def add_event(msg):
+    get_state, set_state = _bind("get_state", "set_state")
+    st = get_state()
+    st.setdefault("events", []).append({"t": time.strftime("%H:%M:%S"), "msg": msg})
+    st["events"] = st["events"][-50:]
+    set_state(st)
+    print("[event]", msg, flush=True)
+
+
+def set_switch(node, status, msg):
+    """写切换状态（面板顶部横幅用）：status=connecting/success/failed/refused。"""
+    get_state, set_state = _bind("get_state", "set_state")
+    st = get_state()
+    st["switch"] = {"target": node.get("ip", ""), "cc": node.get("cc", ""),
+                    "status": status, "msg": msg, "t": time.strftime("%H:%M:%S"),
+                    "ts": time.time()}
+    set_state(st)
+
+
+def switch_busy():
+    """是否有切换正在进行（15 秒内）——防重复点切换，与横幅 15 秒超时一致。"""
+    get_state, = _bind("get_state")
+    sw = get_state().get("switch") or {}
+    try:
+        return sw.get("status") == "connecting" and (time.time() - float(sw.get("ts", 0))) < 15
+    except Exception:
+        return False

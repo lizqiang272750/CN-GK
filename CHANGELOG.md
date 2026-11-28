@@ -2,6 +2,16 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## v5.5 — 2026-11-28
+
+单文件拆分为多模块，零行为变化：
+
+- `gatecore.py`（1927 行）拆为 5 个模块 + 1 个入口：`gc_common.py`（常量/状态读写/事件横幅）、`gc_nodes.py`（节点池抓取/分类/排序）、`gc_probe.py`（可达轮探）、`gc_tunnel.py`（Router/DualTunnel/网关/连接与健康检查）、`gc_panel.py`（面板小工具 esc/flag）；入口 `gatecore.py` 只保留 sys.path、重导出、CSS、Panel 类与 main()，服务启动命令不变（`python3 /opt/gatecore/gatecore.py serve`）。
+- 例外：Panel 类与 CSS 留在入口（不在 `gc_panel.py`），因为测试 `test_probe_e2.py` 的 P6 直接读入口文件源码并要求其中含有 alive 过滤器与 `.pdot` 样式；移走会让 P6 失败，而任务要求不改测试文件。
+- 拆分机制：测试在入口模块对象上打补丁；各模块函数在入口用 `gc_common._bind()` 重绑定一次，即可看到补丁后的版本（生产环境重绑定是空操作）。
+- 验证：6 个文件全部编译通过；4 个测试套件共 157 个断言全部通过；逐函数比对确认除 `_bind` 行与 ROUTER 回退行外无任何逻辑差异；API_URLS、POOL_MAX、PROBE_INTERVAL_SEC、PROBE_BATCH、TUN_DEV 等常量与原文件完全一致。
+- CI：py_compile 列表加上 5 个新模块。
+
 ## v5.4.1 — 2026-11-28
 
 仓库整理，无行为变化（E2 上跑的 v5.4 不必重部署）：
