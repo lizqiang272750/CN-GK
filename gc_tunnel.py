@@ -1232,7 +1232,7 @@ def _health_tick(cfg, ctx):
         ctx["last_fav"] = time.time()
         try: fav_probe()
         except Exception as ex: print("[fav] error:", ex, flush=True)
-    # v5.7：隧道验证每 5 分钟一轮（见 verify_round）：收藏优先，再按评分验
+    # v5.7：隧道验证每 3 分钟一轮（见 verify_round）：收藏优先，再按评分验
     # 轮探通过的节点；不依赖有没有收藏。fav_verify 仍保留（测试用），
     # 生产路径已由 verify_round 覆盖（收藏在每轮里先验）。
     if time.time() - ctx.get("last_verify", 0) >= VERIFY_INTERVAL_SEC:

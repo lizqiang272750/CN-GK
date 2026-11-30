@@ -34,6 +34,10 @@ state files) like test_verified_switch.py.
   W34 v5.10: node_key hostname-based; history compat read (old IP key)
   W35 v5.10: panel shows last disconnect on the current card
   W36 v5.10: panel pool stats grouped by cause
+  W37 v5.11: dev+AUTH_FAILED log → node_auth (not local_dev)
+  W38 v5.11: dev failure with clean log stays local_dev
+  W39 v5.11: fav_probe preserves why/why_text/fails/last_ok
+  W40 v5.11: local_dev record is re-verified next round (corrects misclassification)
 """
 import importlib.util
 import json
@@ -388,19 +392,25 @@ results.append(check("W4 favorite also written to fav_status",
 
 # ---------------- W5: per-round cap ----------------
 e = Env(pool=POOL + [node("203.0.113.24", "US", "United States", rank=50),
-                     node("203.0.113.25", "US", "United States", rank=10)]); e.install()
+                     node("203.0.113.25", "US", "United States", rank=10),
+                     node("203.0.113.26", "US", "United States", rank=5),
+                     node("203.0.113.27", "US", "United States", rank=3),
+                     node("203.0.113.28", "US", "United States", rank=1)]); e.install()
 e.set_current(JP)
 e.state["favorites"] = ["198.51.100.10"]
 e.state["fav_status"] = {"198.51.100.10": {"ok": True, "ms": 36, "inpool": True, "t": "12:00:00"}}
-_probe_ok("203.0.113.21", "203.0.113.22", "203.0.113.23", "203.0.113.24", "203.0.113.25")
-e.tun.ok_ips = {"198.51.100.10", "203.0.113.21", "203.0.113.22", "203.0.113.23", "203.0.113.24", "203.0.113.25"}
-e.tun.exit_ok_ips = {"198.51.100.10", "203.0.113.21", "203.0.113.22", "203.0.113.23", "203.0.113.24", "203.0.113.25"}
+_probe_ok("203.0.113.21", "203.0.113.22", "203.0.113.23", "203.0.113.24", "203.0.113.25",
+          "203.0.113.26", "203.0.113.27", "203.0.113.28")
+e.tun.ok_ips = {"198.51.100.10", "203.0.113.21", "203.0.113.22", "203.0.113.23", "203.0.113.24", "203.0.113.25",
+                "203.0.113.26", "203.0.113.27", "203.0.113.28"}
+e.tun.exit_ok_ips = {"198.51.100.10", "203.0.113.21", "203.0.113.22", "203.0.113.23", "203.0.113.24", "203.0.113.25",
+                     "203.0.113.26", "203.0.113.27", "203.0.113.28"}
 n = gc.verify_round({})
 starts = [ev for ev in e.tun.log if ev[0] == "start_idle"]
-results.append(check("W5 default cap is VERIFY_PER_ROUND (5)",
-                     n == 5 and len(starts) == 5, str((n, starts))))
+results.append(check("W5 default cap is VERIFY_PER_ROUND (8)",
+                     n == 8 and len(starts) == 8, str((n, starts))))
 results.append(check("W5 lowest-rank node not verified this round",
-                     "203.0.113.25" not in e.state.get("verify_status", {}),
+                     "203.0.113.28" not in e.state.get("verify_status", {}),
                      str(e.state.get("verify_status"))))
 
 # ---------------- W6: TTL — fresh not re-verified, stale re-verified ----------------
@@ -1007,6 +1017,100 @@ results.append(check("W36 panel pool stats grouped by cause",
                      "池子验证" in _html2 and "已验证 1" in _html2 and "节点无响应 1" in _html2
                      and "出口不通 1" in _html2,
                      _html2[_html2.find("池子验证") - 20:_html2.find("池子验证") + 150] if "池子验证" in _html2 else _html2[:500]))
+
+# ---------------- W37: v5.11 — dev failure with AUTH_FAILED in log → node_auth (not local_dev) ----------------
+# Regression for the 2026-11-30 15:52 openvpn2.log case: TCP+TLS ok, then AUTH_FAILED;
+# OpenVPN exits and removes the tun device, so Slot.start returns "dev", but the real
+# cause is node_auth. _build_why must read the log for "dev" too.
+e = Env(dual=True); e.install()
+e.set_current(JP)
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
+_probe_ok("203.0.113.21")
+e.tun.dev_fail_ips = {"203.0.113.21"}
+_log = os.path.join(DATA, "openvpn2.log")
+open(_log, "w", encoding="utf-8").write(
+    "2026-11-30 15:52:13 TCP connection established with [AF_INET]115.179.206.241:443\n"
+    "2026-11-30 15:52:14 [opengw.net] Peer Connection Initiated with [AF_INET]115.179.206.241:443\n"
+    "2026-11-30 15:52:15 SENT CONTROL [opengw.net]: 'PUSH_REQUEST' (status=1)\n"
+    "2026-11-30 15:52:16 AUTH: Received control message: AUTH_FAILED\n"
+    "2026-11-30 15:52:16 SIGTERM[soft,auth-failure] received, process exiting\n")
+try:
+    n = gc.verify_round({})
+finally:
+    try: os.remove(_log)
+    except Exception: pass
+_vs = e.state["verify_status"].get("203.0.113.21", {})
+_pool = json.load(open(os.path.join(DATA, "nodes.json"), encoding="utf-8"))
+_dead = json.load(open(os.path.join(DATA, "dead.json"), encoding="utf-8"))
+results.append(check("W37 dev+AUTH_FAILED log classified as node_auth (not local_dev)",
+                     _vs.get("why") == "node_auth" and _vs.get("why_text") == "认证失败", str(_vs)))
+results.append(check("W37 auth failure is evicted (permanent)",
+                     "203.0.113.21" not in {x["ip"] for x in _pool} and "203.0.113.21" in _dead,
+                     str(([x["ip"] for x in _pool], _dead))))
+
+# ---------------- W38: v5.11 — dev failure with no node-side keyword in log → local_dev ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
+_probe_ok("203.0.113.21")
+e.tun.dev_fail_ips = {"203.0.113.21"}
+_log = os.path.join(DATA, "openvpn2.log")
+open(_log, "w", encoding="utf-8").write(
+    "2026-11-30 15:00:00 OpenVPN 2.5.11 x86_64-pc-linux-gnu\n"
+    "2026-11-30 15:00:00 library versions: OpenSSL 3.0.2\n")
+try:
+    n = gc.verify_round({})
+finally:
+    try: os.remove(_log)
+    except Exception: pass
+_vs = e.state["verify_status"].get("203.0.113.21", {})
+_pool = json.load(open(os.path.join(DATA, "nodes.json"), encoding="utf-8"))
+_dead = json.load(open(os.path.join(DATA, "dead.json"), encoding="utf-8"))
+results.append(check("W38 dev failure with clean log stays local_dev",
+                     _vs.get("why") == "local_dev" and _vs.get("why_text") == "本机 tun 失败", str(_vs)))
+results.append(check("W38 local failure is not evicted",
+                     "203.0.113.21" in {x["ip"] for x in _pool} and not _dead,
+                     str(([x["ip"] for x in _pool], _dead))))
+
+# ---------------- W39: v5.11 — fav_probe keeps why/why_text/fails/last_ok ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
+_now = time.time()
+e.state["favorites"] = ["203.0.113.21"]
+e.state["fav_status"] = {"203.0.113.21": {"ok": True, "ms": 36, "inpool": True, "t": "15:00:00",
+    "verified": False, "vt": _now - 100, "vms": None, "vexit": None,
+    "why": "node_auth", "why_text": "认证失败", "fails": 1, "last_ok": None}}
+gc.fav_probe()
+_fs = e.state["fav_status"].get("203.0.113.21", {})
+results.append(check("W39 fav_probe preserves failure cause fields",
+                     _fs.get("why") == "node_auth" and _fs.get("why_text") == "认证失败"
+                     and _fs.get("fails") == 1 and "last_ok" in _fs, str(_fs)))
+
+# ---------------- W40: v5.11 — local_dev record is re-verified next round (corrects misclassification) ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
+_probe_ok("203.0.113.21")
+_now = time.time()
+# v5.10 前的误判记录：local_dev、新鲜（TTL 内），本应等 30 分钟才重验；v5.11 下一轮就重验。
+e.state["verify_status"] = {"203.0.113.21": {"verified": False, "vt": _now - 100, "vms": None, "vexit": None, "why": "local_dev", "why_text": "本机 tun 失败", "fails": 0, "last_ok": None}}
+e.tun.dev_fail_ips = {"203.0.113.21"}
+_log = os.path.join(DATA, "openvpn2.log")
+open(_log, "w", encoding="utf-8").write(
+    "2026-11-30 15:00:00 AUTH: Received control message: AUTH_FAILED\n")
+try:
+    n = gc.verify_round({})
+finally:
+    try: os.remove(_log)
+    except Exception: pass
+_vs = e.state["verify_status"].get("203.0.113.21", {})
+results.append(check("W40 local_dev record is re-verified and gets the true cause",
+                     _vs.get("why") == "node_auth" and _vs.get("why_text") == "认证失败", str(_vs)))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

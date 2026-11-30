@@ -71,6 +71,12 @@ def fav_probe():
             status[ip]["vt"] = _old.get("vt")
             status[ip]["vms"] = _old.get("vms")
             status[ip]["vexit"] = _old.get("vexit")
+            # v5.11：连同失败原因一起保留，否则每 5 分钟一次的轻探会把
+            # 验证原因（why/why_text/fails/last_ok）洗掉，面板就看不到原因。
+            status[ip]["why"] = _old.get("why")
+            status[ip]["why_text"] = _old.get("why_text")
+            status[ip]["fails"] = _old.get("fails", 0) or 0
+            status[ip]["last_ok"] = _old.get("last_ok")
     st = get_state(); st["fav_status"] = status; set_state(st)
 
 
@@ -101,10 +107,12 @@ TRANSIENT_TTL_SEC = 1800  # 暂时失败重验 TTL（30 分钟）
 
 def _build_why(slot, reason):
     """建隧道失败的原因码。reason 是 start_idle 的返回值（ok/node/dev/busy）。
-    'node' 时再读空闲槽 OpenVPN 日志关键字细分；读不到日志就归大类
-    node_noresponse（不知道的就说不知道，不硬编）。"""
-    if reason == "dev":
-        return "local_dev"
+    v5.11：reason='dev' 时也要读空闲槽 OpenVPN 日志——'dev' 只表示 tun 设备
+    不存在，而 OpenVPN 认证失败/配置无效/连接被拒时退出前会顺手删掉已建好的
+    tun 设备，设备不在不等于本机问题。日志里有节点侧关键字就按节点原因记，
+    日志里没有才回 local_dev（真建不出 tun 设备）。'busy' 是空闲槽被占，
+    本机调度问题。读不到日志时 'dev' 回 local_dev、'node' 回 node_noresponse
+    （不知道的就说不知道，不硬编）。"""
     if reason == "busy":
         return "local_dev"  # 空闲槽被占：本机调度问题，不是节点之过
     try:
@@ -122,9 +130,11 @@ def _build_why(slot, reason):
             return "node_config"
         if "connection refused" in low or "connection reset" in low:
             return "node_refused"
+        if reason == "dev":
+            return "local_dev"
         return "node_noresponse"
     except Exception:
-        return "node_noresponse"
+        return "local_dev" if reason == "dev" else "node_noresponse"
 
 
 def _verify_write(ip, verified, ms, exit_ip, why=None):
@@ -281,17 +291,19 @@ def fav_verify(cfg=None):
 def verify_round(cfg=None, limit=None):
     """v5.7：对所有轮探通过的节点做真实隧道验证（不只收藏），结果写进
     state['verify_status']，面板主节点表据此标“✓ 已验证可切换”/“隧道验证失败”。
-    由 _health_tick 每 5 分钟调一轮（VERIFY_INTERVAL_SEC）。
+    由 _health_tick 每 3 分钟调一轮（VERIFY_INTERVAL_SEC）。v5.11：300→180 秒。
     优先级：(a) 收藏节点最先（30 分钟 TTL，沿用 fav_verify 的行为）；
     (b) 再按评分从高到低验轮探通过的非收藏节点（2 小时 TTL），这样用户看的
     高分节点先被验到。只在空闲槽上做，绝不动当前连接；切换进行时整轮跳过。
-    速率（E2 安全）：每轮最多 VERIFY_PER_ROUND（5）个。单个验证约 10–20 秒
+    速率（E2 安全）：每轮最多 VERIFY_PER_ROUND（8）个。单个验证约 10–20 秒
     （建隧道 15 秒上限 + 验出口 8 秒上限，基本是等网络，CPU 几乎空闲），
-    一轮约 50–100 秒，每 5 分钟只占 17–33% 的时间，且同一时刻最多 1 个
+    一轮约 80–160 秒，每 3 分钟占约一半时间，且同一时刻最多 1 个
     OpenVPN 进程（逐个建、验完即停，不堆积），比已有的 24 线程并行轮探轻；
-    15 个节点的国家视图约 3 轮（15 分钟）验完。单轮另有
-    VERIFY_ROUND_BUDGET_SEC（120 秒）兜底，超时即停。失败也记下来（隧道建
+    15 个节点的国家视图约 2 轮（6 分钟）验完。单轮另有
+    VERIFY_ROUND_BUDGET_SEC（150 秒）兜底，超时即停。失败也记下来（隧道建
     不起来或验出口不过），按同一 TTL 算，过期前不重复验，不会反复撞死节点。
+    v5.11：没有原因、或原因存疑（local_dev 可能是误判）的失败记录优先验，
+    用户先看到这些节点真正的原因。
     返回本轮实际验证的节点数（当前节点快捷标记也算 1 个，不建隧道所以不耗资源）。
     v5.8：验证中把 {status:'正在验证', ip, done, total, since} 写进 state['standby']
     （面板备用隧道卡片与节点行据此显示），验完清掉；每验完一个记 state['last_verify']。
@@ -349,14 +361,26 @@ def verify_round(cfg=None, limit=None):
         _e = _last_entry(ip)
         if _e.get("verified") is False and not _e.get("why"):
             return True
+        # v5.11：local_dev 记录可能是 _build_why 未读日志的误判（节点认证失败等
+        # 也会被记成本机问题），下一轮就重验以拿到真正原因。
+        if _e.get("verified") is False and _e.get("why") == "local_dev":
+            return True
         _ttl = ttl
         if _e.get("verified") is False and _e.get("why") in TRANSIENT_WHYS:
             _ttl = min(ttl, TRANSIENT_TTL_SEC)
         return (now - _last_vt(ip)) >= _ttl
 
+    def _no_why(ip):
+        # v5.11：没有原因、或原因存疑（local_dev 可能是 _build_why 未读日志的
+        # 误判）的失败记录优先验，用户先看到这些节点真正的原因。
+        _e = _last_entry(ip)
+        if _e.get("verified") is False and (not _e.get("why") or _e.get("why") == "local_dev"):
+            return 1
+        return 0
+
     # (a) 收藏：最久未验证的先（30 分钟 TTL）。
     fav_cands = [ip for ip in favs if _stale(ip, FAV_VERIFY_TTL_SEC)]
-    fav_cands.sort(key=lambda ip: _last_vt(ip))
+    fav_cands.sort(key=lambda ip: (-_no_why(ip), _last_vt(ip)))
     # (b) 轮探通过的非收藏：评分从高到低（2 小时 TTL）。
     nodes = enrich(fetch_nodes())
     by_ip = {n["ip"]: n for n in nodes}
@@ -364,7 +388,7 @@ def verify_round(cfg=None, limit=None):
     nf_cands = [n for n in nodes
                 if n["ip"] in probe_ok and n["ip"] not in favset
                 and _stale(n["ip"], VERIFY_TTL_SEC)]
-    nf_cands.sort(key=lambda n: -float(n.get("rank", 0) or 0))
+    nf_cands.sort(key=lambda n: (-_no_why(n["ip"]), -float(n.get("rank", 0) or 0)))
     # 合并成一列待验 IP（收藏先），并取到节点对象（不在池中则跳过）。
     targets = [(ip, by_ip.get(ip)) for ip in fav_cands]
     targets += [(n["ip"], n) for n in nf_cands]

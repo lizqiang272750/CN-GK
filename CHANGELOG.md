@@ -2,6 +2,16 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## v5.11 — 2026-11-30
+
+**修 v5.10 上线后暴露的真问题**：v5.10 部署后两轮验证全军覆没，`openvpn2.log`（15:52:13）白纸黑字写着 `AUTH: Received control message: AUTH_FAILED`——TCP 通了、TLS 握手过了，服务器拒了认证。但 `_build_why` 一看 `start_idle` 回的 `dev`（tun 设备不存在）想都不想就写成 `local_dev`（本机 tun 失败），根本没读日志。真相是：OpenVPN 认证失败退出时会顺手删掉已建好的 tun 设备，设备不在不等于本机问题，节点侧的错全被记成本机问题，原因全错了，节点是好是坏根本没测出来。
+
+- **建隧道失败原因纠正（`gc_probe.py` `_build_why`）**：`reason='dev'` 时也读空闲槽 OpenVPN 日志——`AUTH_FAILED`/证书问题 → 认证失败，`Options error` → 配置无效，`Connection refused/reset` → 连接被拒；日志里没有节点侧关键字才回 `local_dev`（真建不出 tun 设备）。`busy`（空闲槽被占）仍是本机调度问题。读不到日志时 `dev` 回 `local_dev`、`node` 回 `node_noresponse`。
+- **`local_dev` 旧记录重验（`verify_round` 的 `_stale`）**：`why='local_dev'` 的失败记录视为过期，下一轮就重验拿真正原因——v5.10 前被误判成本机问题的节点，部署 v5.11 后第一轮就纠正。
+- **`fav_probe` 保留原因（`gc_probe.py` `fav_probe`）**：每 5 分钟重建收藏状态时，连同 `why`/`why_text`/`fails`/`last_ok` 一起保留（之前只保留 `verified/vt/vms/vexit`，原因每 5 分钟被洗掉一次）。
+- **提速（`gc_common.py`）**：`VERIFY_PER_ROUND` 5→8、`VERIFY_INTERVAL_SEC` 300→180 秒（3 分钟一轮）、`VERIFY_ROUND_BUDGET_SEC` 120→150 秒。备用隧道少闲着，原因出现得更快。无原因、或原因存疑（`local_dev`）的失败记录优先验。面板“每 5 分钟一轮”文案同步改成 3 分钟。
+- **测试**：`test_verify_v57.py` 新增 W37–W40（`dev`+`AUTH_FAILED` 日志判认证失败且淘汰、干净日志的 `dev` 仍是本机问题且不淘汰、`fav_probe` 保留原因字段、`local_dev` 记录下一轮重验拿真正原因）；W5 旧测试按新上限对齐（每轮 8 个，9 个候选验 8 个、最低分不验）。6 套测试全部通过：`test_verify_v57.py` 87/87、`test_verified_switch.py` 45/45、`test_switch-v5.2.py` 116/116、`test_probe_e2.py`、`test_country_fix.py`（10 PASS）、`test_v52_direct.py` 全过。
+
 ## v5.10 — 2026-11-30
 
 **一次做完优化方案的剩余全部内容（原计划的 v5.10 + v5.11，不再分版）**：v5.9 上线后发现面板上看不到失败原因——v5.9 之前的失败记录里没有 `why` 字段，而验证轮次只按时间判过期，TTL 内不重验，所以原因一直补不上。本版先修这个缺口，再把断开诊断、主机名身份、按原因处置一次全部做完。

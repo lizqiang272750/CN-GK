@@ -372,7 +372,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>G</div></div><div><h1>GATECORE</h1><div class=ver>家宽出口核心 · VPN GATE · v5.10</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>G</div></div><div><h1>GATECORE</h1><div class=ver>家宽出口核心 · VPN GATE · v5.11</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -500,7 +500,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>GATECORE v5.10</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>GATECORE v5.11</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -599,12 +599,12 @@ class Panel(BaseHTTPRequestHandler):
             if _verified_n:
                 qsum = "已验证可切换：%d 个（点切换基本秒连）" % _verified_n
             else:
-                qsum = "暂无已验证可切换节点 — 后台每 5 分钟一轮验证（收藏优先），验证通过后这里会标出"
+                qsum = "暂无已验证可切换节点 — 后台每 3 分钟一轮验证（收藏优先），验证通过后这里会标出"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
             <h2>冷备队列 <span class=tag>收藏驱动</span></h2>
             <div class=mut style='margin-bottom:10px'>%s</div>
             %s
-            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。智能自动 / 固定国家模式下，主节点断开时按此队列顺序从收藏中顺延连接（已验证的优先）；收藏全部不可用时回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。轻探状态每 5 分钟刷新，隧道验证每 5 分钟一轮、每轮最多 5 个（收藏优先），收藏有效期 30 分钟。</div></div>""" % (qsum, "".join(qrows))
+            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。智能自动 / 固定国家模式下，主节点断开时按此队列顺序从收藏中顺延连接（已验证的优先）；收藏全部不可用时回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。轻探状态每 5 分钟刷新，隧道验证每 3 分钟一轮、每轮最多 8 个（收藏优先），收藏有效期 30 分钟。</div></div>""" % (qsum, "".join(qrows))
         else:
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
             <h2>冷备队列 <span class=tag>收藏驱动</span></h2>
