@@ -137,12 +137,19 @@ def get_config():
 
 
 def get_state():
-    return load_json(p("state.json"), {"mode": "manual", "cc": "", "current": None,
+    st = load_json(p("state.json"), {"mode": "manual", "cc": "", "current": None,
                                        "fail_count": 0, "events": [],
                                        "watch": [], "watch_interval": 900, "watch_hits": [],
-                                       "favorites": [], "fav_status": {},
+                                       "likes": [],
                                        "dual": {"available": False, "active_dev": None, "standby_dev": None},
                                        "standby": None})
+    # v5.12：收藏改点赞——旧 state.json 里的 favorites 迁移成 likes（只迁一次）。
+    # fav_status 是旧位置，留着兼容读（_vrec 两处取较新的一条），不再写。
+    if "likes" not in st and st.get("favorites"):
+        st["likes"] = [x for x in st["favorites"] if x]
+        try: save_json(p("state.json"), st)
+        except Exception: pass
+    return st
 
 def set_state(st): save_json(p("state.json"), st)
 

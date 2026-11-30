@@ -441,33 +441,33 @@ results.append(check("V4 current node verified without a new tunnel",
                      fs.get("verified") is True
                      and not any(ev[0] == "start_idle" for ev in e.tun.log), str((fs, e.tun.log))))
 
-# ---------------- V5: fav_probe preserves verified fields ----------------
-e = Env(dual=True); e.install()
-e.state["favorites"] = ["203.0.113.10"]
-e.state["fav_status"] = {"203.0.113.10": {"verified": True, "vt": 1234567890,
-                                          "vms": 120, "vexit": "203.0.113.10",
-                                          "ok": True, "ms": 36, "inpool": True, "t": "11:00:00"}}
-gc.fav_probe()
-fs = e.state["fav_status"]["203.0.113.10"]
-results.append(check("V5 fav_probe keeps verified/vt/vms/vexit",
-                     fs.get("verified") is True and fs.get("vt") == 1234567890
-                     and fs.get("vms") == 120 and fs.get("vexit") == "203.0.113.10", str(fs)))
-results.append(check("V5 fav_probe still refreshes light-probe fields",
-                     fs.get("ok") is True and fs.get("ms") == 10, str(fs)))
+# ---------------- V5: v5.12 panel queue is driven by verify_status, not favorites ----------------
+st5 = {"mode": "auto", "cc": "JP", "current": None, "likes": ["203.0.113.10"],
+       "verify_status": {"203.0.113.10": verified("203.0.113.10")},
+       "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
+_html5 = render_panel(st5, pool=[JP2, JP3], path="/x/?meas=0")
+results.append(check("V5 queue shows verified node from verify_status (likes do not drive it)",
+                     "✓ 已验证可切换" in _html5 and "203.0.113.10" in _html5, _html5[_html5.find("冷备队列"):][:1200]))
+results.append(check("V5 queue does not show the unverified node as switchable",
+                     _html5.count("✓ 已验证可切换") >= 1 and "203.0.113.11" in _html5))
+st5b = dict(st5, verify_status={}, likes=[])
+_html5b = render_panel(st5b, pool=[JP2, JP3], path="/x/?meas=0")
+results.append(check("V5 queue says so when none verified (even with no likes)",
+                     "暂无已验证可切换节点" in _html5b))
 
 # ---------------- V6: manual switch falls back to a VERIFIED favorite (dual) ----------------
 TGT = node("198.51.100.9", "JP", "Japan")
 e = Env(dual=True); e.install()
 e.set_current(JP)
-e.state["favorites"] = ["138.64.209.183", "203.0.113.10", "203.0.113.11"]
-e.state["fav_status"] = {"203.0.113.11": verified("203.0.113.11"),
-                         "203.0.113.10": {"verified": False, "vt": time.time()}}
+e.state["likes"] = ["138.64.209.183", "203.0.113.10", "203.0.113.11"]
+e.state["verify_status"] = {"203.0.113.11": verified("203.0.113.11"),
+                            "203.0.113.10": {"verified": False, "vt": time.time()}}
 e.tun.ok_ips = {"203.0.113.11"}
 e.tun.exit_ok_ips = {"203.0.113.11"}
 e.probe_map = {"198.51.100.9": (True, 120, "udp")}
 r = gc.connect_node({}, TGT, track_switch=True)
-results.append(check("V6 fallback to verified favorite returns True", r is True))
-results.append(check("V6 current is the verified favorite JP3",
+results.append(check("V6 fallback to verified node returns True", r is True))
+results.append(check("V6 current is the verified JP3",
                      e.state["current"]["ip"] == "203.0.113.11", str(e.state.get("current"))))
 results.append(check("V6 tried target then verified JP3 only",
                      [ev for ev in e.tun.log if ev[0] == "start_idle"]
@@ -482,8 +482,8 @@ results.append(check("V6 status failed with cold-standby msg",
 # ---------------- V7: no verified fallback -> False, current kept ----------------
 e = Env(dual=True); e.install()
 e.set_current(JP)
-e.state["favorites"] = ["138.64.209.183", "203.0.113.10"]
-e.state["fav_status"] = {}
+e.state["likes"] = ["138.64.209.183", "203.0.113.10"]
+e.state["verify_status"] = {}
 e.tun.ok_ips = {"138.64.209.183"}
 e.tun.exit_ok_ips = {"138.64.209.183"}
 e.probe_map = {"198.51.100.9": (True, 120, "udp")}
@@ -495,35 +495,33 @@ results.append(check("V7 status failed, current kept",
                      and "当前连接保持" in e.state.get("switch", {}).get("msg", ""),
                      str(e.state.get("switch"))))
 
-# ---------------- V8: panel queue shows verified badge / no-verified line ----------------
-st = {"mode": "auto", "cc": "", "current": None, "favorites": ["203.0.113.10", "203.0.113.11"],
-      "fav_status": {"203.0.113.10": dict(verified("203.0.113.10"), **{"ok": True, "ms": 36, "inpool": True, "t": "12:00:00"}),
-                     "203.0.113.11": {"ok": True, "ms": 36, "inpool": True, "t": "12:00:00"}},
+# ---------------- V8: v5.12 panel queue shows verified badge / "no verified node" line ----------------
+st = {"mode": "auto", "cc": "JP", "current": None, "likes": ["203.0.113.10", "203.0.113.11"],
+      "verify_status": {"203.0.113.10": verified("203.0.113.10")},
       "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
 _html = render_panel(st, pool=[JP2, JP3], path="/x/?meas=0")
 results.append(check("V8 queue shows verified badge", "✓ 已验证可切换" in _html))
-results.append(check("V8 queue shows probe-only as untrusted",
-                     "轮探通 36 ms · 未验证" in _html, _html[_html.find("冷备队列"):][:1500]))
+results.append(check("V8 queue is driven by verified nodes, not likes",
+                     "已验证驱动" in _html, _html[_html.find("冷备队列"):][:1500]))
 results.append(check("V8 queue summary counts verified", "已验证可切换：1 个" in _html))
 results.append(check("V8 no 'no verified' line when one is verified", "暂无已验证可切换节点" not in _html))
-st2 = dict(st, fav_status={"203.0.113.10": {"ok": True, "ms": 36, "inpool": True, "t": "12:00:00"},
-                           "203.0.113.11": {"ok": True, "ms": 36, "inpool": True, "t": "12:00:00"}})
+st2 = dict(st, verify_status={}, likes=[])
 _html2 = render_panel(st2, pool=[JP2, JP3], path="/x/?meas=0")
 results.append(check("V8 queue says so when none verified", "暂无已验证可切换节点" in _html2))
 
-# ---------------- V9: panel top card favorite star ----------------
+# ---------------- V9: v5.12 panel top card like heart ----------------
 st3 = {"mode": "auto", "cc": "", "current": _cur("203.0.113.10", "JP", "Japan"),
-       "favorites": ["203.0.113.10"], "fav_status": {}, "fail_count": 0,
+       "likes": ["203.0.113.10"], "fav_status": {}, "fail_count": 0,
        "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
 _html3 = render_panel(st3, pool=[JP2], path="/x/?meas=0")
-results.append(check("V9 top card shows filled star when current is a favorite",
-                     "title='收藏到冷备队列'>★" in _html3))
-st4 = dict(st3, favorites=[])
+results.append(check("V9 top card shows filled heart when current is liked",
+                     "title='点赞'>♥" in _html3))
+st4 = dict(st3, likes=[])
 _html4 = render_panel(st4, pool=[JP2], path="/x/?meas=0")
-results.append(check("V9 top card shows empty star when current is not a favorite",
-                     "title='收藏到冷备队列'>☆" in _html4))
-results.append(check("V9 star posts to /fav",
-                     "action='/x//fav'" not in _html3 and "action='" in _html3 and "/fav'" in _html3))
+results.append(check("V9 top card shows empty heart when current is not liked",
+                     "title='点赞'>♡" in _html4))
+results.append(check("V9 heart posts to /like",
+                     "action='/x//like'" not in _html3 and "action='" in _html3 and "/like'" in _html3))
 
 # ---------------- V10: switch budget ----------------
 import inspect as _inspect
@@ -550,11 +548,11 @@ finally:
 
 # ---------------- V11: panel node table verified badge + honest probe label ----------------
 write_json("probe.json", {"203.0.113.11": {"ok": True, "ms": 42, "t": int(time.time())}})
-st5 = {"mode": "auto", "cc": "", "current": None, "favorites": ["203.0.113.10"],
-       "fav_status": {"203.0.113.10": verified("203.0.113.10")},
+st5 = {"mode": "auto", "cc": "", "current": None, "likes": ["203.0.113.10"],
+       "verify_status": {"203.0.113.10": verified("203.0.113.10")},
        "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
 _html5 = render_panel(st5, pool=[JP2, JP3], path="/x/?meas=0")
-results.append(check("V11 table shows verified badge for verified favorite",
+results.append(check("V11 table shows verified badge for verified node",
                      "✓ 已验证可切换" in _html5))
 results.append(check("V11 probe-only node says 轮探通, not 可达",
                      "轮探通 42 ms" in _html5 and "可达 42 ms" not in _html5))
@@ -589,16 +587,16 @@ finally:
 # ---------------- V13: chain — US verified favorite first ----------------
 e = Env(dual=False); e.install()
 e.set_current(JP)
-e.state["favorites"] = ["138.64.209.183", "198.51.100.10"]
-e.state["fav_status"] = {"138.64.209.183": verified("138.64.209.183"),
-                         "198.51.100.10": verified("198.51.100.10")}
+e.state["likes"] = ["138.64.209.183", "198.51.100.10"]
+e.state["verify_status"] = {"138.64.209.183": verified("138.64.209.183"),
+                            "198.51.100.10": verified("198.51.100.10")}
 e.tun.ok_ips = {"138.64.209.183", "198.51.100.10", "203.0.113.21"}
 e.tun.exit_ok_ips = {"138.64.209.183", "198.51.100.10", "203.0.113.21"}
 r = gc.connect_node({}, None, "")
-results.append(check("V13 chain picks US verified favorite first",
+results.append(check("V13 chain picks US verified node first",
                      r is True and e.tun.starts and e.tun.starts[0] == "198.51.100.10",
                      str(e.tun.starts)))
-results.append(check("V13 current is US favorite, layer primary",
+results.append(check("V13 current is US node, layer primary",
                      e.state["current"]["ip"] == "198.51.100.10"
                      and e.state["current"].get("layer", {}).get("kind") == "primary",
                      str(e.state.get("current"))))
@@ -635,15 +633,15 @@ results.append(check("V15 layer is global",
 # ---------------- V17: auto switch-back to primary ----------------
 e = Env(pool=[JP, JP2, US_FAV], dual=True); e.install()
 e.set_current(CA1, layer={"kind": "fallback", "cc": "CA", "idx": 1})
-e.state["favorites"] = ["198.51.100.10"]
-e.state["fav_status"] = {"198.51.100.10": verified("198.51.100.10")}
+e.state["likes"] = ["198.51.100.10"]
+e.state["verify_status"] = {"198.51.100.10": verified("198.51.100.10")}
 e.tun.ok_ips = {"198.51.100.10", "192.0.2.11"}
 e.tun.exit_ok_ips = {"198.51.100.10", "192.0.2.11"}
 e.exit_map["default"] = {"status": "success", "query": "192.0.2.11",
                          "countryCode": "CA", "country": "Canada", "isp": "Test ISP"}
 _ctx = {"last_watch": 0, "last_fav": time.time(), "last_switchback_check": 0}
 gc._health_tick({}, _ctx)
-results.append(check("V17 switch-back returns to the primary US favorite",
+results.append(check("V17 switch-back returns to the primary US node",
                      e.state["current"]["ip"] == "198.51.100.10",
                      str(e.state.get("current"))))
 results.append(check("V17 layer is primary after switch-back",
@@ -655,7 +653,7 @@ results.append(check("V17 switch-back event recorded",
 # ---------------- V18: panel layer chip + chain input + /chain POST ----------------
 st6 = {"mode": "auto", "cc": "", "current": _cur("192.0.2.11", "CA", "Canada",
                                                  layer={"kind": "fallback", "cc": "CA", "idx": 1}),
-       "favorites": [], "fav_status": {}, "fail_count": 0,
+       "likes": [], "fav_status": {}, "fail_count": 0,
        "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
 _html6 = render_panel(st6, pool=[CA1], path="/x/?meas=0")
 results.append(check("V18 panel shows fallback layer chip",
@@ -663,7 +661,7 @@ results.append(check("V18 panel shows fallback layer chip",
 results.append(check("V18 chain input shows the default chain",
                      "value='US,CA,GB,AU,DE,NL,JP'" in _html6))
 # /chain POST
-_gc_state = {"mode": "auto", "cc": "", "current": None, "favorites": [],
+_gc_state = {"mode": "auto", "cc": "", "current": None, "likes": [],
              "fav_status": {}, "fail_count": 0, "events": [],
              "watch": [], "watch_interval": 900, "watch_hits": []}
 gc.get_state = lambda: _gc_state

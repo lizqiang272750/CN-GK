@@ -6,9 +6,9 @@ import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, VERIFY_INTERVAL_SEC, load_json, p, save_json, set_switch
+from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, VERIFY_INTERVAL_SEC, load_json, p, save_json, set_switch
 from gc_nodes import rank_score, hist_get
-from gc_probe import _dev_mark, _dev_table, fav_probe, fav_verify, verify_round, WHY_TEXT
+from gc_probe import _dev_mark, _dev_table, fav_verify, verify_round, WHY_TEXT
 
 class Router:
     """封装 ip rule/route 操作；所有方法失败返回 False，绝不抛异常。"""
@@ -720,28 +720,32 @@ def auto_chain():
 
 
 def _primary_ready(chain):
-    """主国家有没有可切换的节点（自动回切的触发判断）：先看收藏验证结果
+    """主国家有没有可切换的节点（自动回切的触发判断）：先看本国已验证结果
     （免费），再轻探主国家头部家宽节点（有实测历史的优先，最多 4 个）。
+    v5.12：收藏改点赞后，不再看收藏验证结果——看本国已验证节点（点赞的优先）。
     返回候选节点 dict 或 None。只做轻探，不建隧道、不动当前连接。"""
     if not chain: return None
     primary = chain[0]
     get_state, enrich, fetch_nodes, _preprobe, get_history = gc_common._bind(
         "get_state", "enrich", "fetch_nodes", "_preprobe", "get_history")
     st = get_state()
-    fav_status = st.get("fav_status", {})
+    vstat = st.get("verify_status", {}) or {}
+    likes = set(x for x in st.get("likes", []) if x)
     now = time.time()
     nodes = enrich(fetch_nodes())
     by_ip = {n["ip"]: n for n in nodes}
-    for ip in st.get("favorites", []):
-        v = fav_status.get(ip) or {}
+    # 本国已验证（有效期内）的节点，点赞的优先、其余按评分排。
+    _cc_nodes = [n for n in nodes if n.get("cc") == primary]
+    def _fresh_verified(n):
+        v = vstat.get(n["ip"]) or {}
         try:
-            fresh = v.get("verified") is True and (now - float(v.get("vt", 0) or 0)) < FAV_VERIFY_TTL_SEC
+            return v.get("verified") is True and (now - float(v.get("vt", 0) or 0)) < FAV_VERIFY_TTL_SEC
         except Exception:
-            fresh = False
-        if fresh:
-            nd = by_ip.get(ip)
-            if nd is not None and nd.get("cc") == primary:
-                return nd
+            return False
+    _ready = sorted([n for n in _cc_nodes if _fresh_verified(n)],
+                    key=lambda n: (0 if n["ip"] in likes else 1, -float(n.get("rank", 0) or 0)))
+    if _ready:
+        return _ready[0]
     hist = get_history()
     cands = [n for n in nodes if n["cc"] == primary and n.get("residential") is True]
     def _measured(n):
@@ -785,22 +789,23 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
     state['switch']，供面板顶部横幅展示（只用于面板点“切换”）。"""
     TUNNEL, _preprobe, add_event, dns_query_a, enrich, exit_check, fetch_nodes, get_history, get_state, hist_latency, hist_update, node_key, probe_node, rank, set_state, set_switch = gc_common._bind("TUNNEL", "_preprobe", "add_event", "dns_query_a", "enrich", "exit_check", "fetch_nodes", "get_history", "get_state", "hist_latency", "hist_update", "node_key", "probe_node", "rank", "set_state", "set_switch")
     # v5.6：切换总预算 + 已验证判断。预算从本轮第一个候选开始计时，超时即停，
-    # 横幅不再一直“切换中”；已验证 = 收藏节点在有效期内真实建通过隧道并验过出口。
+    # 横幅不再一直“切换中”；已验证 = 节点在有效期内真实建通过隧道并验过出口。
+    # v5.12：收藏改点赞后，改查 verify_status（不再查 fav_status）。
     _t_start = time.time()
     def _over_budget():
         return (time.time() - _t_start) > SWITCH_BUDGET_SEC
-    _fs0 = get_state().get("fav_status", {})
+    _vs0 = get_state().get("verify_status", {}) or {}
     def _is_verified(ip):
-        v = _fs0.get(ip) or {}
+        v = _vs0.get(ip) or {}
         try:
-            return v.get("verified") is True and (time.time() - float(v.get("vt", 0) or 0)) < FAV_VERIFY_TTL_SEC
+            return v.get("verified") is True and (time.time() - float(v.get("vt", 0) or 0)) < VERIFY_TTL_SEC
         except Exception:
             return False
     with TUNNEL.lock:
         nodes = enrich(fetch_nodes())
         hist = get_history()
-        favs = [ip for ip in get_state().get("favorites", []) if ip]
-        favset = set(favs)
+        likes = [ip for ip in get_state().get("likes", []) if ip]
+        likeset = set(likes)
         prev = None
         if target is not None:
             # 先探后切：目标明确无响应（端口不通）时拒绝切换，当前隧道保持不动。
@@ -821,26 +826,30 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                 prev = next((x for x in nodes if x["ip"] == prev_ip), None)
             cands = [target]
         else:
-            # 收藏优先（冷备队列）：收藏按名单顺序排在全局候选之前；带国家提示时
-            # 本国收藏最先、全局本国候选其次、他国收藏垫底，全灭才轮到全局——不断网优先。
+            # v5.12：已验证优先（冷备队列）——本国已验证可切换的节点排在最前面；
+            # 带国家提示时本国已验证最先、全局本国候选其次、他国已验证垫底，
+            # 全灭才轮到全局——不断网优先。点赞只是偏好（同国已验证里点赞的先）。
             by_ip = {n["ip"]: n for n in nodes}
-            fav_nodes = [by_ip[ip] for ip in favs if ip in by_ip]
+            def _vkey(n):
+                return (0 if n["ip"] in likeset else 1, -float(n.get("rank", 0) or 0))
+            _verified_nodes = [n for n in nodes if _is_verified(n["ip"])]
             if cc_hint:
-                fav_in = [n for n in fav_nodes if n["cc"] == cc_hint]
-                fav_out = [n for n in fav_nodes if n["cc"] != cc_hint]
+                ver_in = sorted([n for n in _verified_nodes if n["cc"] == cc_hint], key=_vkey)
+                ver_out = sorted([n for n in _verified_nodes if n["cc"] != cc_hint], key=_vkey)
             else:
-                fav_in, fav_out = fav_nodes, []
+                ver_in, ver_out = sorted(_verified_nodes, key=_vkey), []
+            verset = {n["ip"] for n in ver_in} | {n["ip"] for n in ver_out}
             ranked = rank(nodes, cc_hint or None)
-            res = [n for n in ranked if n.get("residential") is True and n["ip"] not in favset]
-            oth = [n for n in ranked if n.get("residential") is not True and n["ip"] not in favset]
+            res = [n for n in ranked if n.get("residential") is True and n["ip"] not in verset]
+            oth = [n for n in ranked if n.get("residential") is not True and n["ip"] not in verset]
             # v5.6：智能自动（无国家提示）按国家链分层。链内国家各取头部节点进
             # 轻探池，保证兜底国家的节点也在候选里，而不是只看全局前几名；
             # 带国家提示（固定国家 / 面板“连 XX 最优”）时保持原有行为。
             chain = auto_chain() if not cc_hint else []
             if chain:
-                pool = list(fav_in) + list(fav_out)
+                pool = list(ver_in) + list(ver_out)
                 for ccx in chain:
-                    cc_ranked = [n for n in ranked if n["cc"] == ccx and n["ip"] not in favset]
+                    cc_ranked = [n for n in ranked if n["cc"] == ccx and n["ip"] not in verset]
                     pool += [n for n in cc_ranked if n.get("residential") is True][:3]
                     pool += [n for n in cc_ranked if n.get("residential") is not True][:1]
                 pool += [n for n in (res[:4] + oth[:2]) if n["ip"] not in {x["ip"] for x in pool}]
@@ -850,8 +859,8 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                         seen.add(n["ip"]); _pool.append(n)
                 pool = _pool
             else:
-                pool = (res[:8] + oth[:3]) if res else [n for n in ranked if n["ip"] not in favset][:8]
-                pool = fav_in + pool + fav_out
+                pool = (res[:8] + oth[:3]) if res else [n for n in ranked if n["ip"] not in verset][:8]
+                pool = ver_in + pool + ver_out
             resp, unk = _preprobe(pool)
             resp_keys = {node_key(n) for n, _m in resp}
             unk_keys = {node_key(n) for n in unk}
@@ -859,29 +868,26 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                 n, pms = nm
                 bonus = max(-20.0, min(20.0, (100.0 - pms) * 0.2)) if pms else 0.0
                 return -(rank_score(n, get_history()) + bonus)
-            g_resp = sorted(((n, m) for n, m in resp if n["ip"] not in favset), key=_trial_key)
-            fav_in_trials = [n for n in fav_in
+            g_resp = sorted(((n, m) for n, m in resp if n["ip"] not in verset), key=_trial_key)
+            ver_in_trials = [n for n in ver_in
                              if node_key(n) in resp_keys or node_key(n) in unk_keys]
-            fav_out_trials = [n for n in fav_out
+            ver_out_trials = [n for n in ver_out
                               if node_key(n) in resp_keys or node_key(n) in unk_keys]
-            # v5.6：已验证可切换的收藏排在同组最前面——真实建通过隧道的节点
-            # 比只通过轻探的可靠得多；无验证信息时顺序不变（稳定排序）。
-            fav_in_trials.sort(key=lambda n: (0 if _is_verified(n["ip"]) else 1, fav_in.index(n)))
-            fav_out_trials.sort(key=lambda n: (0 if _is_verified(n["ip"]) else 1, fav_out.index(n)))
             # v4：自动选节点时，有实测（本机连过 ≥3 次）的优先，无实测的只做兜底。
             # rank_score 对没历史的节点不奖不罚，只看 API 评分/速度/延迟，所以
             # 刚抓到的新节点常排在实测节点前面——今早智能自动就是这么选中了
-            # 58.3.154.51（刚抓到、没实测），连上几分钟就下线断网。收藏仍排最前。
+            # 58.3.154.51（刚抓到、没实测），连上几分钟就下线断网。已验证仍排最前。
             def _measured(nm):
                 e = hist_get(hist, nm[0]) or {}
                 return (e.get("ok", 0) + e.get("fail", 0)) >= 3
             g_meas = [n for n, _m in g_resp if _measured((n, _m))]
             g_new = [n for n, _m in g_resp if not _measured((n, _m))]
-            # v5.3（上游 520863d）：试连顺序与候选池保持一致——本国收藏 → 有实测
-            # 全局 → 无实测全局 → 全局待试 → 他国收藏垫底。旧写法把他国收藏并进首段，
+            # v5.3（上游 520863d）：试连顺序与候选池保持一致——本国已验证 → 有实测
+            # 全局 → 无实测全局 → 全局待试 → 他国已验证垫底。旧写法把他国收藏并进首段，
             # 选了 US 也会先连上 JP 收藏（用户 2026-11-27 报告：连 US 实际落在 JP）。
-            _ordered = (fav_in_trials + g_meas + g_new
-                        + [n for n in unk if n["ip"] not in favset] + fav_out_trials)
+            # v5.12：收藏改点赞，试连顺序里的“收藏”全部改成“已验证”。
+            _ordered = (ver_in_trials + g_meas + g_new
+                        + [n for n in unk if n["ip"] not in verset] + ver_out_trials)
             if chain:
                 # v5.6：按链分层试连——主国家 → 兜底国家依次 → 其余全局（回落层），
                 # 全都没有才断，不断网优先。
@@ -899,9 +905,9 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                       % (len(g_meas), len(g_new)))
             add_event("预探测：%d 个候选中 %d 个有响应、%d 个待试、%d 个无响应跳过"
                       % (len(pool), len(resp), len(unk), len(pool) - len(resp) - len(unk)))
-            if favs:
-                add_event("冷备队列：收藏 %d 个（池中 %d），本轮 %d 个进入候选"
-                          % (len(favs), len(fav_nodes), len(fav_in_trials) + len(fav_out_trials)))
+            if ver_in or ver_out:
+                add_event("冷备队列：已验证 %d 个（本国 %d），本轮 %d 个进入候选"
+                          % (len(ver_in) + len(ver_out), len(ver_in), len(ver_in_trials) + len(ver_out_trials)))
             if not cands: cands = pool[:3]  # 探测全灭时兜底硬试前三名
         if not cands:
             add_event("无可用候选（国家 %s）" % (cc_hint or "全部")); return False
@@ -950,8 +956,11 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                 t_d = time.time(); dip = dns_query_a("example.com"); dms = int((time.time() - t_d) * 1000)
                 if dip and 0 < dms < 5000: hist_latency(node_key(n), dms)
             except Exception: pass
-            if target is None and favset and n["ip"] not in favset:
-                add_event("收藏节点均不可用，已回落全局排行")
+            if target is None and not _is_verified(n["ip"]):
+                # v5.12：自动连上的不是已验证节点，且当时确有已验证节点存在，
+                # 说明已验证的都不可用、回落到全局排行了（收藏改点赞后不再看收藏）。
+                if any(_is_verified(_ip) for _ip in _vs0):
+                    add_event("已验证节点均不可用，已回落全局排行")
             add_event("✓ 已连接 %s，出口 %s (%s, %s)" % (n["ip"], info.get("query"), info.get("country"), info.get("isp") or ""))
         def try_one_single(n):
             """v4 单隧道试连：先停旧隧道再建新隧道（切换时有几秒断网）。
@@ -1026,12 +1035,14 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
         # （队列顺序，排除目标与当前节点），而不是直接报失败。
         if target is not None and _dual_kept:
             cur_ip = (get_state().get("current") or {}).get("ip")
-            ver_fbs = []
-            for fip in favs:
-                if fip == target["ip"] or fip == cur_ip: continue
-                if not _is_verified(fip): continue
-                nd = next((x for x in nodes if x["ip"] == fip), None)
-                if nd is not None: ver_fbs.append(nd)
+            # v5.12：顺延到已验证可切换的冷备节点（目标国家优先、点赞优先、
+            # 评分排序，排除目标与当前节点），而不是直接报失败。
+            _tcc = (target.get("cc") or "").upper()
+            ver_fbs = [n for n in nodes
+                       if _is_verified(n["ip"]) and n["ip"] != target["ip"] and n["ip"] != cur_ip]
+            ver_fbs.sort(key=lambda n: (0 if (n.get("cc") or "").upper() == _tcc else 1,
+                                        0 if n["ip"] in likeset else 1,
+                                        -float(n.get("rank", 0) or 0)))
             for cand in ver_fbs:
                 if _over_budget(): break
                 if try_one(cand):
@@ -1043,15 +1054,25 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
             fb = []
             if prev is not None:
                 fb.append(prev)
-            fav_nodes = [x for x in nodes if x["ip"] in favset and x["ip"] != target["ip"]
-                         and (prev is None or x["ip"] != prev["ip"])]
-            # v5.6：已验证的冷备节点排在前面（不用再轻探），其余仍按轻探结果排。
-            ver_favs = [x for x in fav_nodes if _is_verified(x["ip"])]
-            rest = [x for x in fav_nodes if x not in ver_favs]
+            # v5.12：已验证的冷备节点排在前面（不用再轻探），其余是同国未验证
+            # 的节点（按轻探结果排，取前 8 个探）。
+            _tcc = (target.get("cc") or "").upper()
+            ver_fbs = [n for n in nodes
+                       if _is_verified(n["ip"]) and n["ip"] != target["ip"]
+                       and (prev is None or n["ip"] != prev["ip"])]
+            ver_fbs.sort(key=lambda n: (0 if (n.get("cc") or "").upper() == _tcc else 1,
+                                        0 if n["ip"] in likeset else 1,
+                                        -float(n.get("rank", 0) or 0)))
+            rest = [n for n in nodes
+                    if not _is_verified(n["ip"]) and n["ip"] != target["ip"]
+                    and (prev is None or n["ip"] != prev["ip"])
+                    and (n.get("cc") or "").upper() == _tcc]
+            rest.sort(key=lambda n: -float(n.get("rank", 0) or 0))
+            rest = rest[:8]
             if rest:
                 resp, unk = _preprobe(rest)
                 rest = [n for n, _m in resp] + list(unk)
-            fb += ver_favs + rest
+            fb += ver_fbs + rest
             for cand in fb[:3]:
                 if _over_budget(): break
                 if try_one(cand):
@@ -1228,13 +1249,10 @@ def _health_tick(cfg, ctx):
         ctx["last_watch"] = time.time()
         try: watch_check()
         except Exception as ex: print("[watch] error:", ex, flush=True)
-    if stw.get("favorites") and time.time() - ctx["last_fav"] >= 300:
-        ctx["last_fav"] = time.time()
-        try: fav_probe()
-        except Exception as ex: print("[fav] error:", ex, flush=True)
-    # v5.7：隧道验证每 3 分钟一轮（见 verify_round）：收藏优先，再按评分验
-    # 轮探通过的节点；不依赖有没有收藏。fav_verify 仍保留（测试用），
-    # 生产路径已由 verify_round 覆盖（收藏在每轮里先验）。
+    # v5.12：fav_probe 已删除（收藏改点赞，队列不再由收藏驱动）。隧道验证
+    # 每 3 分钟一轮（见 verify_round）：本国优先、点赞优先，再按评分验轮探
+    # 通过的节点；不依赖有没有点赞。fav_verify 仍保留（测试用），生产路径
+    # 已由 verify_round 覆盖。
     if time.time() - ctx.get("last_verify", 0) >= VERIFY_INTERVAL_SEC:
         ctx["last_verify"] = time.time()
         try: verify_round(cfg)

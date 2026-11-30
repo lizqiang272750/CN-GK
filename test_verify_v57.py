@@ -36,7 +36,10 @@ state files) like test_verified_switch.py.
   W36 v5.10: panel pool stats grouped by cause
   W37 v5.11: dev+AUTH_FAILED log → node_auth (not local_dev)
   W38 v5.11: dev failure with clean log stays local_dev
-  W39 v5.11: fav_probe preserves why/why_text/fails/last_ok
+  W41 v5.12: same-country verified before other-country (even with lower rank)
+  W42 v5.12: liked same-country verified before higher-rank unliked same-country
+  W43 v5.12: liked other-country does not jump ahead of same-country
+  W44 v5.12: country TTL — configured-country 30 min, other-country 2 h
   W40 v5.11: local_dev record is re-verified next round (corrects misclassification)
 """
 import importlib.util
@@ -373,22 +376,23 @@ gc.verify_round({})
 results.append(check("W3 switch busy: nothing verified",
                      e.state.get("verify_status", {}) == {}, str(e.state.get("verify_status"))))
 
-# ---------------- W4: priority — favorites first, then rank desc ----------------
+# ---------------- W4: v5.12 priority — same country first, liked first in country, then rank desc ----------------
 e = Env(dual=True); e.install()
 e.set_current(JP)
-e.state["favorites"] = ["198.51.100.10"]
-e.state["fav_status"] = {"198.51.100.10": {"ok": True, "ms": 36, "inpool": True, "t": "12:00:00"}}
-_probe_ok("203.0.113.21", "203.0.113.22")
-e.tun.ok_ips = {"198.51.100.10", "203.0.113.21", "203.0.113.22"}
-e.tun.exit_ok_ips = {"198.51.100.10", "203.0.113.21", "203.0.113.22"}
+e.state["cc"] = "US"
+e.state["likes"] = ["198.51.100.10"]
+_probe_ok("198.51.100.10", "203.0.113.21", "203.0.113.22", "138.64.209.183")
+e.tun.ok_ips = {"198.51.100.10", "203.0.113.21", "203.0.113.22", "138.64.209.183"}
+e.tun.exit_ok_ips = {"198.51.100.10", "203.0.113.21", "203.0.113.22", "138.64.209.183"}
 gc.verify_round({})
 starts = [ev for ev in e.tun.log if ev[0] == "start_idle"]
-results.append(check("W4 favorite verified first, then rank desc",
+results.append(check("W4 same-country liked verified first, then rank desc, other country last",
                      [ev[2] for ev in starts] == ["198.51.100.10", "203.0.113.21", "203.0.113.22"],
                      str(starts)))
-results.append(check("W4 favorite also written to fav_status",
-                     e.state["fav_status"]["198.51.100.10"].get("verified") is True,
-                     str(e.state["fav_status"])))
+results.append(check("W4 verify_round writes only verify_status (not fav_status)",
+                     e.state["verify_status"]["198.51.100.10"].get("verified") is True
+                     and "198.51.100.10" not in e.state.get("fav_status", {}),
+                     str(e.state.get("verify_status"))))
 
 # ---------------- W5: per-round cap ----------------
 e = Env(pool=POOL + [node("203.0.113.24", "US", "United States", rank=50),
@@ -397,9 +401,8 @@ e = Env(pool=POOL + [node("203.0.113.24", "US", "United States", rank=50),
                      node("203.0.113.27", "US", "United States", rank=3),
                      node("203.0.113.28", "US", "United States", rank=1)]); e.install()
 e.set_current(JP)
-e.state["favorites"] = ["198.51.100.10"]
-e.state["fav_status"] = {"198.51.100.10": {"ok": True, "ms": 36, "inpool": True, "t": "12:00:00"}}
-_probe_ok("203.0.113.21", "203.0.113.22", "203.0.113.23", "203.0.113.24", "203.0.113.25",
+e.state["likes"] = ["198.51.100.10"]
+_probe_ok("198.51.100.10", "203.0.113.21", "203.0.113.22", "203.0.113.23", "203.0.113.24", "203.0.113.25",
           "203.0.113.26", "203.0.113.27", "203.0.113.28")
 e.tun.ok_ips = {"198.51.100.10", "203.0.113.21", "203.0.113.22", "203.0.113.23", "203.0.113.24", "203.0.113.25",
                 "203.0.113.26", "203.0.113.27", "203.0.113.28"}
@@ -508,8 +511,8 @@ results.append(check("W10 health tick records last_verify",
 # ---------------- W11: verifying status written to standby during round ----------------
 e = Env(dual=True); e.install()
 e.set_current(JP)
-e.state["favorites"] = ["198.51.100.10"]
-_probe_ok("203.0.113.21", "203.0.113.22")
+e.state["likes"] = ["198.51.100.10"]
+_probe_ok("198.51.100.10", "203.0.113.21", "203.0.113.22")
 e.tun.ok_ips = {"198.51.100.10", "203.0.113.21", "203.0.113.22"}
 e.tun.exit_ok_ips = {"198.51.100.10", "203.0.113.21", "203.0.113.22"}
 n = gc.verify_round({})
@@ -1074,21 +1077,68 @@ results.append(check("W38 local failure is not evicted",
                      "203.0.113.21" in {x["ip"] for x in _pool} and not _dead,
                      str(([x["ip"] for x in _pool], _dead))))
 
-# ---------------- W39: v5.11 — fav_probe keeps why/why_text/fails/last_ok ----------------
+# ---------------- W41: v5.12 — same-country verified before other-country (even with lower rank) ----------------
+_pool41 = [node("138.64.209.183", "JP", "Japan", rank=900),
+           node("203.0.113.23", "US", "United States", rank=100),
+           node("198.51.100.99", "GB", "United Kingdom", rank=50)]
+e = Env(pool=_pool41, dual=True); e.install()
+e.set_current(_pool41[2])
+e.state["cc"] = "US"
+_probe_ok("138.64.209.183", "203.0.113.23")
+e.tun.ok_ips = {"138.64.209.183", "203.0.113.23"}
+e.tun.exit_ok_ips = {"138.64.209.183", "203.0.113.23"}
+gc.verify_round({})
+starts = [ev for ev in e.tun.log if ev[0] == "start_idle"]
+results.append(check("W41 same-country verified before other-country despite lower rank",
+                     [ev[2] for ev in starts] == ["203.0.113.23", "138.64.209.183"],
+                     str(starts)))
+
+# ---------------- W42: v5.12 — liked same-country node verified before unliked same-country node with higher rank ----------------
 e = Env(dual=True); e.install()
 e.set_current(JP)
-write_json("nodes.json", [dict(n) for n in POOL])
-write_json("dead.json", {})
+e.state["cc"] = "US"
+e.state["likes"] = ["203.0.113.23"]
+_probe_ok("203.0.113.21", "203.0.113.23")
+e.tun.ok_ips = {"203.0.113.21", "203.0.113.23"}
+e.tun.exit_ok_ips = {"203.0.113.21", "203.0.113.23"}
+gc.verify_round({})
+starts = [ev for ev in e.tun.log if ev[0] == "start_idle"]
+results.append(check("W42 liked same-country verified before higher-rank unliked same-country",
+                     [ev[2] for ev in starts] == ["203.0.113.23", "203.0.113.21"],
+                     str(starts)))
+
+# ---------------- W43: v5.12 — liked other-country node does NOT jump ahead of same-country nodes ----------------
+e = Env(dual=True); e.install()
+e.set_current(US3)  # 当前节点不是候选（US3 未轮探通过），避免快捷标记干扰顺序
+e.state["cc"] = "US"
+e.state["likes"] = ["138.64.209.183"]
+_probe_ok("138.64.209.183", "203.0.113.21")
+e.tun.ok_ips = {"138.64.209.183", "203.0.113.21"}
+e.tun.exit_ok_ips = {"138.64.209.183", "203.0.113.21"}
+gc.verify_round({})
+starts = [ev for ev in e.tun.log if ev[0] == "start_idle"]
+results.append(check("W43 liked other-country does not jump ahead of same-country",
+                     [ev[2] for ev in starts] == ["203.0.113.21", "138.64.209.183"],
+                     str(starts)))
+
+# ---------------- W44: v5.12 — country TTL: configured-country 30 min, other-country 2 h ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+e.state["cc"] = "US"
 _now = time.time()
-e.state["favorites"] = ["203.0.113.21"]
-e.state["fav_status"] = {"203.0.113.21": {"ok": True, "ms": 36, "inpool": True, "t": "15:00:00",
-    "verified": False, "vt": _now - 100, "vms": None, "vexit": None,
-    "why": "node_auth", "why_text": "认证失败", "fails": 1, "last_ok": None}}
-gc.fav_probe()
-_fs = e.state["fav_status"].get("203.0.113.21", {})
-results.append(check("W39 fav_probe preserves failure cause fields",
-                     _fs.get("why") == "node_auth" and _fs.get("why_text") == "认证失败"
-                     and _fs.get("fails") == 1 and "last_ok" in _fs, str(_fs)))
+e.state["verify_status"] = {
+    "203.0.113.21": {"verified": True, "vt": _now - 2400, "vms": 10, "vexit": "203.0.113.21", "why": None, "why_text": None, "fails": 0, "last_ok": _now - 2400},
+    "138.64.209.183": {"verified": True, "vt": _now - 2400, "vms": 10, "vexit": "138.64.209.183", "why": None, "why_text": None, "fails": 0, "last_ok": _now - 2400},
+}
+_probe_ok("203.0.113.21", "138.64.209.183")
+e.tun.ok_ips = {"203.0.113.21", "138.64.209.183"}
+e.tun.exit_ok_ips = {"203.0.113.21", "138.64.209.183"}
+gc.verify_round({})
+_vs = e.state["verify_status"]
+results.append(check("W44 US node re-verified at 40 min (30-min TTL), JP node not (2-h TTL)",
+                     float(_vs["203.0.113.21"]["vt"]) > _now - 100
+                     and abs(float(_vs["138.64.209.183"]["vt"]) - (_now - 2400)) < 5,
+                     str({k: v.get("vt") for k, v in _vs.items()})))
 
 # ---------------- W40: v5.11 — local_dev record is re-verified next round (corrects misclassification) ----------------
 e = Env(dual=True); e.install()

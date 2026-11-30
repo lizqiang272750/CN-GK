@@ -2,6 +2,16 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## v5.12 — 2026-11-30
+
+**冷备队列不再由收藏驱动，收藏改成点赞**：李自强指出收藏的节点流动性太大——今天通、明天不一定通，拿它当冷备队列的入选标准不可靠。队列只认实测：后台真实建隧道验过出口、确认能用的节点才进队列。收藏改成点赞（节点旁边的小心心），点赞是偏好——同国优先验、队列里排前面，但不决定谁进队列。
+
+- **冷备队列（`gatecore.py`）**：队列 = 用户设定的国家里已验证可切换的节点，按“点赞优先、评分排序”取前 4 个；本国暂时没有已验证的，用全局已验证的补上；一个已验证的都没有才显示“暂无已验证可切换节点”。卡片标签从“收藏驱动”改成“已验证驱动”。统计卡片的“已验证可切换”也改成本国已验证数 / 本国节点总数（无设定国家时为全局）。
+- **收藏 → 点赞（`gatecore.py` + `gc_common.py`）**：节点表与当前卡片的 ☆/★ 改成 ♡/♥，POST `/fav` 改成 `/like`，`state['favorites']` 改成 `state['likes']`（旧 `state.json` 里的收藏在 `get_state()` 里自动迁移成点赞，只迁一次）。“只看收藏”筛选改成“只看点赞”。
+- **验证优先级（`gc_probe.py` `verify_round`）**：不再按收藏排，按“本国优先、点赞优先”排——本国（`state['cc']`）节点最先验，本国内点过赞的先验，再按评分从高到低验轮探通过的节点。TTL 也改按本国/他国分：本国 30 分钟（队列要新鲜），他国 2 小时。全部写 `verify_status`，不再写 `fav_status`（只留作兼容读）。`fav_probe` 删除（队列不再用收藏，轮探状态统一走全池 `probe.json`）。
+- **自动选节点与兜底（`gc_tunnel.py` `connect_node` / `_primary_ready`）**：自动选节点时本国已验证的排最前面（点赞的优先），他国已验证的垫底；手动目标失败后的兜底也改成已验证节点（目标国家优先、点赞优先、评分排序），不再是收藏。`_primary_ready`（自动切回主国家）改查本国已验证节点。`_is_verified` 改查 `verify_status`（修了一个漏导 `VERIFY_TTL_SEC` 的 bug：没导入时 `_is_verified` 永远返回 False，兜底是空的）。
+- **测试**：`test_verify_v57.py` 新增 W41–W44（本国低分节点先于他国高分节点验、本国点赞节点先于本国高分未点赞节点验、他国点赞节点不越过本国节点、本国 30 分钟 TTL 他国 2 小时 TTL）；W4/W5/W11 按新优先级对齐，W39（`fav_probe`）删除；`test_verified_switch.py` 的 V5–V9、V11、V13、V17 按点赞/已验证改写。6 套测试全部通过：`test_verify_v57.py` 90/90、`test_verified_switch.py` 46/46、`test_switch-v5.2.py` 116/116、`test_probe_e2.py`、`test_country_fix.py`（10 PASS）、`test_v52_direct.py` 全过。
+
 ## v5.11 — 2026-11-30
 
 **修 v5.10 上线后暴露的真问题**：v5.10 部署后两轮验证全军覆没，`openvpn2.log`（15:52:13）白纸黑字写着 `AUTH: Received control message: AUTH_FAILED`——TCP 通了、TLS 握手过了，服务器拒了认证。但 `_build_why` 一看 `start_idle` 回的 `dev`（tun 设备不存在）想都不想就写成 `local_dev`（本机 tun 失败），根本没读日志。真相是：OpenVPN 认证失败退出时会顺手删掉已建好的 tun 设备，设备不在不等于本机问题，节点侧的错全被记成本机问题，原因全错了，节点是好是坏根本没测出来。
