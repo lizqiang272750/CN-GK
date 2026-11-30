@@ -534,7 +534,7 @@ def _api_state():
             ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—")
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>GATECORE v5.18</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.19</b>" % (
         tun_s, _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -620,7 +620,7 @@ class Panel(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers(); self.wfile.write(body)
     def _page(self, inner, head_extra=""):
-        return "<!DOCTYPE html><html lang=zh><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>%s<title>gatecore 面板</title><style>%s</style></head><body>%s</body></html>" % (head_extra, CSS, inner)
+        return "<!DOCTYPE html><html lang=zh><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>%s<title>CN-GK 面板</title><style>%s</style></head><body>%s</body></html>" % (head_extra, CSS, inner)
     def do_GET(self):
         base = "/" + self.cfg["panel_path"]
         if not self.path.startswith(base):
@@ -759,7 +759,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>G</div></div><div><h1>GATECORE</h1><div class=ver>家宽出口核心 · VPN GATE · v5.18</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.19</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -916,7 +916,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>GATECORE v5.18</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.19</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1124,7 +1124,7 @@ class Panel(BaseHTTPRequestHandler):
         <div class=frow><a href='%s/?cc=%s&meas=0'>全部节点</a> · <a href='%s/?cc=%s&ver=1&meas=0'>可切换</a></div></div>""" % (
             "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
-        foot = "<div class=foot>GATECORE <span>//</span> RESIDENTIAL EXIT CORE <span>//</span> 黑科技面板 v3</div>"
+        foot = "<div class=foot>CN-GK <span>//</span> RESIDENTIAL EXIT CORE <span>//</span> 黑科技面板 v3</div>"
         self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + stats + ticker + country_card + grid + err_html + ctrl + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s'};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", ""))) + SCRIPTS, head_extra))
 
     def do_POST(self):

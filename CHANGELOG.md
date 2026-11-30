@@ -1,6 +1,14 @@
 # CHANGELOG
 
-本仓库（CN-GK）源自 [Geokkk/gatecore](https://github.com/Geokkk/gatecore)，现为独立维护的版本，不再跟随上游。这里只记录本仓库自己的版本。
+本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
+
+## v5.19 — 2026-11-30
+
+**面板改名 CN-GK + 服务器 gk.sh 指回自家仓库**：仓库脱离上游、改名 CN-GK 之后，面板上还显示着 GATECORE，服务器上的 gk.sh 重装地址还指向上游。
+
+- **面板品牌改名（默认行为）**：顶栏标题 `GATECORE` → `CN-GK`、浏览器标签 `gatecore 面板` → `CN-GK 面板`、滚动条与页脚的 `GATECORE v5.18` → `CN-GK v5.19`、logo 字母 `G` → `C`。版本号跟到 v5.19。程序名、服务名、/opt/gatecore 路径、环境变量（GATECORE_*）都不动。
+- **gk.sh 重装地址**：`REPO_URL` 从 `https://github.com/Geokkk/gatecore.git` 改成 `https://github.com/lizqiang272750/CN-GK.git`——不改的话，在服务器上用 gk 重装会拉回上游的旧代码。服务器上 /usr/local/bin/gk 那份要单独改一行（部署包不含它）。
+- **测试**：W53 版本号断言跟到 v5.19。
 
 ## v5.18 — 2026-11-30
 

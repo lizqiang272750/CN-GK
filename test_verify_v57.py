@@ -40,6 +40,7 @@ state files) like test_verified_switch.py.
   W42 v5.12: liked same-country verified before higher-rank unliked same-country
   W43 v5.12: liked other-country does not jump ahead of same-country
   W44 v5.12: country TTL — configured-country 30 min, other-country 2 h
+  W55 v5.18: verified node older than 10 min is re-verified; fresher one is not
   W40 v5.11: local_dev record is re-verified next round (corrects misclassification)
 """
 import importlib.util
@@ -1305,7 +1306,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.17" in _data53.get("ticker", "")
+                     and "v5.19" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -1336,6 +1337,29 @@ results.append(check("W54 /country sets the main country and moves it to the fro
                      and _r54.get("code") == 303
                      and any(v == "/x/?cc=JP" for k, v in _r54.get("headers", []) if k == "Location"),
                      str((_st54, _r54))))
+
+# ---------------- W55: v5.18 — verified nodes are re-verified after 10 minutes ----------------
+# 已验证 11 分钟的节点要复验（进候选、建隧道）；已验证 9 分钟的不要（还在 10 分钟内）。
+_pool55 = [node("203.0.113.31", "US", "United States", rank=900),
+           node("203.0.113.32", "US", "United States", rank=800),
+           node("203.0.113.33", "US", "United States", rank=700)]
+e = Env(pool=_pool55, dual=True); e.install()
+e.set_current(_pool55[2])
+e.state["cc"] = "US"
+_now55 = time.time()
+e.state["verify_status"] = {
+    "203.0.113.31": {"verified": True, "vt": _now55 - 660, "vms": 4000, "vexit": "203.0.113.31"},
+    "203.0.113.32": {"verified": True, "vt": _now55 - 540, "vms": 4000, "vexit": "203.0.113.32"},
+}
+_probe_ok("203.0.113.31", "203.0.113.32")
+e.tun.ok_ips = {"203.0.113.31", "203.0.113.32"}
+e.tun.exit_ok_ips = {"203.0.113.31", "203.0.113.32"}
+gc.verify_round({})
+starts55 = [ev for ev in e.tun.log if ev[0] == "start_idle"]
+results.append(check("W55 verified node older than 10 min is re-verified; fresher one is not",
+                     ("start_idle", "geotun1", "203.0.113.31") in starts55
+                     and ("start_idle", "geotun1", "203.0.113.32") not in starts55,
+                     str(starts55)))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))
