@@ -229,10 +229,25 @@ class DualTunnel:
         if was_active:
             self.active = None
     def start_idle(self, n):
-        """在空闲槽上建新隧道，不碰活动槽。返回 (slot, ok, reason)。"""
+        """在空闲槽上建新隧道，不碰活动槽。返回 (slot, ok, reason)。
+        v5.13：隧道起来后立即把该槽的策略表默认路由指向它——否则空闲槽的表
+        是 blackhole（启动时置的基线，停槽时也会清掉），出口检查（DNS/TCP
+        打该槽标记）永远不通，验证全军覆没（exit_dns）。这正是 v5.7 上线后
+        空闲验证一个节点都没通过过的直接原因。路由由 stop_slot 在停槽时清掉，
+        生命周期与隧道一致。"""
         idle = self.idle_slot()
         if idle is None: return (None, False, "busy")
         ok, reason = idle.start(n)
+        if ok:
+            _router = getattr(self, "router", None)
+            if _router is not None:
+                try:
+                    if not _router.set_route(idle.dev):
+                        print("[dual] %s 空闲槽路由装载失败" % idle.dev, flush=True)
+                        return (idle, False, "dev")
+                except Exception as ex:
+                    print("[dual] %s 空闲槽路由装载异常：%s" % (idle.dev, ex), flush=True)
+                    return (idle, False, "dev")
         return (idle, ok, reason)
     def verify_slot(self, slot, cfg):
         """经该槽的验证标记直接验出口（不走网关、不扰动主路由）。返回 (dict 或 None, 失败原因码或 None)。
@@ -806,6 +821,14 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
         hist = get_history()
         likes = [ip for ip in get_state().get("likes", []) if ip]
         likeset = set(likes)
+        # v5.14：各国已验证实力（回落排序用）：该国已验证数多、最高评分高者优先。
+        _vcc_cnt = {}
+        _vcc_best = {}
+        for _n in nodes:
+            if _is_verified(_n["ip"]):
+                _c = (_n.get("cc") or "").upper()
+                _vcc_cnt[_c] = _vcc_cnt.get(_c, 0) + 1
+                _vcc_best[_c] = max(_vcc_best.get(_c, 0.0), float(_n.get("rank", 0) or 0))
         prev = None
         if target is not None:
             # 先探后切：目标明确无响应（端口不通）时拒绝切换，当前隧道保持不动。
@@ -826,16 +849,25 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                 prev = next((x for x in nodes if x["ip"] == prev_ip), None)
             cands = [target]
         else:
-            # v5.12：已验证优先（冷备队列）——本国已验证可切换的节点排在最前面；
-            # 带国家提示时本国已验证最先、全局本国候选其次、他国已验证垫底，
-            # 全灭才轮到全局——不断网优先。点赞只是偏好（同国已验证里点赞的先）。
+            # v5.14：已验证只认选定国家。选定国 = 国家提示（固定国家 / 连 XX 最优）
+            # 或智能自动的链首（主国家）；没有提示也没有链时为全局。
+            # 他国已验证不再是盲目兜底——只在选定国没有已验证时才按“国家实力”
+            # （该国已验证数多、最高评分高）排进回落段。点赞只是偏好。
             by_ip = {n["ip"]: n for n in nodes}
             def _vkey(n):
                 return (0 if n["ip"] in likeset else 1, -float(n.get("rank", 0) or 0))
             _verified_nodes = [n for n in nodes if _is_verified(n["ip"])]
-            if cc_hint:
-                ver_in = sorted([n for n in _verified_nodes if n["cc"] == cc_hint], key=_vkey)
-                ver_out = sorted([n for n in _verified_nodes if n["cc"] != cc_hint], key=_vkey)
+            _chain0 = auto_chain() if not cc_hint else []
+            # 选定国优先看 state['cc']（选择器/模式表单设的），没有才看链首。
+            _cc_sel = (cc_hint or (get_state().get("cc") or "").upper()
+                       or (_chain0[0] if _chain0 else ""))
+            if _cc_sel:
+                ver_in = sorted([n for n in _verified_nodes if n["cc"] == _cc_sel], key=_vkey)
+                ver_out = sorted([n for n in _verified_nodes if n["cc"] != _cc_sel],
+                                 key=lambda n: (-_vcc_cnt.get(n["cc"], 0),
+                                                -_vcc_best.get(n["cc"], 0.0),
+                                                0 if n["ip"] in likeset else 1,
+                                                -float(n.get("rank", 0) or 0)))
             else:
                 ver_in, ver_out = sorted(_verified_nodes, key=_vkey), []
             verset = {n["ip"] for n in ver_in} | {n["ip"] for n in ver_out}
@@ -882,32 +914,33 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                 return (e.get("ok", 0) + e.get("fail", 0)) >= 3
             g_meas = [n for n, _m in g_resp if _measured((n, _m))]
             g_new = [n for n, _m in g_resp if not _measured((n, _m))]
-            # v5.3（上游 520863d）：试连顺序与候选池保持一致——本国已验证 → 有实测
-            # 全局 → 无实测全局 → 全局待试 → 他国已验证垫底。旧写法把他国收藏并进首段，
-            # 选了 US 也会先连上 JP 收藏（用户 2026-11-27 报告：连 US 实际落在 JP）。
-            # v5.12：收藏改点赞，试连顺序里的“收藏”全部改成“已验证”。
-            _ordered = (ver_in_trials + g_meas + g_new
-                        + [n for n in unk if n["ip"] not in verset] + ver_out_trials)
+            # v5.14：试连顺序 = 选定国已验证 → 回落国已验证（国家实力排序）→
+            # 有实测未验证 → 无实测未验证 → 待试。链分层只排未验证段，已验证段
+            # 始终排最前（不被静态链顺序打乱）；选了 US 不会先连上 JP 已验证
+            # （用户 2026-11-27 报告：连 US 实际落在 JP）。
+            _unver = (g_meas + g_new
+                      + [n for n in unk if n["ip"] not in verset])
             if chain:
-                # v5.6：按链分层试连——主国家 → 兜底国家依次 → 其余全局（回落层），
+                # v5.6：未验证段按链分层试连——主国家 → 兜底国家依次 → 其余全局，
                 # 全都没有才断，不断网优先。
-                cands = []
+                _layered = []
                 for ccx in chain:
-                    cands += [n for n in _ordered if n["cc"] == ccx]
-                _seen_ips = {n["ip"] for n in cands}
-                cands += [n for n in _ordered if n["ip"] not in _seen_ips]
-                cands = cands[:8]
-                add_event("自动选节点：主国家 %s，兜底 %s；全无才回落全局"
+                    _layered += [n for n in _unver if n["cc"] == ccx]
+                _seen_ips = {n["ip"] for n in _layered}
+                _layered += [n for n in _unver if n["ip"] not in _seen_ips]
+                cands = (ver_in_trials + ver_out_trials + _layered)[:8]
+                add_event("自动选节点：选定国 %s 已验证优先，回落已验证按国家实力排，未验证按链 %s 试"
                           % (chain[0], "→".join(chain[1:]) if len(chain) > 1 else "无"))
             else:
-                cands = _ordered[:8]
+                cands = (ver_in_trials + ver_out_trials + _unver)[:8]
             add_event("自动选节点：有实测（≥3次）的 %d 个优先，无实测的 %d 个只做兜底"
                       % (len(g_meas), len(g_new)))
             add_event("预探测：%d 个候选中 %d 个有响应、%d 个待试、%d 个无响应跳过"
                       % (len(pool), len(resp), len(unk), len(pool) - len(resp) - len(unk)))
             if ver_in or ver_out:
-                add_event("冷备队列：已验证 %d 个（本国 %d），本轮 %d 个进入候选"
-                          % (len(ver_in) + len(ver_out), len(ver_in), len(ver_in_trials) + len(ver_out_trials)))
+                add_event("冷备队列：已验证 %d 个（选定国 %d，回落 %d），本轮 %d 个进入候选"
+                          % (len(ver_in) + len(ver_out), len(ver_in), len(ver_out),
+                             len(ver_in_trials) + len(ver_out_trials)))
             if not cands: cands = pool[:3]  # 探测全灭时兜底硬试前三名
         if not cands:
             add_event("无可用候选（国家 %s）" % (cc_hint or "全部")); return False
@@ -988,10 +1021,15 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
             if not ok:
                 hist_update(node_key(n), False)
                 if reason == "dev":
-                    # 第二条 tun 设备建不起来：基础设施问题，回落单隧道并用单隧道重试一次
-                    add_event("双隧道设备不可用，回落单隧道模式")
-                    try: TUNNEL.dual_available = False
-                    except Exception: pass
+                    # v5.13：单个节点建隧道失败绝不能永久关闭双隧道——AUTH_FAILED 等
+                    # 节点侧拒绝也会让 tun 设备消失（进程退出即删设备），"dev" 并不能
+                    # 证明基础设施坏了。2026-11-30 17:07:44 断开切换时 70.79.233.9
+                    # 认证失败就被记成 dev，dual_available 被永久置 False，之后每轮
+                    # 验证在第一行守卫静默返回 0、切换全走单隧道，直到重启才恢复。
+                    # 只对本次切换回落单隧道重试，双隧道保持开启；设备真坏了，验证
+                    # 轮次会如实失败并打日志，不会静默停摆。
+                    print("[dual] %s 空闲槽建隧道失败（dev），本次回落单隧道，双隧道保持开启" % n["ip"], flush=True)
+                    add_event("空闲槽建隧道失败，本次回落单隧道")
                     return try_one_single(n)
                 add_event("✗ %s 隧道建立失败（备用槽）" % n["ip"]); return False
             _st = get_state()
@@ -1037,10 +1075,13 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
             cur_ip = (get_state().get("current") or {}).get("ip")
             # v5.12：顺延到已验证可切换的冷备节点（目标国家优先、点赞优先、
             # 评分排序，排除目标与当前节点），而不是直接报失败。
+            # v5.14：目标国没有时按国家实力（该国已验证数多、最高评分高）回落他国。
             _tcc = (target.get("cc") or "").upper()
             ver_fbs = [n for n in nodes
                        if _is_verified(n["ip"]) and n["ip"] != target["ip"] and n["ip"] != cur_ip]
             ver_fbs.sort(key=lambda n: (0 if (n.get("cc") or "").upper() == _tcc else 1,
+                                        -_vcc_cnt.get((n.get("cc") or "").upper(), 0),
+                                        -_vcc_best.get((n.get("cc") or "").upper(), 0.0),
                                         0 if n["ip"] in likeset else 1,
                                         -float(n.get("rank", 0) or 0)))
             for cand in ver_fbs:
@@ -1056,11 +1097,14 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                 fb.append(prev)
             # v5.12：已验证的冷备节点排在前面（不用再轻探），其余是同国未验证
             # 的节点（按轻探结果排，取前 8 个探）。
+            # v5.14：目标国没有已验证时按国家实力（该国已验证数多、最高评分高）回落他国。
             _tcc = (target.get("cc") or "").upper()
             ver_fbs = [n for n in nodes
                        if _is_verified(n["ip"]) and n["ip"] != target["ip"]
                        and (prev is None or n["ip"] != prev["ip"])]
             ver_fbs.sort(key=lambda n: (0 if (n.get("cc") or "").upper() == _tcc else 1,
+                                        -_vcc_cnt.get((n.get("cc") or "").upper(), 0),
+                                        -_vcc_best.get((n.get("cc") or "").upper(), 0.0),
                                         0 if n["ip"] in likeset else 1,
                                         -float(n.get("rank", 0) or 0)))
             rest = [n for n in nodes
@@ -1244,11 +1288,9 @@ def _health_tick(cfg, ctx):
     ctx 记 last_watch/last_fav/last_verify。失败累计 2 次后按模式自动重连——双隧道下
     走 connect_node 的先连后断流程，旧隧道不断。"""
     add_event, enrich, exit_check, fetch_nodes, get_state, set_state = gc_common._bind("add_event", "enrich", "exit_check", "fetch_nodes", "get_state", "set_state")
-    stw = get_state()
-    if stw.get("watch") and time.time() - ctx["last_watch"] >= int(stw.get("watch_interval", 900)):
-        ctx["last_watch"] = time.time()
-        try: watch_check()
-        except Exception as ex: print("[watch] error:", ex, flush=True)
+    # v5.15：守候已拿掉（面板卡片 + 后台定时检查都停了，只通知不连接，
+    # 没人用）。watch_check() 函数与 /watch 接口留着，以后想加回来只用
+    # 把下面这三行和卡片贴回去。
     # v5.12：fav_probe 已删除（收藏改点赞，队列不再由收藏驱动）。隧道验证
     # 每 3 分钟一轮（见 verify_round）：本国优先、点赞优先，再按评分验轮探
     # 通过的节点；不依赖有没有点赞。fav_verify 仍保留（测试用），生产路径

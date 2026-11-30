@@ -137,8 +137,8 @@ results.append(check("P6 alive filter keeps only ok is True",
                      [n["ip"] for n in kept] == ["10.0.0.1"], [n["ip"] for n in kept]))
 with open(CANDIDATE, encoding="utf-8") as f:
     _src = f.read()
-results.append(check("P6 panel has alive filter + checkbox in source",
-                     'alive_only = (q.get("alive")' in _src and '只看可达' in _src
+results.append(check("P6 panel has alive filter predicate in source (checkbox removed in v5.15)",
+                     'alive_only = (q.get("alive")' in _src
                      and '(prb0.get(n["ip"]) or {}).get("ok") is True' in _src))
 results.append(check("P6 panel has .pdot CSS + dot rendering",
                      ".pdot{" in _src and "class=pdot" in _src))

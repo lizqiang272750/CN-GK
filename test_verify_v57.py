@@ -463,8 +463,8 @@ results.append(check("W7 table shows failure mark for failed node",
                      "隧道验证失败" in _html))
 results.append(check("W7 unverified probe-passed node keeps 轮探通 label",
                      "轮探通 42 ms" in _html))
-results.append(check("W7 alive filter + pdot kept",
-                     "只看可达" in _html and "class=pdot" in _html))
+results.append(check("W7 pdot kept (alive-filter checkbox removed in v5.15)",
+                     "class=pdot" in _html))
 
 # ---------------- W8: only probe-passed nodes are verified ----------------
 e = Env(dual=True); e.install()
@@ -1078,6 +1078,7 @@ results.append(check("W38 local failure is not evicted",
                      str(([x["ip"] for x in _pool], _dead))))
 
 # ---------------- W41: v5.12 — same-country verified before other-country (even with lower rank) ----------------
+# v5.14：只验选定国家——选定国有候选时，他国节点不再顺带验（旧期望 [US3, JP] 改为只验 US3）。
 _pool41 = [node("138.64.209.183", "JP", "Japan", rank=900),
            node("203.0.113.23", "US", "United States", rank=100),
            node("198.51.100.99", "GB", "United Kingdom", rank=50)]
@@ -1089,8 +1090,8 @@ e.tun.ok_ips = {"138.64.209.183", "203.0.113.23"}
 e.tun.exit_ok_ips = {"138.64.209.183", "203.0.113.23"}
 gc.verify_round({})
 starts = [ev for ev in e.tun.log if ev[0] == "start_idle"]
-results.append(check("W41 same-country verified before other-country despite lower rank",
-                     [ev[2] for ev in starts] == ["203.0.113.23", "138.64.209.183"],
+results.append(check("W41 same-country verified first; other-country not verified when the selected country has candidates",
+                     [ev[2] for ev in starts] == ["203.0.113.23"],
                      str(starts)))
 
 # ---------------- W42: v5.12 — liked same-country node verified before unliked same-country node with higher rank ----------------
@@ -1108,6 +1109,7 @@ results.append(check("W42 liked same-country verified before higher-rank unliked
                      str(starts)))
 
 # ---------------- W43: v5.12 — liked other-country node does NOT jump ahead of same-country nodes ----------------
+# v5.14：只验选定国家——选定国有候选时，点赞的他国节点也不验（旧期望 [US1, JP] 改为只验 US1）。
 e = Env(dual=True); e.install()
 e.set_current(US3)  # 当前节点不是候选（US3 未轮探通过），避免快捷标记干扰顺序
 e.state["cc"] = "US"
@@ -1117,8 +1119,8 @@ e.tun.ok_ips = {"138.64.209.183", "203.0.113.21"}
 e.tun.exit_ok_ips = {"138.64.209.183", "203.0.113.21"}
 gc.verify_round({})
 starts = [ev for ev in e.tun.log if ev[0] == "start_idle"]
-results.append(check("W43 liked other-country does not jump ahead of same-country",
-                     [ev[2] for ev in starts] == ["203.0.113.21", "138.64.209.183"],
+results.append(check("W43 liked other-country is not verified when the selected country has candidates",
+                     [ev[2] for ev in starts] == ["203.0.113.21"],
                      str(starts)))
 
 # ---------------- W44: v5.12 — country TTL: configured-country 30 min, other-country 2 h ----------------
@@ -1161,6 +1163,179 @@ finally:
 _vs = e.state["verify_status"].get("203.0.113.21", {})
 results.append(check("W40 local_dev record is re-verified and gets the true cause",
                      _vs.get("why") == "node_auth" and _vs.get("why_text") == "认证失败", str(_vs)))
+
+# ---------------- W45: v5.13 verify_round never returns silently ----------------
+# 双隧道不可用时轮次必须打一行日志再返回 0，不能无声消失（2026-11-30 停摆 50 分钟无任何日志）。
+import io as _io45, contextlib as _ctx45
+e = Env(dual=True); e.install()
+e.set_current(JP)
+e.tun.dual_available = False
+_buf45 = _io45.StringIO()
+with _ctx45.redirect_stdout(_buf45):
+    _n45 = gc.verify_round({})
+results.append(check("W45 verify_round returns 0 when dual is unavailable", _n45 == 0, str(_n45)))
+results.append(check("W45 verify_round logs the skip instead of returning silently",
+                     "[verify] 本轮跳过" in _buf45.getvalue(), repr(_buf45.getvalue())))
+
+# ---------------- W46: v5.14 — verify_round only verifies the selected country ----------------
+_pool46 = [node("203.0.113.21", "US", "United States", rank=900),
+           node("203.0.113.22", "US", "United States", rank=500),
+           node("138.64.209.183", "JP", "Japan", rank=900)]
+e = Env(pool=_pool46, dual=True); e.install()
+e.set_current(_pool46[2])  # 当前节点 JP，但未轮探通过，不进候选
+e.state["cc"] = "US"
+_probe_ok("203.0.113.21", "203.0.113.22", "138.64.209.183")
+e.tun.ok_ips = {"203.0.113.21", "203.0.113.22", "138.64.209.183"}
+e.tun.exit_ok_ips = {"203.0.113.21", "203.0.113.22", "138.64.209.183"}
+gc.verify_round({})
+starts = [ev[2] for ev in e.tun.log if ev[0] == "start_idle"]
+results.append(check("W46 verify_round only verifies the selected country (US, not JP)",
+                     starts == ["203.0.113.21", "203.0.113.22"], str(starts)))
+
+# ---------------- W47: v5.14 — verify_round falls back when the selected country is empty ----------------
+_pool47 = [node("203.0.113.21", "US", "United States", rank=100),
+           node("138.64.209.183", "JP", "Japan", rank=900),
+           node("138.64.209.184", "JP", "Japan", rank=500),
+           node("198.51.100.99", "GB", "United Kingdom", rank=800)]
+e = Env(pool=_pool47, dual=True); e.install()
+e.set_current(_pool47[0])  # 当前节点 US1，未轮探通过
+e.state["cc"] = "US"
+_probe_ok("138.64.209.183", "138.64.209.184", "198.51.100.99")
+e.tun.ok_ips = {"138.64.209.183", "138.64.209.184", "198.51.100.99"}
+e.tun.exit_ok_ips = {"138.64.209.183", "138.64.209.184", "198.51.100.99"}
+import io as _io47, contextlib as _ctx47
+_buf47 = _io47.StringIO()
+with _ctx47.redirect_stdout(_buf47):
+    gc.verify_round({})
+starts = [ev[2] for ev in e.tun.log if ev[0] == "start_idle"]
+results.append(check("W47 fallback verifies the strongest other country first (JP x2 before GB)",
+                     starts == ["138.64.209.183", "138.64.209.184", "198.51.100.99"], str(starts)))
+results.append(check("W47 fallback logs the country it fell back to",
+                     "回落验证 JP" in _buf47.getvalue() and "主国家 US 无可用节点" in _buf47.getvalue(),
+                     repr(_buf47.getvalue())))
+
+# ---------------- W48: v5.14 — no fallback when the selected country still has a fresh verified node ----------------
+_pool48 = [node("203.0.113.21", "US", "United States", rank=900),
+           node("138.64.209.183", "JP", "Japan", rank=900)]
+e = Env(pool=_pool48, dual=True); e.install()
+e.set_current(_pool48[0])
+e.state["cc"] = "US"
+_now48 = time.time()
+e.state["verify_status"] = {"203.0.113.21": {"verified": True, "vt": _now48, "vms": 10, "vexit": "203.0.113.21", "why": None, "why_text": None, "fails": 0, "last_ok": _now48}}
+_probe_ok("138.64.209.183")
+e.tun.ok_ips = {"138.64.209.183"}
+e.tun.exit_ok_ips = {"138.64.209.183"}
+_n48 = gc.verify_round({})
+starts48 = [ev for ev in e.tun.log if ev[0] == "start_idle"]
+results.append(check("W48 no fallback when the selected country still has a fresh verified node",
+                     _n48 == 0 and starts48 == [] and "138.64.209.183" not in e.state["verify_status"],
+                     str((_n48, starts48))))
+
+# ---------------- W49: v5.14 — panel queue falls back to other countries when the selected country is empty ----------------
+_now49 = time.time()
+_st49 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"], "current": _cur("203.0.113.21", "US", "United States"),
+         "favorites": [], "fav_status": {},
+         "verify_status": {"138.64.209.183": {"verified": True, "vt": _now49, "vms": 120, "vexit": "138.64.209.183"}},
+         "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
+_html49 = render_panel(_st49, pool=[US1, US2, JP], path="/x/?meas=0")
+results.append(check("W49 queue falls back to JP verified when US has none",
+                     "已回落 JP" in _html49 and "138.64.209.183" in _html49, _html49[:2000]))
+
+# ---------------- W50: v5.14 — panel queue shows only the selected country when it has verified nodes ----------------
+_now50 = time.time()
+_st50 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"], "current": _cur("203.0.113.21", "US", "United States"),
+         "favorites": [], "fav_status": {},
+         "verify_status": {"203.0.113.21": {"verified": True, "vt": _now50, "vms": 120, "vexit": "203.0.113.21"},
+                           "138.64.209.183": {"verified": True, "vt": _now50, "vms": 120, "vexit": "138.64.209.183"}},
+         "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
+_html50 = render_panel(_st50, pool=[US1, US2, JP], path="/x/?meas=0")
+results.append(check("W50 queue shows only the selected country when it has verified nodes",
+                     "已验证可切换：1 个" in _html50 and "已回落" not in _html50, _html50[:2000]))
+
+# ---------------- W51: v5.14 — country selector shows per-country total/verified and the two links ----------------
+_now51 = time.time()
+_st51 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"], "current": _cur("203.0.113.21", "US", "United States"),
+         "favorites": [], "fav_status": {},
+         "verify_status": {"203.0.113.21": {"verified": True, "vt": _now51, "vms": 120, "vexit": "203.0.113.21"}},
+         "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
+_html51 = render_panel(_st51, pool=[US1, US2, JP], path="/x/?meas=0")
+results.append(check("W51 country selector shows per-country total/verified and the two links",
+                     "国家选择器" in _html51
+                     and "<b>1 / 2</b>" in _html51
+                     and "<b>0 / 1</b>" in _html51
+                     and "?cc=US&meas=0" in _html51
+                     and "?cc=US&ver=1&meas=0" in _html51, _html51[:3000]))
+
+# ---------------- W52: v5.14 — ver=1 shows only verified nodes in the table ----------------
+_html52 = render_panel(_st51, pool=[US1, US2, JP], path="/x/?ver=1&meas=0")
+results.append(check("W52 ver=1 shows only verified nodes in the table",
+                     "203.0.113.21" in _html52 and "203.0.113.22" not in _html52 and "138.64.209.183" not in _html52,
+                     _html52[:3000]))
+
+# ---------------- W53: v5.14 — /api/state returns live data consistent with the panel ----------------
+def render_api(state, pool=None):
+    gc.fetch_nodes = lambda force=False: list(pool if pool is not None else POOL)
+    gc.enrich = lambda nodes: list(nodes)
+    gc.rank = lambda nodes, cc=None: list(nodes)
+    gc.get_state = lambda: state
+    gc.get_history = lambda: {}
+    panel = gc.Panel.__new__(gc.Panel)
+    panel.cfg = {"panel_path": "x", "panel_user": "admin"}
+    panel.path = "/x/api/state"
+    panel._auth_ok = lambda: True
+    sent = {}
+    panel._send_json = lambda obj, code=200: sent.setdefault("json", obj)
+    gc.Panel.do_GET(panel)
+    return sent["json"]
+
+_now53 = time.time()
+_st53 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"], "current": _cur("203.0.113.21", "US", "United States"),
+         "favorites": [], "fav_status": {},
+         "verify_status": {"203.0.113.21": {"verified": True, "vt": _now53, "vms": 120, "vexit": "203.0.113.21"},
+                           "138.64.209.183": {"verified": True, "vt": _now53, "vms": 120, "vexit": "138.64.209.183"}},
+         "fail_count": 0, "events": [{"t": "18:00:00", "msg": "测试事件"}], "watch": [], "watch_interval": 900, "watch_hits": [],
+         "dual": {"available": True, "active_dev": "geotun0", "standby_dev": "geotun1"}}
+_data53 = render_api(_st53, pool=[US1, US2, JP])
+results.append(check("W53 /api/state returns live data consistent with the panel",
+                     _data53.get("connected") is True
+                     and _data53.get("current", {}).get("ip") == "203.0.113.21"
+                     and _data53.get("queue", {}).get("verified_n") == 1
+                     and _data53.get("queue", {}).get("total_n") == 2
+                     and [r["ip"] for r in _data53.get("queue", {}).get("rows", [])] == ["203.0.113.21"]
+                     and _data53.get("stats", {}).get("verified_n") == 1
+                     and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
+                     and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
+                     and "v5.17" in _data53.get("ticker", "")
+                     and _data53.get("mode_chip") == "智能自动 · US优先",
+                     str(_data53)))
+
+# ---------------- W54: v5.14 — /country sets the main country and moves it to the front of the chain ----------------
+import io as _io54
+_st54 = {"mode": "auto", "cc": "US", "chain": ["US", "JP", "GB"], "current": None,
+         "favorites": [], "fav_status": {}, "verify_status": {},
+         "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
+def _post54(path, body):
+    panel = gc.Panel.__new__(gc.Panel)
+    panel.cfg = {"panel_path": "x", "panel_user": "admin"}
+    panel.path = path
+    panel._auth_ok = lambda: True
+    panel.rfile = _io54.BytesIO(body.encode("utf-8"))
+    panel.headers = {"Content-Length": str(len(body.encode("utf-8")))}
+    _sent54 = {}
+    panel.send_response = lambda code: _sent54.setdefault("code", code)
+    panel.send_header = lambda k, v: _sent54.setdefault("headers", []).append((k, v))
+    panel.end_headers = lambda: None
+    gc.get_state = lambda: _st54
+    gc.set_state = lambda st: _st54.update(st) or None
+    gc.add_event = lambda msg: None
+    gc.Panel.do_POST(panel)
+    return _sent54
+_r54 = _post54("/x/country", "cc=JP")
+results.append(check("W54 /country sets the main country and moves it to the front of the chain",
+                     _st54.get("cc") == "JP" and _st54.get("chain") == ["JP", "US", "GB"]
+                     and _r54.get("code") == 303
+                     and any(v == "/x/?cc=JP" for k, v in _r54.get("headers", []) if k == "Location"),
+                     str((_st54, _r54))))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

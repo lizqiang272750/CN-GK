@@ -5,7 +5,17 @@ import base64, csv, hashlib, io, ipaddress, json, math, os, random, re
 import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gc_common
-from gc_common import API_URLS, POOL_MAX, POOL_TTL, DEAD_TTL_SEC, VERIFY_TTL_SEC, load_json, p, save_json
+from gc_common import API_URLS, POOL_MAX, POOL_TTL, FETCH_CACHE_SEC, DEAD_TTL_SEC, VERIFY_TTL_SEC, load_json, p, save_json
+
+
+def _selected_cc():
+    """选定国家（state['cc']，大写）：收录时优先保留该国节点。v5.17（李自强要求：
+    选了哪个国家，就优先从 5 个源里收录该国的节点）。读不到 state 时返回 ''（不优先）。"""
+    try:
+        _get_state, = gc_common._bind("get_state")
+        return (((_get_state() or {}).get("cc") or "").strip().upper())
+    except Exception:
+        return ""
 
 # ---------------------------------------------------------------- node list
 def _fetch_one(url):
@@ -74,8 +84,9 @@ def fetch_nodes(force=False):
     cache = p("nodes.json")
     pool = load_json(cache, [])
     if not isinstance(pool, list): pool = []
-    if not force and pool and os.path.exists(cache) and time.time() - os.path.getmtime(cache) < 900:
+    if not force and pool and os.path.exists(cache) and time.time() - os.path.getmtime(cache) < FETCH_CACHE_SEC:
         return pool
+    _old_ips = {n.get("ip") for n in pool if n.get("ip")}
     now = int(time.time())
     results = {}
     def grab(url):
@@ -130,9 +141,26 @@ def fetch_nodes(force=False):
                 if _hn and _hn not in by_host:
                     by_host[_hn] = row
     merged = [n for n in by_ip.values() if now - n.get("last_seen", now) <= POOL_TTL]
-    merged.sort(key=lambda n: -n.get("last_seen", now))
+    # v5.17：选定国优先收录——截断时该国节点排前面，池满时先挤掉他国最久未见的，
+    # 选定国节点永不因上限被挤掉；其余仍按新鲜度排。cc 为空（全局模式）时与原来一致。
+    _cc = _selected_cc()
+    merged.sort(key=lambda n: (0 if _cc and (n.get("cc") or "").upper() == _cc else 1,
+                               -n.get("last_seen", now)))
     merged = merged[:POOL_MAX]
     save_json(cache, merged)
+    # v5.17：记一笔抓取动态（面板“池子验证”行显示）：本轮新增 / 移出数。缓存命中
+    # （没抓取）时不记，面板显示的就是上次真实抓取的时间——数字动没动一眼可见。
+    try:
+        _new_ips = {n.get("ip") for n in merged if n.get("ip")}
+        _get_state, _set_state = gc_common._bind("get_state", "set_state")
+        _st = _get_state()
+        _st["last_harvest"] = {"t": time.strftime("%H:%M:%S"),
+                               "added": len(_new_ips - _old_ips),
+                               "removed": len(_old_ips - _new_ips),
+                               "total": len(merged)}
+        _set_state(_st)
+    except Exception:
+        pass
     # v5.10：IP 变更后，收藏跟过去新 IP（否则收藏指向的旧 IP 不在池中，队列显示“已下线”），
     # 并记一条事件。state 不可用时（如独立脚本）只更新池子，不写收藏/事件。
     if ip_changes:

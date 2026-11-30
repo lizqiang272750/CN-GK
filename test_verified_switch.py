@@ -21,7 +21,7 @@ state files) like test_switch-v5.2.py.
   V15 auto chain: all chain countries dead -> global fallback connects
   V16 auto chain: current["layer"] records primary / fallback / global
   V17 auto switch-back: on a CA fallback node, verified US favorite -> back to US
-  V18 panel: layer chip shown; chain input shows default; /chain POST saves chain
+  V18 panel: layer chip shown; /chain POST saves chain (chain input removed in v5.15)
   V19 chain=[] explicitly -> plain global auto (no chain ordering)
 """
 import importlib.util
@@ -509,19 +509,17 @@ st2 = dict(st, verify_status={}, likes=[])
 _html2 = render_panel(st2, pool=[JP2, JP3], path="/x/?meas=0")
 results.append(check("V8 queue says so when none verified", "暂无已验证可切换节点" in _html2))
 
-# ---------------- V9: v5.12 panel top card like heart ----------------
+# ---------------- V9: v5.15 panel has no like buttons (removed at user's request) ----------------
 st3 = {"mode": "auto", "cc": "", "current": _cur("203.0.113.10", "JP", "Japan"),
        "likes": ["203.0.113.10"], "fav_status": {}, "fail_count": 0,
        "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
 _html3 = render_panel(st3, pool=[JP2], path="/x/?meas=0")
-results.append(check("V9 top card shows filled heart when current is liked",
-                     "title='点赞'>♥" in _html3))
-st4 = dict(st3, likes=[])
-_html4 = render_panel(st4, pool=[JP2], path="/x/?meas=0")
-results.append(check("V9 top card shows empty heart when current is not liked",
-                     "title='点赞'>♡" in _html4))
-results.append(check("V9 heart posts to /like",
-                     "action='/x//like'" not in _html3 and "action='" in _html3 and "/like'" in _html3))
+results.append(check("V9 top card has no like heart even when current is liked",
+                     "title='点赞'" not in _html3 and "class='sm favb'" not in _html3 and "/like'" not in _html3))
+results.append(check("V9 top card still has speed + disconnect",
+                     "测速" in _html3 and "断开" in _html3))
+results.append(check("V9 no 'only liked' filter checkbox",
+                     "只看点赞" not in _html3))
 
 # ---------------- V10: switch budget ----------------
 import inspect as _inspect
@@ -556,8 +554,8 @@ results.append(check("V11 table shows verified badge for verified node",
                      "✓ 已验证可切换" in _html5))
 results.append(check("V11 probe-only node says 轮探通, not 可达",
                      "轮探通 42 ms" in _html5 and "可达 42 ms" not in _html5))
-results.append(check("V11 alive filter + pdot kept (P6 contract)",
-                     "只看可达" in _html5 and "class=pdot" in _html5))
+results.append(check("V11 pdot kept (alive-filter checkbox removed in v5.15, P6 contract)",
+                     "class=pdot" in _html5))
 
 # ---------------- V12: verify_slot root-cause fix ----------------
 _tunmod = _sys.modules["gc_tunnel"]
@@ -650,7 +648,7 @@ results.append(check("V17 layer is primary after switch-back",
 results.append(check("V17 switch-back event recorded",
                      any("自动切回主国家" in m for m in e.events), str(e.events)))
 
-# ---------------- V18: panel layer chip + chain input + /chain POST ----------------
+# ---------------- V18: panel layer chip (chain input removed in v5.15) + /chain POST ----------------
 st6 = {"mode": "auto", "cc": "", "current": _cur("192.0.2.11", "CA", "Canada",
                                                  layer={"kind": "fallback", "cc": "CA", "idx": 1}),
        "likes": [], "fav_status": {}, "fail_count": 0,
@@ -658,8 +656,8 @@ st6 = {"mode": "auto", "cc": "", "current": _cur("192.0.2.11", "CA", "Canada",
 _html6 = render_panel(st6, pool=[CA1], path="/x/?meas=0")
 results.append(check("V18 panel shows fallback layer chip",
                      "兜底第 1 国" in _html6 and "CA" in _html6))
-results.append(check("V18 chain input shows the default chain",
-                     "value='US,CA,GB,AU,DE,NL,JP'" in _html6))
+results.append(check("V18 panel has no chain editor (v5.15: removed, chain still runs)",
+                     "保存国家链" not in _html6 and "name=chain" not in _html6))
 # /chain POST
 _gc_state = {"mode": "auto", "cc": "", "current": None, "likes": [],
              "fav_status": {}, "fail_count": 0, "events": [],
@@ -693,6 +691,214 @@ r = gc.connect_node({}, None, "")
 results.append(check("V19 chain=[] keeps plain global order (best-ranked first, not US-first)",
                      r is True and e.tun.starts and e.tun.starts[0] == "203.0.113.31",
                      str(e.tun.starts)))
+
+# ---------------- V20: v5.13 dev-failure during dual switch must NOT disable dual ----------------
+# 2026-11-30 17:07:44 断开切换：70.79.233.9 认证失败被记成 dev，dual_available 被永久置
+# False，验证轮次静默停摆 50 分钟、切换全走单隧道。单个节点失败只回落本次切换，双隧道保持开启。
+e = Env(dual=True); e.install()
+e.set_current(JP)
+e.tun.dev_fail_ips = {"198.51.100.9"}
+e.tun.ok_ips = {"198.51.100.9"}
+e.tun.exit_ok_ips = {"198.51.100.9"}
+r = gc.connect_node({}, TGT, track_switch=True)
+results.append(check("V20 dev-failure switch still connects via single-tunnel fallback",
+                     r is True and e.state["current"]["ip"] == "198.51.100.9",
+                     str(e.state.get("current"))))
+results.append(check("V20 dual stays available after a dev-failure switch (no permanent flip)",
+                     e.tun.dual_available is True, str(e.tun.dual_available)))
+results.append(check("V20 idle slot was tried first, then single tunnel",
+                     [ev for ev in e.tun.log if ev[0] in ("start_idle", "start")]
+                     == [("start_idle", "geotun1", "198.51.100.9"),
+                         ("start", "geotun0", "198.51.100.9")],
+                     str(e.tun.log)))
+
+# ---------------- V21: v5.13 start_idle installs the idle slot's policy route ----------------
+# 空闲槽的表默认是 blackhole，不装路由出口检查的 DNS 永远不通（exit_dns 全军覆没）。
+# 直接测真实 DualTunnel.start_idle（桩掉建隧道那一步），不测替身。
+import sys as _sys21
+_tunmod21 = _sys21.modules["gc_tunnel"]
+_fr21 = FakeRouter()
+_fr21.setup()
+_dt21 = _tunmod21.DualTunnel(router=_fr21)
+_dt21.slot_a.start = lambda n, timeout=15: (True, "ok")
+_slot21, _ok21, _reason21 = _dt21.start_idle(JP2)
+results.append(check("V21 start_idle succeeds and installs the idle slot route",
+                     _ok21 is True and _fr21.routes.get(100) == "dev geotun0",
+                     str((_ok21, _reason21, _fr21.routes))))
+results.append(check("V21 idle exit-check mark resolves to a real route, not blackhole",
+                     _fr21.mark_route(0x2) == "dev geotun0", str(_fr21.mark_route(0x2))))
+
+# ---------------- V22: v5.14 — auto picks selected-country verified before higher-rank fallback verified ----------------
+_US_LOW = node("203.0.113.21", "US", "United States"); _US_LOW["rank"] = 100
+_JP_HI = node("138.64.209.183", "JP", "Japan"); _JP_HI["rank"] = 900
+e = Env(pool=[_JP_HI, _US_LOW], dual=False); e.install()
+e.set_current(_JP_HI)
+e.state["cc"] = "US"
+e.state["chain"] = ["US", "JP"]
+e.state["verify_status"] = {"203.0.113.21": verified("203.0.113.21"), "138.64.209.183": verified("138.64.209.183")}
+e.tun.ok_ips = {"203.0.113.21", "138.64.209.183"}
+e.tun.exit_ok_ips = {"203.0.113.21", "138.64.209.183"}
+r = gc.connect_node({}, None, "")
+results.append(check("V22 auto picks selected-country verified before higher-rank fallback verified",
+                     r is True and e.tun.starts and e.tun.starts[0] == "203.0.113.21"
+                     and e.state["current"]["ip"] == "203.0.113.21",
+                     str((e.tun.starts, e.state.get("current")))))
+
+# ---------------- V23: v5.14 — auto falls back to the strongest other country when the selected country has no verified nodes ----------------
+_JP1 = node("138.64.209.183", "JP", "Japan"); _JP1["rank"] = 900
+_JP2 = node("203.0.113.10", "JP", "Japan"); _JP2["rank"] = 500
+_GB1 = node("198.51.100.99", "GB", "United Kingdom"); _GB1["rank"] = 800
+e = Env(pool=[_GB1, _JP2, _JP1], dual=False); e.install()
+e.set_current(_GB1)
+e.state["cc"] = "US"
+e.state["chain"] = ["US", "JP", "GB"]
+e.state["verify_status"] = {"138.64.209.183": verified("138.64.209.183"), "203.0.113.10": verified("203.0.113.10"), "198.51.100.99": verified("198.51.100.99")}
+e.tun.ok_ips = {"138.64.209.183", "203.0.113.10", "198.51.100.99"}
+e.tun.exit_ok_ips = {"138.64.209.183", "203.0.113.10", "198.51.100.99"}
+r = gc.connect_node({}, None, "")
+results.append(check("V23 auto falls back to the strongest other country (JP x2 before GB) when the selected country has no verified nodes",
+                     r is True and e.tun.starts and e.tun.starts[0] == "138.64.209.183"
+                     and e.state["current"]["ip"] == "138.64.209.183",
+                     str((e.tun.starts, e.state.get("current")))))
+
+# ---------------- V24: v5.15 GC_BASE is defined BEFORE the poller script ----------------
+# Regression for the v5.14 live-push failure: the poller IIFE ran before the
+# <script>window.GC_BASE=...;</script> tag, so BASE was "" and every poll
+# fetched /api/state (root) -> 404, swallowed by .catch(). The panel never
+# updated, although /api/state itself was fine.
+results.append(check("V24 GC_BASE defined before poller in rendered HTML",
+                     "window.GC_BASE='/x'" in _html3
+                     and _html3.index("window.GC_BASE=") < _html3.index("setInterval(poll,3000)"),
+                     _html3[_html3.find("window.GC_BASE"):][:120]))
+results.append(check("V24 poller fetches BASE + /api/state and has a pathname fallback",
+                     'fetch(BASE+"/api/state"' in _html3 and "location.pathname.match" in _html3))
+results.append(check("V24 served JS has no Python-escape corruption (v5.16 root cause)",
+                     "String.fromCharCode(10)" in _html3
+                     and "join(\"\n\")" not in _html3))
+results.append(check("V24 stats block renders above the country selector",
+                     _html3.index("st-pool") < _html3.index("国家选择器")
+                     and _html3.index("ticker-track") < _html3.index("国家选择器")))
+
+# ---------------- V25: v5.15 control section trimmed, watch card gone ----------------
+results.append(check("V25 control keeps mode row, drops filter row + chain editor",
+                     "保存模式" in _html3 and "刷新节点列表" in _html3
+                     and "筛选国家" not in _html3 and "只看家宽" not in _html3
+                     and "保存国家链" not in _html3 and "name=chain" not in _html3))
+results.append(check("V25 watch card is gone from the panel",
+                     "守候" not in _html3 and "保存守候" not in _html3))
+
+# ---------------- V26: v5.16 stats show real numbers at first paint ----------------
+# The three stat cards used to render a hardcoded 0 and count up with JS, so
+# with JS dead (v5.14/v5.15) they showed 0 forever. They now render the real
+# counts server-side and carry no data-count animation.
+results.append(check("V26 stat cards render real counts, not 0",
+                     "id=st-pool>1</b>" in _html3 and "id=st-res>1</b>" in _html3
+                     and "id=st-cc>1</b>" in _html3))
+results.append(check("V26 no data-count animation on the stat cards",
+                     "data-count='" not in _html3))
+
+# ---------------- V27: v5.17 最近验证是真验证时间；备用卡显示轮次 ----------------
+# “最近验证”一度显示 30 秒健康检查的 exit_checked（标签与数据源不符），
+# 备用卡只剩旧的“上次验证”时间，轮次空转时看着像卡死。现最近验证取
+# state['last_verify']，备用卡在轮次 0 个可验时显示“上次轮次 · 原因”。
+import copy as _copy
+st4 = _copy.deepcopy(st3)
+st4["dual"] = {"available": True, "active_dev": "geotun0", "standby_dev": "geotun1"}
+st4["standby"] = None
+st4["last_verify"] = {"ip": "1.2.3.4", "ok": False, "t": "19:04:06"}
+st4["last_verify_round"] = {"t": "19:07:03", "done": 0, "reason": "无过期候选"}
+st4["last_harvest"] = {"t": "19:12:03", "added": 3, "removed": 1, "total": 1196}
+st4["last_evict"] = {"t": "19:08:07", "n": 2}
+_html4 = render_panel(st4, pool=[JP2], path="/x/?meas=0")
+results.append(check("V27 最近验证显示真验证时间，不是健康检查时间",
+                     "id=m-verified>19:04:06</b>" in _html4))
+results.append(check("V27 备用卡轮次 0 可验时显示上次轮次与原因",
+                     "上次轮次 19:07:03 · 无过期候选" in _html4
+                     and "上次验证 1.2.3.4" not in _html4))
+results.append(check("V27 池子验证行显示抓取新增/移出与淘汰",
+                     "抓取 19:12:03 新增 3 移出 1 · 淘汰 2（19:08:07）" in _html4))
+st4b = _copy.deepcopy(st4)
+st4b["last_verify_round"] = {"t": "19:07:03", "done": 2, "reason": "验了 2 个"}
+st4b["last_verify"] = {"ip": "1.2.3.4", "ok": True, "t": "19:07:01"}
+_html4b = render_panel(st4b, pool=[JP2], path="/x/?meas=0")
+results.append(check("V27 轮次验到节点时备用卡仍显示上次验证",
+                     "上次验证 1.2.3.4 通过 19:07:01" in _html4b))
+
+# ---------------- V28: v5.17 选定国优先收录 ----------------
+# 池满截断时选定国节点排前面、永不被挤掉；cc 为空时仍按新鲜度截断（旧行为）。
+_gcn = sys.modules["gc_nodes"]
+_gcc = sys.modules["gc_common"]
+
+
+def _seed_pool_v28():
+    _now = int(time.time())
+    _seed = []
+    for _i, _cc in enumerate(["JP", "JP", "KR", "KR"]):
+        _seed.append({"ip": "203.0.113.%d" % (100 + _i), "cc": _cc, "country": "Japan",
+                      "hostname": "vpn%d" % _i, "score": 500, "ping": 50, "speed": 5000000,
+                      "sessions": 3, "uptime": 100, "cfg": "AAAA",
+                      "first_seen": _now - 3600, "last_seen": _now})
+    for _i in range(2):
+        _seed.append({"ip": "198.51.100.%d" % (10 + _i), "cc": "US", "country": "United States",
+                      "hostname": "vpn-us%d" % _i, "score": 500, "ping": 50, "speed": 5000000,
+                      "sessions": 3, "uptime": 100, "cfg": "AAAA",
+                      "first_seen": _now - 7200, "last_seen": _now - 3600})
+    write_json("nodes.json", _seed)
+    return _seed
+
+
+def _fresh_row_v28():
+    _now = int(time.time())
+    # 新抓到的也是 US 节点：优先收录要连“新来的选定国节点”一起保住。
+    return [{"host": "vpn999", "ip": "198.51.100.99", "hostname": "vpn999", "operator": "",
+             "score": 500, "ping": 50, "speed": 5000000, "cc": "US",
+             "country": "United States", "sessions": 3, "uptime": 100, "cfg": "AAAA"}]
+
+
+_old_fetch_one = _gcn._fetch_one
+_old_pool_max = _gcn.POOL_MAX
+# 前面的 Env/render_panel 把 gc_common._G 里的 get_state/set_state 换成了测试替身，
+# 这里换回真的（读/写 DATA/state.json），跑完恢复。
+_old_gs = _gcc._G.get("get_state")
+_old_ss = _gcc._G.get("set_state")
+try:
+    _gcc._G["get_state"] = _gcc.get_state
+    _gcc._G["set_state"] = _gcc.set_state
+    _gcn._fetch_one = lambda url: list(_fresh_row_v28())
+    _gcn.POOL_MAX = 5
+    write_json("state.json", {"mode": "auto", "cc": "US", "current": None,
+                              "likes": [], "fav_status": {}, "fail_count": 0,
+                              "events": [], "watch": [], "watch_interval": 900,
+                              "watch_hits": []})
+    _seed_pool_v28()
+    _merged_us = _gcn.fetch_nodes(force=True)
+    _ips_us = {n["ip"] for n in _merged_us}
+    _st_after = json.load(open(os.path.join(DATA, "state.json"), encoding="utf-8"))
+    _hv = _st_after.get("last_harvest") or {}
+    results.append(check("V28 选定 US 时池满截断保留全部 US 节点",
+                         len(_merged_us) == 5 and "198.51.100.10" in _ips_us
+                         and "198.51.100.11" in _ips_us and "198.51.100.99" in _ips_us,
+                         str(sorted(_ips_us))))
+    results.append(check("V28 抓取动态记进 state（新增/移出/总数）",
+                         _hv.get("added") == 1 and _hv.get("removed") == 2
+                         and _hv.get("total") == 5, str(_hv)))
+    write_json("state.json", {"mode": "auto", "cc": "", "current": None,
+                              "likes": [], "fav_status": {}, "fail_count": 0,
+                              "events": [], "watch": [], "watch_interval": 900,
+                              "watch_hits": []})
+    _seed_pool_v28()
+    _merged_glob = _gcn.fetch_nodes(force=True)
+    _ips_glob = {n["ip"] for n in _merged_glob}
+    results.append(check("V28 无选定国时仍按新鲜度截断（旧 US 节点被挤掉）",
+                         len(_merged_glob) == 5 and "198.51.100.10" not in _ips_glob
+                         and "198.51.100.11" not in _ips_glob, str(sorted(_ips_glob))))
+finally:
+    _gcn._fetch_one = _old_fetch_one
+    _gcn.POOL_MAX = _old_pool_max
+    if _old_gs is not None:
+        _gcc._G["get_state"] = _old_gs
+    if _old_ss is not None:
+        _gcc._G["set_state"] = _old_ss
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

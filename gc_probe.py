@@ -281,12 +281,26 @@ def verify_round(cfg=None, limit=None):
     本函数不再区分收藏/非收藏，全部写 verify_status（fav_status 只留作兼容读）。"""
     TUNNEL, get_state, set_state, enrich, fetch_nodes, switch_busy, evict_node = gc_common._bind(
         "TUNNEL", "get_state", "set_state", "enrich", "fetch_nodes", "switch_busy", "evict_node")
+    def _mark_round(done, reason):
+        # v5.17：每轮都留一条记录（包括跳过的轮次），面板备用隧道卡片据此显示
+        # “上次轮次 HH:MM:SS · 无过期候选”——轮次在跑、只是没东西可验时也不再像卡死。
+        try:
+            _st = get_state()
+            _st["last_verify_round"] = {"t": time.strftime("%H:%M:%S"), "done": done, "reason": reason}
+            set_state(_st)
+        except Exception:
+            pass
     if limit is None:
         limit = VERIFY_PER_ROUND
-    if not getattr(TUNNEL, "is_dual", False): return 0
-    if getattr(TUNNEL, "active_slot", lambda: None)() is None: return 0
+    # v5.13：静默返回是大忌——2026-11-30 验证停摆 50 分钟，轮次每次都在这里
+    # 无声返回 0，日志里什么都没有。每个守卫都打一行，轮次永远可见。
+    if not getattr(TUNNEL, "is_dual", False):
+        print("[verify] 本轮跳过：双隧道不可用", flush=True); _mark_round(0, "双隧道不可用"); return 0
+    if getattr(TUNNEL, "active_slot", lambda: None)() is None:
+        print("[verify] 本轮跳过：无活动隧道", flush=True); _mark_round(0, "无活动隧道"); return 0
     try:
-        if switch_busy(): return 0
+        if switch_busy():
+            print("[verify] 本轮跳过：正在切换", flush=True); _mark_round(0, "正在切换"); return 0
     except Exception: pass
     st = get_state()
     # v5.12：收藏改点赞——验证优先级按“本国优先、点赞优先”排，不再按收藏排。
@@ -349,6 +363,10 @@ def verify_round(cfg=None, limit=None):
     # v5.12：候选 = 所有轮探通过且过期的节点，按“本国先 → 点赞先 →
     # 无原因/存疑先（v5.11）→ 评分高先”排序。本国 30 分钟 TTL（队列要新鲜），
     # 他国 2 小时 TTL。
+    # v5.14：只验选定的国家（state['cc']）。选定国一个可用节点都没有
+    # （无过期候选，且没有新鲜的已验证节点）时，回落验他国：只验有可用节点
+    # 的国家，按“可用节点多的优先、质量好的优先”排——国家按可达节点数多、
+    # 最高评分高排序，国家内仍按点赞/原因/评分排。
     nodes = enrich(fetch_nodes())
     by_ip = {n["ip"]: n for n in nodes}
     probe_ok = {ip for ip, e in (probe or {}).items() if (e or {}).get("ok") is True}
@@ -357,13 +375,49 @@ def verify_round(cfg=None, limit=None):
     def _in_cc(n):
         return bool(cc_cfg and (n.get("cc") or "").upper() == cc_cfg)
     cands = [n for n in nodes
-             if n["ip"] in probe_ok and _stale(n["ip"], _ttl_for(n))]
-    cands.sort(key=lambda n: (0 if _in_cc(n) else 1,
-                              0 if n["ip"] in likes else 1,
-                              -_no_why(n["ip"]),
-                              -float(n.get("rank", 0) or 0)))
+             if n["ip"] in probe_ok and _stale(n["ip"], _ttl_for(n))
+             and (not cc_cfg or _in_cc(n))]
+    _fallback_cc = None
+    if not cands and cc_cfg:
+        # 选定国还有新鲜的已验证节点 = 还有可用节点，不回落，等过期再验。
+        def _fresh_verified(ip):
+            _e = _last_entry(ip)
+            try:
+                return _e.get("verified") is True and (now - _vt(_e)) < FAV_VERIFY_TTL_SEC
+            except Exception:
+                return False
+        _has_usable = any(_in_cc(n) and _fresh_verified(n["ip"]) for n in nodes)
+        if not _has_usable:
+            _fb = [n for n in nodes
+                   if n["ip"] in probe_ok and _stale(n["ip"], _ttl_for(n))
+                   and not _in_cc(n)]
+            if _fb:
+                # 国家实力：可达节点数多优先、最高评分高优先。
+                _cc_n = {}
+                _cc_best = {}
+                for _n in nodes:
+                    if _n["ip"] in probe_ok:
+                        _c = (_n.get("cc") or "").upper()
+                        _cc_n[_c] = _cc_n.get(_c, 0) + 1
+                        _cc_best[_c] = max(_cc_best.get(_c, 0.0), float(_n.get("rank", 0) or 0))
+                _fb.sort(key=lambda n: (-_cc_n.get((n.get("cc") or "").upper(), 0),
+                                        -_cc_best.get((n.get("cc") or "").upper(), 0.0),
+                                        0 if n["ip"] in likes else 1,
+                                        -_no_why(n["ip"]),
+                                        -float(n.get("rank", 0) or 0)))
+                cands = _fb
+                _fallback_cc = (_fb[0].get("cc") or "").upper()
+                print("[verify] 主国家 %s 无可用节点，回落验证 %s（可用 %d 个）"
+                      % (cc_cfg, _fallback_cc, _cc_n.get(_fallback_cc, 0)), flush=True)
+    if not _fallback_cc:
+        cands.sort(key=lambda n: (0 if _in_cc(n) else 1,
+                                  0 if n["ip"] in likes else 1,
+                                  -_no_why(n["ip"]),
+                                  -float(n.get("rank", 0) or 0)))
     targets = [(n["ip"], n) for n in cands]
-    if not targets: return 0
+    if not targets:
+        print("[verify] 本轮跳过：无过期候选（轮探通过 %d 个）" % len(probe_ok), flush=True)
+        _mark_round(0, "无过期候选"); return 0
     t_start = time.time()
     done = 0
     total = min(len(targets), limit)
@@ -416,7 +470,8 @@ def verify_round(cfg=None, limit=None):
             _verify_write(target_ip, True, None, cur_exit)
             done += 1
             continue
-        if not TUNNEL.lock.acquire(blocking=False): break  # 有切换在进行，停下本轮
+        if not TUNNEL.lock.acquire(blocking=False):
+            print("[verify] 本轮中断：隧道锁被切换占用", flush=True); break  # 有切换在进行，停下本轮
         _mark_verifying(target_ip, n.get("cc", ""))
         try:
             verified, ms, exit_ip, why = _verify_tunnel(target_ip, n, cfg)
@@ -459,7 +514,15 @@ def verify_round(cfg=None, limit=None):
                     except Exception: pass
             if _evicted:
                 print("[verify] 淘汰 %d 个验证不通过的节点：%s" % (len(_evicted), ",".join(_evicted)), flush=True)
+                # v5.17：记一笔淘汰（面板“池子验证”行显示），池子数减下去有据可查。
+                try:
+                    _st3 = get_state()
+                    _st3["last_evict"] = {"t": time.strftime("%H:%M:%S"), "n": len(_evicted)}
+                    set_state(_st3)
+                except Exception:
+                    pass
     _clear_verifying()
+    _mark_round(done, ("验了 %d 个" % done) if done else ("全部失败" if attempted else "被切换中断"))
     return done
 
 

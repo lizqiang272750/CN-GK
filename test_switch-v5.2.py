@@ -271,7 +271,7 @@ results.append(check("T13 banner shows success", "切换成功" in _html and "�
 results.append(check("T13 banner has ok class", "sw-ok" in _html))
 results.append(check("T13 no auto-refresh when done", "http-equiv='refresh'" not in _html))
 
-# T14: connecting banner shows "切换中" + auto-refresh meta
+# T14: connecting banner shows "切换中" + live poller (v5.14: no meta refresh — the 3s poller updates the banner in place)
 gc.get_state = lambda: {"mode": "auto", "cc": "", "current": None, "favorites": [],
                         "fail_count": 0, "events": [], "watch": [], "watch_interval": 900,
                         "watch_hits": [], "fav_status": {},
@@ -282,7 +282,8 @@ gc.Panel.do_GET(panel)
 _html = sent["html"]
 results.append(check("T14 banner shows connecting", "切换中" in _html and "正在切换到 203.0.113.10" in _html))
 results.append(check("T14 banner has ing class", "sw-ing" in _html))
-results.append(check("T14 auto-refresh while connecting", "http-equiv='refresh'" in _html))
+results.append(check("T14 no meta refresh while connecting (poller updates the banner live)",
+                     "http-equiv='refresh'" not in _html and "/api/state" in _html and "setInterval(poll,3000)" in _html))
 
 # ---------------- v3: banner self-heal + 15s timeout + favorites fallback + measured table ----------------
 def _cur(ip, cc="JP", country="Japan"):
@@ -318,7 +319,7 @@ results.append(check("T16 banner shows timeout", "切换超时" in _html and "15
 results.append(check("T16 timeout has bad class", "sw-bad" in _html))
 results.append(check("T16 no refresh after timeout", "http-equiv='refresh'" not in _html))
 
-# T17: connecting for <15s, current not target -> still connecting, 5s refresh
+# T17: connecting for <15s, current not target -> still connecting, no meta refresh (v5.14: 3s poller, not 5s refresh)
 gc.get_state = lambda: {"mode": "auto", "cc": "", "current": _cur("138.64.209.183"), "favorites": [],
                         "fail_count": 0, "events": [], "watch": [], "watch_interval": 900,
                         "watch_hits": [], "fav_status": {},
@@ -328,7 +329,8 @@ sent.clear()
 gc.Panel.do_GET(panel)
 _html = sent["html"]
 results.append(check("T17 banner still connecting", "切换中" in _html and "sw-ing" in _html))
-results.append(check("T17 refresh is 5s not 3s", "content='5'" in _html and "content='3'" not in _html))
+results.append(check("T17 no meta refresh (3s poller replaces the 5s refresh)",
+                     "http-equiv='refresh'" not in _html and "setInterval(poll,3000)" in _html))
 
 # T18: target and prev both fail -> auto-fallback to a favorite (cold standby)
 JP3 = node("203.0.113.11", "JP", "Japan")
@@ -379,7 +381,8 @@ results.append(check("T19 order A then E then C",
 results.append(check("T19 hides 1-attempt and unmeasured",
                      _pos("203.0.113.10") < 0 and _pos("203.0.113.11") < 0))
 results.append(check("T19 shows attempt count", "100%（10次）" in _html and "40%（5次）" in _html))
-results.append(check("T19 meas checkbox checked by default", "name=meas value=1 checked" in _html))
+results.append(check("T19 filter form is gone (v5.15: removed, table still defaults to measured-only)",
+                     "只看家宽" not in _html and "筛选国家" not in _html))
 
 # T20: meas=0 shows every node, checkbox unchecked
 panel.path = "/x/?meas=0"
@@ -718,7 +721,7 @@ e.probe_map = {"203.0.113.10": (True, 120, "udp")}
 r = gc.connect_node({}, JP2, track_switch=True)
 results.append(check("T28 fallback returns True", r is True))
 results.append(check("T28 current is JP2", e.state["current"]["ip"] == "203.0.113.10"))
-results.append(check("T28 dual disabled after dev failure", e.tun.dual_available is False))
+results.append(check("T28 dual stays available after dev failure (v5.13: no permanent flip)", e.tun.dual_available is True))
 results.append(check("T28 old stopped before new built (single-tunnel order)",
                      _idx(e.tun.log, ("stop", "geotun0")) >= 0
                      and _idx(e.tun.log, ("stop", "geotun0")) < _idx(e.tun.log, ("start", "geotun0", "203.0.113.10")),
@@ -795,7 +798,7 @@ results.append(check("T31 current rolled back to JP", e.state["current"]["ip"] =
 results.append(check("T31 route re-installed in table 100", e.router.route_ok("geotun0") is True))
 results.append(check("T31 marked traffic via geotun0 (not blackhole)",
                      e.router.mark_route(0x1) == "dev geotun0", str(e.router.mark_route(0x1))))
-results.append(check("T31 dual stayed disabled after dev failure", e.tun.dual_available is False))
+results.append(check("T31 dual stays available after dev failure (v5.13: no permanent flip)", e.tun.dual_available is True))
 results.append(check("T31 no route-warning event",
                      not any("路由校验未通过" in m for m in e.events), str(e.events)))
 

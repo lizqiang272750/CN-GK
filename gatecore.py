@@ -100,6 +100,11 @@ body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono
 .chips{display:flex;flex-wrap:wrap;gap:7px}
 .chip{background:rgba(0,229,255,.07);border:1px solid rgba(0,229,255,.28);color:var(--cyan);border-radius:999px;padding:4px 12px;font-size:12px}
 .chip.green{background:rgba(0,255,163,.07);border-color:rgba(0,255,163,.32);color:var(--green)}
+.ccgrid{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
+.ccgrid form{margin:0}
+.ccchip{background:rgba(0,229,255,.06);border:1px solid rgba(0,229,255,.25);color:var(--cyan);border-radius:999px;padding:5px 12px;font-size:12px;cursor:pointer}
+.ccchip b{color:#fff}
+.ccchip.sel{background:rgba(0,255,163,.14);border-color:rgba(0,255,163,.55);color:var(--green)}
 /* EKG pulse line */
 .ekg{margin:16px 0 2px;border:1px solid var(--line);border-radius:10px;background:rgba(0,229,255,.03);overflow:hidden}
 .ekg svg{display:block;width:100%;height:44px}
@@ -227,7 +232,364 @@ document.querySelectorAll("[data-count]").forEach(function(el){
     requestAnimationFrame(loop);
   })();
 })();
+// v5.14：实时推送——每 3 秒拉 /api/state，在原地更新，不整页刷新。
+// 连接状态或当前节点变了（卡片结构变了）才整页刷新一次；其余只换文字/徽标。
+// 标签页切到后台时不拉，省服务器和流量。
+(function(){
+  var BASE=window.GC_BASE||"";
+  if(!BASE){var m=location.pathname.match(/^[/][0-9a-f]{10}/);if(m)BASE=m[0];}
+  if(BASE.charAt(BASE.length-1)==="/")BASE=BASE.slice(0,-1);
+  var last=window.GC_INIT||{connected:false,ip:""};
+  var esc=function(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");};
+  var setText=function(id,v){var el=document.getElementById(id);if(el&&v!=null)el.textContent=v;};
+  var swCls={"connecting":"sw-ing","success":"sw-ok","failed":"sw-bad","refused":"sw-bad","timeout":"sw-bad"};
+  var swLbl={"connecting":"切换中","success":"切换成功","failed":"切换失败","refused":"未切换","timeout":"切换超时"};
+  function badge(v){
+    if(!v)return "";
+    if(v.s==="ok")return "<span class='badge verified'>✓ 已验证可切换</span>";
+    if(v.s==="verifying")return "<span class='badge verifying'>验证中…</span>";
+    if(v.s==="bad"){
+      var h="<span class='badge bad'>隧道验证失败</span>";
+      if(v.why)h+=" <span class=mut>· "+esc(v.why)+"</span>";
+      if(v.fails>=1)h+=" <span class=mut>（第"+v.fails+"次）</span>";
+      return h;
+    }
+    return "";
+  }
+  function qrow(r){
+    var sub=(r.liked?"♥ ":"")+r.role+" · "+esc(r.cc)+" · "+esc(r.isp);
+    var dot=r.verifying?"<span class=pdot style='background:#ffb020'></span>":"<span class=pdot style='background:#00ffa3'></span>";
+    var live,bts;
+    var swf="<form method=post action='"+BASE+"/switch'><input type=hidden name=ip value='"+esc(r.ip)+"'><button class=sm>切换</button></form>";
+    if(r.is_cur){live="<span class='badge main'>主节点</span>";bts="<span class='badge idle'>当前连接</span>";}
+    else if(r.verifying){live="<span class='badge verifying'>验证中…</span>";bts=swf;}
+    else{
+      live="<span class='badge verified'>✓ 已验证可切换</span>";
+      if(r.probe_ms!=null)live+=" <span class=mut>轮探 "+r.probe_ms+" ms</span>";
+      bts=swf;
+    }
+    return "<div class='qrow"+(r.is_cur?" cur":"")+"'><div><div class=qip>"+esc(r.ip)+"<small>"+sub+"</small></div></div><div class=qstat>"+dot+live+"<div class=qbtns>"+bts+"</div></div></div>";
+  }
+  function update(d){
+    if(!d||d.error)return;
+    var curIp=d.current?d.current.ip:"";
+    if(d.connected!==last.connected||curIp!==last.ip){location.reload();return;}
+    last={connected:d.connected,ip:curIp};
+    setText("mode-chip",d.mode_chip);
+    if(d.current){
+      var c=d.current;
+      setText("m-exitip",c.exit_ip);
+      setText("m-since",c.since);
+      setText("m-verified",c.verified);
+      setText("m-speed",c.speed);
+      setText("m-web",c.web);
+      setText("m-tun",c.tun);
+      setText("m-standby",c.standby);
+      setText("m-signal",c.web+" · "+c.speed);
+      var disc=document.getElementById("m-disc");
+      if(disc){
+        if(c.disc){disc.style.display="";disc.innerHTML="上次断开 <b>"+esc(c.disc.t)+"</b> · "+esc(c.disc.ip)+" · "+esc(c.disc.text);}
+        else{disc.style.display="none";}
+      }
+    }
+    if(d.queue){
+      setText("q-sum",d.queue.sum);
+      setText("q-tag","已验证驱动 · "+d.queue.label);
+      var qr=document.getElementById("q-rows");
+      if(qr)qr.innerHTML=d.queue.rows.map(qrow).join("");
+    }
+    if(d.stats){
+      var s=d.stats;
+      setText("st-pool",s.pool.toLocaleString());
+      setText("st-res",s.res.toLocaleString());
+      setText("st-cc",s.countries.toLocaleString());
+      setText("st-ver",s.verified_n+" / "+s.cc_n);
+      setText("st-cause","池子验证：已验证 "+s.cause[0]+" · 节点无响应 "+s.cause[1]+" · 出口不通 "+s.cause[2]+" · 连接被拒/认证 "+s.cause[3]+" · 本机问题 "+s.cause[4]+" · 待验证 "+s.cause[5]+(s.harvest?" · "+s.harvest:""));
+    }
+    var tk=document.getElementById("ticker-track");
+    if(tk&&d.ticker)tk.innerHTML=d.ticker+" &nbsp;·&nbsp; "+d.ticker;
+    var ev=document.getElementById("ev-log");
+    if(ev&&d.events)ev.textContent=d.events.join(String.fromCharCode(10));
+    var sw=document.getElementById("sw-wrap");
+    if(sw){
+      if(d.switch){
+        var w=d.switch;
+        var spin=w.status==="connecting"?"<div class=spin></div>":"";
+        sw.innerHTML="<div class='alert sw "+(swCls[w.status]||"sw-bad")+"'>"+spin+"<div><b>"+(swLbl[w.status]||"切换")+"</b> "+esc(w.msg)+" <span class=mut>"+esc(w.t)+"</span></div></div>";
+      }else{sw.innerHTML="";}
+    }
+    if(d.vmap){
+      document.querySelectorAll(".vbadge").forEach(function(el){
+        var ip=el.getAttribute("data-ip");
+        el.innerHTML=badge(d.vmap[ip]);
+      });
+    }
+  }
+  function poll(){
+    if(document.hidden)return;
+    fetch(BASE+"/api/state",{credentials:"same-origin"}).then(function(r){return r.json();}).then(update).catch(function(){});
+  }
+  setInterval(poll,3000);
+  poll();
+})();
 </script>"""
+
+
+def _api_state():
+    """v5.14：实时推送的数据接口。返回面板上会变的全部内容（当前节点、备用隧道、
+    冷备队列、统计、横幅、事件、滚动条、表徽标）。计算口径与 do_GET 一致
+    （只验选定国、队列回落、原因统计），页面每 3 秒拉一次、在原地更新，
+    不整页刷新。"""
+    st = get_state(); cur = st.get("current")
+    _fstat = st.get("fav_status", {})
+    _vstat = st.get("verify_status", {})
+    _likeset = set(x for x in st.get("likes", []) if x)
+    _cc_cfg = (st.get("cc") or "").upper()
+    try:
+        nodes = enrich(fetch_nodes())
+    except Exception:
+        nodes = []
+    _cc_by_ip = {n["ip"]: (n.get("cc") or "").upper() for n in nodes}
+    def _vttl(ip):
+        return FAV_VERIFY_TTL_SEC if (_cc_cfg and _cc_by_ip.get(ip) == _cc_cfg) else VERIFY_TTL_SEC
+    def _vrec(ip):
+        best = None; best_vt = -1
+        for _store in (_vstat, _fstat):
+            v = _store.get(ip) or {}
+            try: _vt = float(v.get("vt", 0) or 0)
+            except Exception: _vt = 0
+            if _vt > best_vt:
+                best_vt = _vt; best = v
+        return best or {}
+    def _verified(ip):
+        v = _vrec(ip)
+        try:
+            return v.get("verified") is True and (time.time() - float(v.get("vt", 0) or 0)) < _vttl(ip)
+        except Exception:
+            return False
+    def _verify_failed(ip):
+        v = _vrec(ip)
+        try:
+            return v.get("verified") is False and (time.time() - float(v.get("vt", 0) or 0)) < _vttl(ip)
+        except Exception:
+            return False
+    def _vwhy(ip):
+        v = _vrec(ip)
+        try:
+            return (v.get("why_text") or "") if isinstance(v, dict) else ""
+        except Exception:
+            return ""
+    def _vfails(ip):
+        v = _vrec(ip)
+        try:
+            return int(v.get("fails", 0) or 0) if isinstance(v, dict) else 0
+        except Exception:
+            return 0
+    # 备用隧道（与 do_GET 同样的 120 秒脏数据规则）。
+    _dual = st.get("dual") or {}
+    _sb = st.get("standby")
+    _lv = st.get("last_verify") or {}
+    _verifying = None
+    if isinstance(_sb, dict) and _sb.get("status") == "正在验证":
+        _since = _sb.get("since") or 0
+        try: _since = float(_since)
+        except Exception: _since = 0
+        if not _since or time.time() - _since <= 120:
+            _verifying = _sb
+    _verifying_ip = _verifying.get("ip") if _verifying else None
+    if _dual.get("available"):
+        _act = (cur or {}).get("dev") or _dual.get("active_dev") or TUN_DEV_A
+        _sbd = _dual.get("standby_dev") or (TUN_DEV_B if _act == TUN_DEV_A else TUN_DEV_A)
+        if _verifying:
+            _done = _verifying.get("done") or ""
+            _total = _verifying.get("total") or ""
+            _prog = "（第 %s/%s 个）" % (_done, _total) if _done and _total else ""
+            tun_s = "双隧道 · %s（当前）/ %s（正在验证 %s%s）" % (_act, _sbd, _verifying.get("ip", ""), _prog)
+            _sb_txt = "%s · 正在验证 %s%s" % (_sbd, _verifying.get("ip", ""), _prog)
+        elif _sb:
+            tun_s = "双隧道 · %s（当前）/ %s（%s %s）" % (_act, _sbd, _sb.get("status", ""), _sb.get("ip", ""))
+            _sb_txt = "%s · %s %s" % (_sbd, _sb.get("status", ""), _sb.get("ip", ""))
+        else:
+            tun_s = "双隧道 · %s（当前）/ %s（空闲）" % (_act, _sbd)
+            _sb_txt = "%s · 空闲" % _sbd
+            # v5.17：轮次在跑但 0 个可验时，显示轮次本身（“上次轮次 HH:MM:SS ·
+            # 无过期候选”），不再只剩一条旧的“上次验证”时间，看着像卡死。
+            _lr = st.get("last_verify_round") or {}
+            if _lr.get("t") and not _lr.get("done"):
+                _sb_txt += "（上次轮次 %s · %s）" % (_lr.get("t", ""), _lr.get("reason", ""))
+            elif _lv.get("ip"):
+                _sb_txt += "（上次验证 %s %s %s）" % (_lv.get("ip", ""), "通过" if _lv.get("ok") else "失败", _lv.get("t", ""))
+    else:
+        _act = (cur or {}).get("dev") or TUN_DEV_A
+        _sbd = None
+        tun_s = "单隧道 · %s（双隧道不可用）" % _act
+        _sb_txt = "单隧道"
+    # 当前节点。
+    ex = (cur or {}).get("exit") or {} if cur else {}
+    _disc = st.get("last_disconnect") or {}
+    _disc_txt = ""
+    if _disc.get("ip"):
+        _disc_txt = _disc.get("why_text", "") + ("," + _disc.get("action", "") if _disc.get("action") else "")
+        if _disc.get("ip_changed"):
+            _disc_txt += "（新 IP %s）" % _disc["ip_changed"]
+    # 冷备队列（v5.14：只认选定国，空了才按国家实力回落他国）。
+    _verified_nodes = [n for n in nodes if _verified(n["ip"])]
+    def _qkey(n):
+        return (0 if n["ip"] in _likeset else 1, -float(n.get("rank", 0) or 0))
+    _q_fallback = None
+    if _cc_cfg:
+        _q_in = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
+        if _q_in:
+            queue_nodes = _q_in[:4]
+        else:
+            _fb_cnt = {}
+            _fb_best = {}
+            for _n in _verified_nodes:
+                _c = (_n.get("cc") or "").upper()
+                _fb_cnt[_c] = _fb_cnt.get(_c, 0) + 1
+                _fb_best[_c] = max(_fb_best.get(_c, 0.0), float(_n.get("rank", 0) or 0))
+            queue_nodes = sorted(_verified_nodes,
+                                 key=lambda n: (-_fb_cnt.get((n.get("cc") or "").upper(), 0),
+                                                -_fb_best.get((n.get("cc") or "").upper(), 0.0),
+                                                0 if n["ip"] in _likeset else 1,
+                                                -float(n.get("rank", 0) or 0)))[:4]
+            _q_fallback = (queue_nodes[0].get("cc") or "").upper() if queue_nodes else None
+    else:
+        queue_nodes = sorted(_verified_nodes, key=_qkey)[:4]
+    prb_q = get_probe()
+    _qrows = []
+    _pos = 0
+    for nd in queue_nodes:
+        ip = nd["ip"]
+        is_cur = bool(cur) and ip == cur.get("ip")
+        if is_cur:
+            role = "主节点"
+        else:
+            _pos += 1
+            role = "冷备 %d" % _pos
+        _pe = prb_q.get(ip)
+        _qrows.append({"ip": ip, "cc": nd["cc"], "flag": flag(nd["cc"]),
+                       "isp": (nd.get("isp") or "")[:30] or "—", "role": role,
+                       "liked": ip in _likeset, "verifying": bool(_verifying_ip and ip == _verifying_ip),
+                       "is_cur": is_cur,
+                       "probe_ms": _pe.get("ms") if _pe and _pe.get("ok") is True else None})
+    _cc_nodes = [n for n in nodes if (not _cc_cfg or (n.get("cc") or "").upper() == _cc_cfg)]
+    _verified_n = sum(1 for n in _cc_nodes if _verified(n["ip"]))
+    if _verified_n:
+        qsum = "已验证可切换：%d 个（点切换基本秒连）" % _verified_n
+    elif queue_nodes:
+        qsum = "选定国暂无可切换，已回落 %s：共 %d 个" % (_q_fallback, len(_verified_nodes))
+    else:
+        qsum = "暂无已验证可切换节点"
+    # 统计 + 原因统计（与 do_GET 同口径）。
+    res_all = sum(1 for n in nodes if n.get("residential") is True)
+    cc_all = len(set(n["cc"] for n in nodes))
+    _cause_n = {"verified": 0, "noresponse": 0, "exit": 0, "refused": 0, "local": 0, "pending": 0}
+    for _n in nodes:
+        _v = _vrec(_n["ip"])
+        _fresh = False
+        try:
+            _fresh = bool(_v) and (time.time() - float(_v.get("vt", 0) or 0)) < _vttl(_n["ip"])
+        except Exception:
+            _fresh = False
+        if not _fresh:
+            _cause_n["pending"] += 1
+        elif _v.get("verified") is True:
+            _cause_n["verified"] += 1
+        else:
+            _w = _v.get("why") or ""
+            if _w == "node_noresponse":
+                _cause_n["noresponse"] += 1
+            elif _w in ("exit_dns", "exit_tcp", "exit_timeout"):
+                _cause_n["exit"] += 1
+            elif _w in ("node_refused", "node_auth", "node_config"):
+                _cause_n["refused"] += 1
+            elif _w in ("local_dev", "local_resource", "exit_service"):
+                _cause_n["local"] += 1
+            else:
+                _cause_n["pending"] += 1
+    # 切换横幅（与 do_GET 同样的状态判定：已是目标即成功，超 15 秒即超时）。
+    sw = st.get("switch") or {}
+    _sw_out = None
+    if sw.get("status"):
+        _status = sw["status"]; _msg = sw.get("msg", ""); _t = sw.get("t", "")
+        _target = sw.get("target", "")
+        if _status == "connecting":
+            _age = time.time() - float(sw.get("ts", 0) or 0)
+            if cur and _target and cur.get("ip") == _target:
+                _status = "success"
+                _msg = "已连接 %s（%s），切换成功" % (cur["ip"], cur.get("cc", ""))
+            elif _age > 15:
+                _status = "timeout"
+                _msg = "%s 15 秒内未接通，仍在后台尝试（超时将自动顺延到已验证节点）" % _target
+        _sw_out = {"status": _status, "msg": _msg, "t": _t}
+    # 滚动条。
+    if cur:
+        _tick_cur = "当前出口 <b>%s</b> 延时 %s" % (ex.get("ip", cur.get("ip", "—")),
+            ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—")
+    else:
+        _tick_cur = "未连接"
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>GATECORE v5.17</b>" % (
+        tun_s, _tick_cur, _verified_n, len(nodes), cc_all)
+    # 表徽标：新鲜记录才有；正在验证的覆盖。
+    vmap = {}
+    for _n in nodes:
+        _ip = _n["ip"]
+        if _verified(_ip):
+            vmap[_ip] = {"s": "ok", "why": "", "fails": 0}
+        elif _verify_failed(_ip):
+            vmap[_ip] = {"s": "bad", "why": _vwhy(_ip), "fails": _vfails(_ip)}
+    if _verifying_ip:
+        vmap[_verifying_ip] = {"s": "verifying", "why": "", "fails": 0}
+    # 断开信息（结构化，JS 拼 HTML）。
+    _disc_out = None
+    if _disc.get("ip"):
+        _disc_out = {"t": _disc.get("t", ""), "ip": _disc.get("ip", ""), "text": _disc_txt}
+    mode = st.get("mode", "manual")
+    _mode_label = {"manual": "手动模式", "auto": "智能自动", "fixed-country": "固定国家", "fixed-ip": "固定 IP"}.get(mode, mode)
+    _chain0 = (st.get("chain") or DEFAULT_CHAIN or [""])[0]
+    if mode == "auto":
+        mode_chip = "智能自动 · %s优先" % _chain0 if _chain0 else "智能自动"
+    elif mode == "fixed-country":
+        mode_chip = "固定国家 · %s" % _cc_cfg
+    elif mode == "fixed-ip":
+        mode_chip = "固定 IP"
+    else:
+        mode_chip = "手动模式"
+    # v5.17：池子动态（与 do_GET 同口径，供轮询更新 st-cause 行）。
+    _hv = st.get("last_harvest") or {}
+    _ev = st.get("last_evict") or {}
+    _harvest_txt = ""
+    if _hv.get("t"):
+        _harvest_txt = "抓取 %s 新增 %d 移出 %d" % (_hv.get("t", ""), _hv.get("added", 0) or 0, _hv.get("removed", 0) or 0)
+    if _ev.get("t"):
+        _harvest_txt += (" · " if _harvest_txt else "") + "淘汰 %d（%s）" % (_ev.get("n", 0) or 0, _ev.get("t", ""))
+    return {
+        "connected": bool(cur),
+        "mode": _mode_label, "cc": _cc_cfg, "mode_chip": mode_chip,
+        "current": ({
+            "ip": cur.get("ip", ""), "cc": cur.get("cc", ""), "isp": ex.get("isp", ""),
+            "since": cur.get("since", ""), "exit_ip": ex.get("ip", "—"),
+            "verified": (st.get("last_verify") or {}).get("t", ""),
+            "speed": ("%s Mbps" % ex.get("speed_mbps")) if ex.get("speed_mbps") is not None else "—",
+            "web": ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—",
+            "tun": _act, "standby": _sb_txt,
+            "disc": _disc_out,
+            "liked": bool(cur.get("ip") in _likeset),
+        } if cur else None),
+        "queue": {"verified_n": _verified_n, "total_n": len(_cc_nodes),
+                  "fallback_cc": _q_fallback, "sum": qsum, "rows": _qrows,
+                  "label": ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"},
+        "stats": {"pool": len(nodes), "res": res_all, "countries": cc_all,
+                  "verified_n": _verified_n, "cc_n": len(_cc_nodes),
+                  "harvest": _harvest_txt,
+                  "cause": [_cause_n["verified"], _cause_n["noresponse"], _cause_n["exit"],
+                            _cause_n["refused"], _cause_n["local"], _cause_n["pending"]]},
+        "switch": _sw_out,
+        "events": ["%s  %s" % (e["t"], e["msg"]) for e in st.get("events", [])[-15:][::-1]],
+        "ticker": _tick,
+        "vmap": vmap,
+    }
 
 
 class Panel(BaseHTTPRequestHandler):
@@ -244,6 +606,12 @@ class Panel(BaseHTTPRequestHandler):
         body = html.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers(); self.wfile.write(body)
+    def _send_json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers(); self.wfile.write(body)
     def _page(self, inner, head_extra=""):
@@ -265,12 +633,21 @@ class Panel(BaseHTTPRequestHandler):
         if not self._auth_ok():
             self.send_response(401); self.send_header("WWW-Authenticate", 'Basic realm="gatecore"')
             self.end_headers(); return
+        # v5.14：实时推送接口（页面每 3 秒拉一次）。与面板同源同认证。
+        if self.path.split("?")[0] == base + "/api/state":
+            try:
+                self._send_json(_api_state())
+            except Exception as ex:
+                self._send_json({"error": str(ex)}, code=500)
+            return
         from urllib.parse import urlparse, parse_qs
         q = parse_qs(urlparse(self.path).query)
         cc = (q.get("cc") or [""])[0].upper()
         res_only = (q.get("res") or [""])[0] == "1"
         like_only = (q.get("like") or [""])[0] == "1"
         alive_only = (q.get("alive") or [""])[0] == "1"
+        # v5.14：只看可切换（已验证节点），与 meas 一样取最后一个值。
+        ver_only = (q.get("ver") or ["0"])[-1] == "1"
         # 只看有实测默认开启：取最后一个值（表单里 hidden meas=0 + checkbox meas=1，
         # 勾上时提交两个值，取后一个；直接打开页面无参数时默认开启）。
         meas_only = (q.get("meas") or ["1"])[-1] == "1"
@@ -349,6 +726,8 @@ class Panel(BaseHTTPRequestHandler):
             if alive_only:
                 prb0 = get_probe()
                 ranked = [n for n in ranked if (prb0.get(n["ip"]) or {}).get("ok") is True]
+            if ver_only:
+                ranked = [n for n in ranked if _verified(n["ip"])]
             if meas_only:
                 # 只看有实测：本机连接过 ≥3 次的节点才显示，按真实可靠性排序——
                 # 成功率用 (ok+1)/(tot+2) 平滑，次数少的 100% 不会压过次数多的高成功率，
@@ -375,7 +754,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>G</div></div><div><h1>GATECORE</h1><div class=ver>家宽出口核心 · VPN GATE · v5.12</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>G</div></div><div><h1>GATECORE</h1><div class=ver>家宽出口核心 · VPN GATE · v5.17</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -422,7 +801,12 @@ class Panel(BaseHTTPRequestHandler):
             else:
                 tun_s = "双隧道 · %s（当前）/ %s（空闲）" % (_act, _sbd)
                 _sb_txt = "%s · 空闲" % _sbd
-                if _lv.get("ip"):
+                # v5.17：轮次在跑但 0 个可验时，显示轮次本身（“上次轮次 HH:MM:SS ·
+                # 无过期候选”），不再只剩一条旧的“上次验证”时间，看着像卡死。
+                _lr = st.get("last_verify_round") or {}
+                if _lr.get("t") and not _lr.get("done"):
+                    _sb_txt += "（上次轮次 %s · %s）" % (_lr.get("t", ""), _lr.get("reason", ""))
+                elif _lv.get("ip"):
                     _sb_txt += "（上次验证 %s %s %s）" % (_lv.get("ip", ""), "通过" if _lv.get("ok") else "失败", _lv.get("t", ""))
         else:
             _act = (cur or {}).get("dev") or TUN_DEV_A
@@ -436,26 +820,29 @@ class Panel(BaseHTTPRequestHandler):
             status = """<div class='hud ring'><div class=inner><span class=c3></span><span class=c4></span>
             <h2>当前出口节点 <span class=tag>LIVE</span></h2>
             <div class=live-row><div class=dot></div><div class=live-txt>已连接 · TUNNEL ACTIVE</div><div class=radar></div></div>
-            <div class=exitip>%s</div>
+            <div class=exitip id=m-exitip>%s</div>
             <div class=chips><span class='chip green'>已连接</span>%s<span class=chip>%s %s</span><span class=chip>%s</span></div>
             <div class=ekg><svg viewBox='0 0 600 44' preserveAspectRatio='none'><path d='M0 22 H90 L110 22 L120 8 L132 36 L144 22 H210 L222 22 L232 12 L244 32 L256 22 H330 L344 22 L354 6 L366 38 L378 22 H450 L462 22 L472 14 L484 30 L496 22 H600'/></svg></div>
-            <div class=signal><div class=lbl><span>信号质量</span><b>%s · %s</b></div><div class=bar><i></i></div></div>
-            <div class=metrics><div class=metric><span>连接自</span><b>%s</b></div><div class=metric><span>最近验证</span><b>%s</b></div><div class=metric><span>实测速度</span><b class=c>%s</b></div><div class=metric><span>网页延时</span><b class=c>%s</b></div><div class=metric><span>当前隧道</span><b class=g>%s</b></div><div class=metric><span>备用隧道</span><b>%s</b></div></div>
-            <div class=actions><form method=post action='%s/like'><input type=hidden name=ip value='%s'><button class='sm favb' title='点赞'>%s</button></form><form method=post action='%s/speed'><button class=ghost>测速</button></form><form method=post action='%s/disconnect'><button class=red>断开</button></form></div>
+            <div class=signal><div class=lbl><span>信号质量</span><b id=m-signal>%s · %s</b></div><div class=bar><i></i></div></div>
+            <div class=metrics><div class=metric><span>连接自</span><b id=m-since>%s</b></div><div class=metric><span>最近验证</span><b id=m-verified>%s</b></div><div class=metric><span>实测速度</span><b class=c id=m-speed>%s</b></div><div class=metric><span>网页延时</span><b class=c id=m-web>%s</b></div><div class=metric><span>当前隧道</span><b class=g id=m-tun>%s</b></div><div class=metric><span>备用隧道</span><b id=m-standby>%s</b></div></div>
+            <div class=actions><form method=post action='%s/speed'><button class=ghost>测速</button></form><form method=post action='%s/disconnect'><button class=red>断开</button></form></div>
             </div></div>""" % (
                 esc(ex.get("ip", "—")), layer_chip, flag(cur.get("country", "")), esc(ex.get("country", "")),
                 esc(ex.get("isp", "")), esc(web_s), esc(speed_s),
-                esc(cur.get("since", "")), esc(ex.get("checked", "")), esc(speed_s), esc(web_s),
-                esc(_act), esc(_sb_txt), base, esc(cur.get("ip", "")), "♥" if cur_liked else "♡", base, base)
+                esc(cur.get("since", "")), esc(_lv.get("t", "")), esc(speed_s), esc(web_s),
+                esc(_act), esc(_sb_txt), base, base)
             # v5.10：当前卡片显示上次断开（时间 + 原因 + 处置；换 IP 时附新 IP）。
+            # v5.14：始终渲染（没有时隐藏），实时轮询才能在断开后把它填出来。
             _disc = st.get("last_disconnect") or {}
             if _disc.get("ip"):
                 _disc_text = _disc.get("why_text", "") + ("，" + _disc.get("action", "") if _disc.get("action") else "")
                 if _disc.get("ip_changed"):
                     _disc_text += "（新 IP %s）" % _disc["ip_changed"]
-                _disc_html = "<div class=disc>上次断开 <b>%s</b> · %s · %s</div>" % (
+                _disc_html = "<div class=disc id=m-disc>上次断开 <b>%s</b> · %s · %s</div>" % (
                     esc(_disc.get("t", "")), esc(_disc.get("ip", "")), esc(_disc_text))
-                status = status.replace("<div class=actions>", _disc_html + "<div class=actions>", 1)
+            else:
+                _disc_html = "<div class=disc id=m-disc style='display:none'></div>"
+            status = status.replace("<div class=actions>", _disc_html + "<div class=actions>", 1)
         else:
             status = """<div class='hud ring'><div class=inner><span class=c3></span><span class=c4></span>
             <h2>当前出口节点 <span class=tag>OFFLINE</span></h2>
@@ -468,7 +855,15 @@ class Panel(BaseHTTPRequestHandler):
         _cc_nodes = [n for n in nodes if (not _cc_cfg or (n.get("cc") or "").upper() == _cc_cfg)]
         _verified_n = sum(1 for n in _cc_nodes if _verified(n["ip"]))
         _cc_n = len(_cc_nodes)
-        stats = """<div class=stats><div class=stat><b data-count='%d'>0</b><span>节点池</span></div><div class=stat><b class=g data-count='%d'>0</b><span>家宽节点</span></div><div class=stat><b class=c data-count='%d'>0</b><span>覆盖国家</span></div><div class=stat><b class=g>%d / %d</b><span>已验证可切换</span></div></div>""" % (
+        # v5.14：各国两数（国家选择器用）：该国一共收集多少个、实时可切换多少个。
+        _cc_stats = {}
+        for _n in nodes:
+            _c = (_n.get("cc") or "").upper()
+            _e = _cc_stats.setdefault(_c, {"total": 0, "verified": 0})
+            _e["total"] += 1
+            if _verified(_n["ip"]):
+                _e["verified"] += 1
+        stats = """<div class=stats><div class=stat><b id=st-pool>%d</b><span>节点池</span></div><div class=stat><b class=g id=st-res>%d</b><span>家宽节点</span></div><div class=stat><b class=c id=st-cc>%d</b><span>覆盖国家</span></div><div class=stat><b class=g id=st-ver>%d / %d</b><span>已验证可切换</span></div></div>""" % (
             len(nodes), res_all, cc_all, _verified_n, _cc_n)
         # v5.10：池子按原因统计（已验证 / 节点无响应 / 出口不通 / 连接被拒·认证 / 本机问题 / 待验证）。
         _cause_n = {"verified": 0, "noresponse": 0, "exit": 0, "refused": 0, "local": 0, "pending": 0}
@@ -495,9 +890,20 @@ class Panel(BaseHTTPRequestHandler):
                     _cause_n["local"] += 1
                 else:
                     _cause_n["pending"] += 1
-        stats += "<div class=note style='margin-top:8px'>池子验证：已验证 %d · 节点无响应 %d · 出口不通 %d · 连接被拒/认证 %d · 本机问题 %d · 待验证 %d</div>" % (
+        # v5.17：池子动态——上次抓取的新增/移出 + 最近一次淘汰，数字动没动一眼可见。
+        _hv = st.get("last_harvest") or {}
+        _ev = st.get("last_evict") or {}
+        _harvest_txt = ""
+        if _hv.get("t"):
+            _harvest_txt = "抓取 %s 新增 %d 移出 %d" % (_hv.get("t", ""), _hv.get("added", 0) or 0, _hv.get("removed", 0) or 0)
+        if _ev.get("t"):
+            _harvest_txt += (" · " if _harvest_txt else "") + "淘汰 %d（%s）" % (_ev.get("n", 0) or 0, _ev.get("t", ""))
+        _cause_txt = "池子验证：已验证 %d · 节点无响应 %d · 出口不通 %d · 连接被拒/认证 %d · 本机问题 %d · 待验证 %d" % (
             _cause_n["verified"], _cause_n["noresponse"], _cause_n["exit"],
             _cause_n["refused"], _cause_n["local"], _cause_n["pending"])
+        if _harvest_txt:
+            _cause_txt += " · " + _harvest_txt
+        stats += "<div class=note style='margin-top:8px' id=st-cause>%s</div>" % _cause_txt
         # 底部滚动横幅：纯服务端渲染的文本 + CSS 横向滚动，不向服务器发请求。
         if cur:
             _ex = cur.get("exit") or {}
@@ -505,50 +911,44 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>GATECORE v5.12</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>GATECORE v5.17</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
-        ticker = "<div class=ticker><div class=track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
+        ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
                         for v, label in [("manual", "手动（不自动切换）"), ("auto", "智能自动"), ("fixed-country", "固定国家"), ("fixed-ip", "固定 IP")])
         ctrl = """<div class=card><h2>控制</h2>
         <div class=frow><form method=post action='%s/mode'><label>模式</label> <select name=mode>%s</select>
         <label>国家</label> <input name=cc size=3 value='%s' placeholder='JP'> <button>保存模式</button></form>
         <form method=post action='%s/refresh'><button class=gray>刷新节点列表</button></form></div>
-        <div class=frow><form method=get action='%s/'><label>筛选国家</label> <input name=cc size=3 value='%s' placeholder='JP/KR/US'>
-        <label><input type=checkbox name=res value=1%s> 只看家宽</label>
-        <label><input type=checkbox name=like value=1%s> 只看点赞</label>
-        <input type=hidden name=meas value=0><label><input type=checkbox name=meas value=1%s> 只看有实测（≥3次）</label>
-        <label><input type=checkbox name=alive value=1%s> 只看可达</label>
-        <button class=gray>筛选</button></form></div>
-        <div class=frow><form method=post action='%s/chain'><label>智能自动国家链（逗号分隔，第一位是主国家）</label> <input name=chain size=30 value='%s' placeholder='US,CA,GB,AU,DE,NL,JP'> <button>保存国家链</button></form></div>
-        <div class=note>国家链只在智能自动模式下生效：主国家优先，兜底国家依次，没有才回落全局；连在兜底/全局节点时，主国家一有可切换节点就自动切回。保存后下次自动切换 / 回切时生效，不会立即断开当前连接。清空则不用链（纯全局自动）。</div></div>""" % (base, modes, esc(st.get("cc", "")), base, base, esc(cc), " checked" if res_only else "", " checked" if like_only else "", " checked" if meas_only else "", " checked" if alive_only else "", base, esc(",".join(st.get("chain") or DEFAULT_CHAIN)))
-        wst = load_json(p("watch_state.json"), {})
-        wrows = []
-        for ccw in st.get("watch", []):
-            info = wst.get(ccw, {})
-            wstat = ("<span class=badge>已出现 %d 个家宽</span>" % info["count"]) if info.get("count") else "<span class=mut>守候中（暂无）</span>"
-            wrows.append("<tr><td>%s %s</td><td>%s</td><td>%s</td></tr>" % (flag(ccw), esc(ccw), wstat, esc(info.get("checked", "—"))))
-        hits_html = "".join("<div class=hit>%s · %s %s 家宽出现：<b>%s</b>（%s），共 %d 个</div>" % (
-            esc(h["t"]), flag(h["cc"]), esc(h["cc"]), esc(h["ip"]), esc(h["isp"]), h["count"]) for h in st.get("watch_hits", [])[-5:][::-1])
-        watch_card = """<div class=card><h2>守候（只通知，不自动连接）</h2>
-        <div class=frow><form method=post action='%s/watch'><label>国家名单（逗号分隔）</label> <input name=watch size=18 value='%s' placeholder='SG,HK,TW'>
-        <label>间隔</label> <select name=winterval>%s</select> <button>保存守候</button></form></div>
-        <div class=tblwrap><table class=plain><tr><th>国家</th><th>状态</th><th>最近检查</th></tr>%s</table></div>%s</div>""" % (
-            base, esc(",".join(st.get("watch", []))),
-            "".join("<option value='%d'%s>%d 分钟</option>" % (v, " selected" if int(st.get("watch_interval", 900)) == v else "", v // 60) for v in (300, 900, 1800)),
-            "".join(wrows), hits_html)
+        </div>""" % (base, modes, esc(st.get("cc", "")), base)
+        table = ""
         # v5.12：冷备队列 = 本国已验证可切换的节点（点赞优先、评分排序），不再由
         # 收藏驱动。收藏的节点流动性太大（今天通、明天不一定通），队列只认实测：
-        # 后台真实建隧道验过出口的才进队列。本国没有已验证的时，用全局已验证的
-        # 补上；一个已验证的都没有才显示暂无。
+        # 后台真实建隧道验过出口的才进队列。
+        # v5.14：队列只认选定国已验证；选定国一个都没有时，回落他国已验证，
+        # 按国家实力（该国已验证数多、最高评分高）排，不再盲目补全局。
         prb_q = get_probe()
         _verified_nodes = [n for n in nodes if _verified(n["ip"])]
         def _qkey(n):
             return (0 if n["ip"] in _likeset else 1, -float(n.get("rank", 0) or 0))
+        _q_fallback = None
         if _cc_cfg:
             _q_in = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
-            _q_out = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() != _cc_cfg], key=_qkey)
-            queue_nodes = (_q_in + _q_out)[:4]
+            if _q_in:
+                queue_nodes = _q_in[:4]
+            else:
+                _fb_cnt = {}
+                _fb_best = {}
+                for _n in _verified_nodes:
+                    _c = (_n.get("cc") or "").upper()
+                    _fb_cnt[_c] = _fb_cnt.get(_c, 0) + 1
+                    _fb_best[_c] = max(_fb_best.get(_c, 0.0), float(_n.get("rank", 0) or 0))
+                queue_nodes = sorted(_verified_nodes,
+                                     key=lambda n: (-_fb_cnt.get((n.get("cc") or "").upper(), 0),
+                                                    -_fb_best.get((n.get("cc") or "").upper(), 0.0),
+                                                    0 if n["ip"] in _likeset else 1,
+                                                    -float(n.get("rank", 0) or 0)))[:4]
+                _q_fallback = (queue_nodes[0].get("cc") or "").upper() if queue_nodes else None
         else:
             queue_nodes = sorted(_verified_nodes, key=_qkey)[:4]
         queue_card = ""
@@ -587,19 +987,21 @@ class Panel(BaseHTTPRequestHandler):
                     " cur" if is_cur else "", esc(ip), sub, dot_html, live, btns))
             if _verified_n:
                 qsum = "已验证可切换：%d 个（点切换基本秒连）" % _verified_n
+            elif queue_nodes:
+                qsum = "选定国暂无可切换，已回落 %s：共 %d 个" % (_q_fallback, len(_verified_nodes))
             else:
                 qsum = "暂无已验证可切换节点"
-            _cc_label = ("本国 %s" % _cc_cfg) if _cc_cfg else "全局"
+            _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
-            <h2>冷备队列 <span class=tag>已验证驱动 · %s</span></h2>
-            <div class=mut style='margin-bottom:10px'>%s</div>
-            %s
-            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其余按评分排），本国没有已验证的时用全局已验证的补上。智能自动 / 固定国家模式下，主节点断开时按此队列顺序顺延连接；全部不可用时回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证每 3 分钟一轮、每轮最多 8 个（本国优先），已验证有效期 30 分钟（本国）/ 2 小时（他国）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。</div></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
+            <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
+            <div class=mut style='margin-bottom:10px' id=q-sum>%s</div>
+            <div id=q-rows>%s</div>
+            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其余按评分排）；主国家没有已验证的时，回落他国已验证（该国已验证数多、质量好的优先）。智能自动 / 固定国家模式下，主节点断开时按此队列顺序顺延连接；全部不可用时回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证每 3 分钟一轮、每轮最多 8 个（只验选定国家，选定国空了才回落他国），已验证有效期 30 分钟（主国家）/ 2 小时（其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。</div></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
         else:
-            _cc_label = ("本国 %s" % _cc_cfg) if _cc_cfg else "全局"
+            _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
-            <h2>冷备队列 <span class=tag>已验证驱动 · %s</span></h2>
-            <div class=mut>暂无已验证可切换节点 — 后台每 3 分钟一轮验证（本国优先），验证通过后这里会标出。点赞只是偏好，不决定谁进队列。</div></div>""" % _cc_label
+            <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
+            <div class=mut id=q-sum>暂无已验证可切换节点 — 后台每 3 分钟一轮验证（只验选定国家，选定国空了才回落他国），验证通过后这里会标出。点赞只是偏好，不决定谁进队列。</div><div id=q-rows></div></div>""" % _cc_label
         hist = get_history()
         likeset = set(st.get("likes", []))
 
@@ -629,44 +1031,52 @@ class Panel(BaseHTTPRequestHandler):
             # 轮探通过的节点都会排队验（本国优先）。通过 → 青色“✓ 已验证可切换”
             # 徽标 + 轮探 ms 作次要信息；失败过（有效期内）→ 红色“隧道验证失败”；
             # 都没验过才看历史成功率 / 轮探；轮探通只代表端口有响应，不代表能切换。
+            # v5.14：验证徽标（含失败原因/次数）单独包一层 .vbadge，实时轮询只换
+            # 它，整行不动；轮探 ms / 成功率放外面（变化慢，不用实时换）。
             if _verifying_ip and n["ip"] == _verifying_ip:
-                cell = "<span class='badge verifying'>验证中…</span>"
+                _vb = "<span class='badge verifying'>验证中…</span>"
+                _vrest = ""
             elif _verified(n["ip"]):
-                cell = "<span class='badge verified'>✓ 已验证可切换</span>"
+                _vb = "<span class='badge verified'>✓ 已验证可切换</span>"
+                _vrest = ""
                 if pe and pe.get("ok") is True:
-                    cell += " <span class=mut>轮探 %s ms</span>" % pe.get("ms")
-                if tot: cell += " / %s" % rate
+                    _vrest += " <span class=mut>轮探 %s ms</span>" % pe.get("ms")
+                if tot: _vrest += " / %s" % rate
             elif _verify_failed(n["ip"]):
-                cell = "<span class='badge bad'>隧道验证失败</span>"
+                _vb = "<span class='badge bad'>隧道验证失败</span>"
                 _why = _vwhy(n["ip"])
-                if _why: cell += " <span class=mut>· %s</span>" % esc(_why)
+                if _why: _vb += " <span class=mut>· %s</span>" % esc(_why)
                 _fl = _vfails(n["ip"])
-                if _fl >= 1: cell += " <span class=mut>（第%d次）</span>" % _fl
-                if tot: cell += " / %s" % rate
-            elif tot:
-                cell = "%s / %s" % (ms, rate)
-            elif pe and pe.get("ok") is True:
-                cell = "<span class=badge>轮探通 %s ms</span>" % pe.get("ms")
-            elif pe and pe.get("ok") is False:
-                cell = "<span class=mut>不可达</span>"
+                if _fl >= 1: _vb += " <span class=mut>（第%d次）</span>" % _fl
+                _vrest = ""
+                if tot: _vrest += " / %s" % rate
             else:
-                cell = "%s / %s" % (ms, rate)
+                _vb = ""
+                if tot:
+                    _vrest = "%s / %s" % (ms, rate)
+                elif pe and pe.get("ok") is True:
+                    _vrest = "<span class=badge>轮探通 %s ms</span>" % pe.get("ms")
+                elif pe and pe.get("ok") is False:
+                    _vrest = "<span class=mut>不可达</span>"
+                else:
+                    _vrest = "%s / %s" % (ms, rate)
+            cell = ("<span class=vbadge data-ip='%s'>%s</span>" % (esc(n["ip"]), _vb)) + _vrest
             rows.append("<tr%s><td>%s<b>%s</b></td><td>%s %s</td><td>%s</td><td>%s</td><td>%s ms</td><td>%s Mbps</td><td>%s</td><td>%s</td><td><span class=rank>%s</span></td>"
-                        "<td>%s<form method=post action='%s/switch'><input type=hidden name=ip value='%s'><button class=sm>切换</button></form> <form method=post action='%s/like'><input type=hidden name=ip value='%s'><button class='sm favb'>%s</button></form></td></tr>" % (
+                        "<td>%s<form method=post action='%s/switch'><input type=hidden name=ip value='%s'><button class=sm>切换</button></form></td></tr>" % (
                 " class=cur" if is_cur else "", dot,
                 esc(n["ip"]), flag(n["cc"]), esc(n["cc"]), own, esc(n.get("proto", "")), n["ping"], round(n["speed"] / 1e6),
-                n["sessions"], cell, n["rank"], now, base, esc(n["ip"]), base, esc(n["ip"]), "♥" if n["ip"] in likeset else "♡"))
+                n["sessions"], cell, n["rank"], now, base, esc(n["ip"])))
         if meas_only and not rows:
-            rows.append("<tr><td colspan=10 class=mut>暂无连接过 ≥3 次的节点（本机历史记录不足）。取消「只看有实测」可查看全部节点。</td></tr>")
+            rows.append("<tr><td colspan=10 class=mut>暂无连接过 ≥3 次的节点（本机历史记录不足）。</td></tr>")
         auto_btn = ""
         if cc:
             auto_btn = "<form method=post action='%s/auto'><input type=hidden name=cc value='%s'><button>连 %s 最优</button></form>" % (base, esc(cc), esc(cc))
         table = """<div class=card><h2>节点（%s，共 %d 个，家宽 %d 个%s）</h2><div class=frow>%s</div>
         <div class=tblwrap><table><tr><th>IP</th><th>国家</th><th>归属</th><th>协议</th><th>API延迟</th><th>速度</th><th>在线</th><th>实测 / 成功率</th><th>评分</th><th></th></tr>%s</table></div>
-        <div class=note>归属按主机名 / 运营者 / ip-api 多信号判定：vpn+数字主机名或个人运营者 = 家宽，public-vpn 学术服务器与机房归属 = 机房。实测与成功率来自本机历史连接记录，越用越准；成功率后的（n次）是实测次数，次数越多越可信。「只看有实测」默认开启，只显示连接过 ≥3 次的节点并按成功率排序；取消勾选可看全部节点。评分含家宽 / UDP / 实测时延加权。IP 前的圆点是后台可达轮探（E2 调低后约 125 分钟轮完一遍全池）：绿 = 轮探通、红 = 不可达、灰 = 未探或 tls-auth 探不了；轮探通只代表端口有响应，不代表隧道能建起来。真正能秒切换的是标“✓ 已验证可切换”的节点（后台已在空闲隧道上真实建隧道验过出口，轮探通过的节点都会排队验，本国优先），以及实测成功率高的节点。标“隧道验证失败”的是最近真实建隧道没通的（后跟失败原因），别切。没有历史记录的节点，实测列直接显示轮探结果，也可用「只看可达」先筛掉死节点。</div></div>""" % (
+        <div class=note>归属按主机名 / 运营者 / ip-api 多信号判定：vpn+数字主机名或个人运营者 = 家宽，public-vpn 学术服务器与机房归属 = 机房。实测与成功率来自本机历史连接记录，越用越准；成功率后的（n次）是实测次数，次数越多越可信。默认只显示连接过 ≥3 次的节点并按成功率排序。评分含家宽 / UDP / 实测时延加权。IP 前的圆点是后台可达轮探（E2 调低后约 125 分钟轮完一遍全池）：绿 = 轮探通、红 = 不可达、灰 = 未探或 tls-auth 探不了；轮探通只代表端口有响应，不代表隧道能建起来。真正能秒切换的是标“✓ 已验证可切换”的节点（后台已在空闲隧道上真实建隧道验过出口，轮探通过的节点都会排队验，只验选定国家，选定国空了才回落他国），以及实测成功率高的节点。标“隧道验证失败”的是最近真实建隧道没通的（后跟失败原因），别切。没有历史记录的节点，实测列直接显示轮探结果。</div></div>""" % (
             esc(cc or "全部"), len(ranked), res_ranked, "" if cc else "，显示前 60", auto_btn, "".join(rows))
         ev = "\n".join("%s  %s" % (e["t"], e["msg"]) for e in st.get("events", [])[-15:][::-1])
-        log = "<div class=card><h2>事件</h2><pre>%s</pre></div>" % esc(ev)
+        log = "<div class=card><h2>事件</h2><pre id=ev-log>%s</pre></div>" % esc(ev)
         # 切换状态横幅：放最上面，点“切换”后一眼就能看到进行中 / 成功 / 失败。
         # 判定以真实连接为准：若当前节点已经是横幅的目标节点，说明切换其实已成功
         # （状态写入被并发覆盖时也能自愈）；切换中超过 15 秒仍未接通，判定该节点
@@ -689,11 +1099,25 @@ class Panel(BaseHTTPRequestHandler):
             _label = {"connecting": "切换中", "success": "切换成功", "failed": "切换失败", "refused": "未切换", "timeout": "切换超时"}.get(_status, "切换")
             _spin = "<div class=spin></div>" if _status == "connecting" else ""
             sw_html = "<div class='alert sw %s'>%s<div><b>%s</b> %s <span class=mut>%s</span></div></div>" % (_cls, _spin, _label, esc(_msg), esc(_t))
-            if _status == "connecting":
-                head_extra = "<meta http-equiv='refresh' content='5'>"
+            # v5.14：切换中不再整页刷新（每 5 秒 meta refresh），实时轮询每 3 秒
+            # 更新横幅——整页刷新会丢滚动位置和筛选，轮询不会。
+        # v5.14：国家选择器——每国两数（共收集 / 实时可切换），点选即切换主国家。
+        _cc_list = sorted(_cc_stats.items(), key=lambda kv: (-kv[1]["total"], kv[0]))
+        _chips = []
+        for _c, _e in _cc_list:
+            _sel = " sel" if _c == _cc_cfg else ""
+            _chips.append("<form method=post action='%s/country'><input type=hidden name=cc value='%s'><button class='ccchip%s' title='%s：共 %d 个，可切换 %d 个'>%s %s <b>%d / %d</b></button></form>" % (
+                base, esc(_c), _sel, esc(_c), _e["total"], _e["verified"],
+                flag(_c), esc(_c), _e["verified"], _e["total"]))
+        _sel_cc = _cc_cfg or ""
+        country_card = """<div class=card><h2>国家选择器 <span class=tag>只验选定国家</span></h2>
+        <div class=mut>点选国家即切换主国家：验证、冷备队列、自动切换都只认它。选定国没有可用节点时，自动回落验证有可用节点的国家（可用节点多、质量好的优先），队列也一样回落。</div>
+        <div class=ccgrid>%s</div>
+        <div class=frow><a href='%s/?cc=%s&meas=0'>全部节点</a> · <a href='%s/?cc=%s&ver=1&meas=0'>可切换</a></div></div>""" % (
+            "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
         foot = "<div class=foot>GATECORE <span>//</span> RESIDENTIAL EXIT CORE <span>//</span> 黑科技面板 v3</div>"
-        self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + sw_html + grid + stats + ticker + err_html + ctrl + watch_card + table + log + foot + "</div>" + SCRIPTS, head_extra))
+        self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + stats + ticker + country_card + grid + err_html + ctrl + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s'};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", ""))) + SCRIPTS, head_extra))
 
     def do_POST(self):
         base = "/" + self.cfg["panel_path"]
@@ -751,9 +1175,26 @@ class Panel(BaseHTTPRequestHandler):
             seen = set(); chain = []
             for c in codes:
                 if c not in seen: seen.add(c); chain.append(c)
-            st = get_state(); st["chain"] = chain; set_state(st)
+            st = get_state(); st["chain"] = chain
+            if chain:
+                st["cc"] = chain[0]  # 链首就是主国家，保持与选择器一致
+            set_state(st)
             add_event("智能自动国家链更新：%s（第一位是主国家）" % ("→".join(chain) if chain else "已清空（纯全局自动）"))
             self.send_response(303); self.send_header("Location", base + "/"); self.end_headers()
+        elif action == "/country":
+            # v5.14：国家选择器——点选即切换主国家（验证、队列、自动切换只认它），
+            # 链首同步为主国家（其余顺序不变）。
+            _cc = val("cc").upper()
+            if re.fullmatch(r"[A-Z]{2}", _cc):
+                st = get_state()
+                st["cc"] = _cc
+                _ch = [c for c in (st.get("chain") or []) if c and str(c).upper() != _cc]
+                st["chain"] = [_cc] + [str(c).upper() for c in _ch]
+                set_state(st)
+                add_event("主国家切换为 %s（验证、队列、自动切换只认它）" % _cc)
+                self.send_response(303); self.send_header("Location", base + "/?cc=" + _cc); self.end_headers()
+            else:
+                self.send_response(303); self.send_header("Location", base + "/"); self.end_headers()
         elif action == "/like":
             ip = val("ip")
             st = get_state(); likes = [x for x in st.get("likes", []) if x]
