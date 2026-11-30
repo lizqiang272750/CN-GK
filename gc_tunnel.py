@@ -6,9 +6,9 @@ import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, load_json, p, save_json, set_switch
+from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, VERIFY_INTERVAL_SEC, load_json, p, save_json, set_switch
 from gc_nodes import rank_score
-from gc_probe import _dev_mark, _dev_table, fav_probe
+from gc_probe import _dev_mark, _dev_table, fav_probe, fav_verify, verify_round
 
 class Router:
     """封装 ip rule/route 操作；所有方法失败返回 False，绝不抛异常。"""
@@ -126,7 +126,9 @@ class TunnelSlot:
         for _ in range(10):
             if not os.path.exists("/sys/class/net/" + self.dev): break
             time.sleep(0.5)
-    def start(self, n, timeout=20):
+    def start(self, n, timeout=15):
+        """v5.6：建隧道等待上限 20→15 秒——健康的 VPN Gate 节点通常 2-8 秒完成
+        握手，超过 15 秒基本不可用，快速失败比死等更有用（切换总预算另有上限）。"""
         self.stop()
         text = base64.b64decode(n["cfg"]).decode("utf-8", "replace")
         lines = []
@@ -233,8 +235,13 @@ class DualTunnel:
         ok, reason = idle.start(n)
         return (idle, ok, reason)
     def verify_slot(self, slot, cfg):
-        """经该槽的验证标记直接验出口（不走网关、不扰动主路由）。返回 dict 或 None。"""
-        return slot_exit_check(slot.dev, cfg)
+        """经该槽的验证标记直接验出口（不走网关、不扰动主路由）。返回 dict 或 None。
+        v5.6 修正：旧代码把 cfg（dict）原样传给 slot_exit_check(dev, timeout=12)
+        的 timeout 形参，socket.settimeout(dict) 抛 TypeError 被吞掉，导致备用
+        隧道验证恒返回 None——已连接状态下的一切切换都在验出口这步失败，
+        这就是 2026-11-30 用户点切换一直卡“切换中”然后失败的直接原因。
+        cfg 在此不再使用（保留签名以兼容调用方与测试替身），超时用固定 8 秒。"""
+        return slot_exit_check(slot.dev, 8)
     def flip_to(self, slot):
         """原子翻转主路由到 slot，再停旧活动槽。成功返回 True；失败则旧槽保持不动。"""
         if not self.is_dual or slot is None: return False
@@ -569,10 +576,10 @@ def exit_check(cfg, timeout=12):
     except Exception: return None
 
 
-def slot_exit_check(dev, timeout=12):
+def slot_exit_check(dev, timeout=8):
     """经指定 tun 设备直接验出口（备用隧道验证用）：DNS 与 TCP 都打该槽的
     验证标记（0x2→geotun0，0x3→geotun1），不走网关、不扰动主路由。
-    返回 ip-api 的 dict 或 None。"""
+    返回 ip-api 的 dict 或 None。v5.6：TCP 连接超时 12→8 秒（健康隧道通常 1-3 秒验完）。"""
     dns_query_a, = gc_common._bind("dns_query_a")
     mark = _dev_mark(dev)
     try:
@@ -686,6 +693,60 @@ def speed_loop(cfg):
 
 
 # ---------------------------------------------------------------- connect logic
+def auto_chain():
+    """智能自动的国家链：state['chain']（面板可改），未设置时用默认链；
+    用户显式清空（[]）表示不用链（纯全局自动）。返回去重后的大写二字码列表。"""
+    get_state, = gc_common._bind("get_state")
+    raw = get_state().get("chain")
+    if raw is None:
+        raw = list(DEFAULT_CHAIN)
+    out = []
+    for c in raw:
+        c = str(c).strip().upper()
+        if re.fullmatch(r"[A-Z]{2}", c) and c not in out:
+            out.append(c)
+    return out
+
+
+def _primary_ready(chain):
+    """主国家有没有可切换的节点（自动回切的触发判断）：先看收藏验证结果
+    （免费），再轻探主国家头部家宽节点（有实测历史的优先，最多 4 个）。
+    返回候选节点 dict 或 None。只做轻探，不建隧道、不动当前连接。"""
+    if not chain: return None
+    primary = chain[0]
+    get_state, enrich, fetch_nodes, _preprobe, get_history, node_key = gc_common._bind(
+        "get_state", "enrich", "fetch_nodes", "_preprobe", "get_history", "node_key")
+    st = get_state()
+    fav_status = st.get("fav_status", {})
+    now = time.time()
+    nodes = enrich(fetch_nodes())
+    by_ip = {n["ip"]: n for n in nodes}
+    for ip in st.get("favorites", []):
+        v = fav_status.get(ip) or {}
+        try:
+            fresh = v.get("verified") is True and (now - float(v.get("vt", 0) or 0)) < FAV_VERIFY_TTL_SEC
+        except Exception:
+            fresh = False
+        if fresh:
+            nd = by_ip.get(ip)
+            if nd is not None and nd.get("cc") == primary:
+                return nd
+    hist = get_history()
+    cands = [n for n in nodes if n["cc"] == primary and n.get("residential") is True]
+    def _measured(n):
+        e = hist.get(node_key(n)) or {}
+        return (e.get("ok", 0) + e.get("fail", 0)) >= 3 and e.get("ok", 0) > e.get("fail", 0)
+    cands.sort(key=lambda n: 0 if _measured(n) else 1)
+    cands = cands[:4]
+    if not cands: return None
+    resp, _unk = _preprobe(cands, timeout=2.5)
+    resp_ips = {n["ip"] for n, _m in resp}
+    for n in cands:
+        if n["ip"] in resp_ips and _measured(n):
+            return n
+    return None
+
+
 def _preprobe(cands, timeout=2.5):
     """并发轻量探测一池候选：明确无响应的本轮直接淘汰（省掉每个死节点一次
     完整握手超时）；有响应与探不了的（tls 等）保留，保持原有排序。
@@ -712,6 +773,18 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
     目标试连失败则回切原节点，不断网。track_switch=True 时把切换结果写进
     state['switch']，供面板顶部横幅展示（只用于面板点“切换”）。"""
     TUNNEL, _preprobe, add_event, dns_query_a, enrich, exit_check, fetch_nodes, get_history, get_state, hist_latency, hist_update, node_key, probe_node, rank, set_state, set_switch = gc_common._bind("TUNNEL", "_preprobe", "add_event", "dns_query_a", "enrich", "exit_check", "fetch_nodes", "get_history", "get_state", "hist_latency", "hist_update", "node_key", "probe_node", "rank", "set_state", "set_switch")
+    # v5.6：切换总预算 + 已验证判断。预算从本轮第一个候选开始计时，超时即停，
+    # 横幅不再一直“切换中”；已验证 = 收藏节点在有效期内真实建通过隧道并验过出口。
+    _t_start = time.time()
+    def _over_budget():
+        return (time.time() - _t_start) > SWITCH_BUDGET_SEC
+    _fs0 = get_state().get("fav_status", {})
+    def _is_verified(ip):
+        v = _fs0.get(ip) or {}
+        try:
+            return v.get("verified") is True and (time.time() - float(v.get("vt", 0) or 0)) < FAV_VERIFY_TTL_SEC
+        except Exception:
+            return False
     with TUNNEL.lock:
         nodes = enrich(fetch_nodes())
         hist = get_history()
@@ -749,8 +822,25 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
             ranked = rank(nodes, cc_hint or None)
             res = [n for n in ranked if n.get("residential") is True and n["ip"] not in favset]
             oth = [n for n in ranked if n.get("residential") is not True and n["ip"] not in favset]
-            pool = (res[:8] + oth[:3]) if res else [n for n in ranked if n["ip"] not in favset][:8]
-            pool = fav_in + pool + fav_out
+            # v5.6：智能自动（无国家提示）按国家链分层。链内国家各取头部节点进
+            # 轻探池，保证兜底国家的节点也在候选里，而不是只看全局前几名；
+            # 带国家提示（固定国家 / 面板“连 XX 最优”）时保持原有行为。
+            chain = auto_chain() if not cc_hint else []
+            if chain:
+                pool = list(fav_in) + list(fav_out)
+                for ccx in chain:
+                    cc_ranked = [n for n in ranked if n["cc"] == ccx and n["ip"] not in favset]
+                    pool += [n for n in cc_ranked if n.get("residential") is True][:3]
+                    pool += [n for n in cc_ranked if n.get("residential") is not True][:1]
+                pool += [n for n in (res[:4] + oth[:2]) if n["ip"] not in {x["ip"] for x in pool}]
+                seen = set(); _pool = []
+                for n in pool:
+                    if n["ip"] not in seen:
+                        seen.add(n["ip"]); _pool.append(n)
+                pool = _pool
+            else:
+                pool = (res[:8] + oth[:3]) if res else [n for n in ranked if n["ip"] not in favset][:8]
+                pool = fav_in + pool + fav_out
             resp, unk = _preprobe(pool)
             resp_keys = {node_key(n) for n, _m in resp}
             unk_keys = {node_key(n) for n in unk}
@@ -763,6 +853,10 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                              if node_key(n) in resp_keys or node_key(n) in unk_keys]
             fav_out_trials = [n for n in fav_out
                               if node_key(n) in resp_keys or node_key(n) in unk_keys]
+            # v5.6：已验证可切换的收藏排在同组最前面——真实建通过隧道的节点
+            # 比只通过轻探的可靠得多；无验证信息时顺序不变（稳定排序）。
+            fav_in_trials.sort(key=lambda n: (0 if _is_verified(n["ip"]) else 1, fav_in.index(n)))
+            fav_out_trials.sort(key=lambda n: (0 if _is_verified(n["ip"]) else 1, fav_out.index(n)))
             # v4：自动选节点时，有实测（本机连过 ≥3 次）的优先，无实测的只做兜底。
             # rank_score 对没历史的节点不奖不罚，只看 API 评分/速度/延迟，所以
             # 刚抓到的新节点常排在实测节点前面——今早智能自动就是这么选中了
@@ -775,8 +869,21 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
             # v5.3（上游 520863d）：试连顺序与候选池保持一致——本国收藏 → 有实测
             # 全局 → 无实测全局 → 全局待试 → 他国收藏垫底。旧写法把他国收藏并进首段，
             # 选了 US 也会先连上 JP 收藏（用户 2026-11-27 报告：连 US 实际落在 JP）。
-            cands = (fav_in_trials + g_meas + g_new
-                     + [n for n in unk if n["ip"] not in favset] + fav_out_trials)[:8]
+            _ordered = (fav_in_trials + g_meas + g_new
+                        + [n for n in unk if n["ip"] not in favset] + fav_out_trials)
+            if chain:
+                # v5.6：按链分层试连——主国家 → 兜底国家依次 → 其余全局（回落层），
+                # 全都没有才断，不断网优先。
+                cands = []
+                for ccx in chain:
+                    cands += [n for n in _ordered if n["cc"] == ccx]
+                _seen_ips = {n["ip"] for n in cands}
+                cands += [n for n in _ordered if n["ip"] not in _seen_ips]
+                cands = cands[:8]
+                add_event("自动选节点：主国家 %s，兜底 %s；全无才回落全局"
+                          % (chain[0], "→".join(chain[1:]) if len(chain) > 1 else "无"))
+            else:
+                cands = _ordered[:8]
             add_event("自动选节点：有实测（≥3次）的 %d 个优先，无实测的 %d 个只做兜底"
                       % (len(g_meas), len(g_new)))
             add_event("预探测：%d 个候选中 %d 个有响应、%d 个待试、%d 个无响应跳过"
@@ -799,6 +906,20 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
             if dev: st["current"]["dev"] = dev
             st["standby"] = None
             st["fail_count"] = 0
+            # v5.6：智能自动下记录当前连接所处的链层级（主国家/兜底第 N 国/全局回落），
+            # 供面板展示；手动/固定国家模式不记（层级概念只属于自动链）。
+            try:
+                if st.get("mode") == "auto":
+                    _chain = auto_chain()
+                    _cc = n["cc"]
+                    if _chain and _cc == _chain[0]:
+                        st["current"]["layer"] = {"kind": "primary", "cc": _cc, "idx": 0}
+                    elif _chain and _cc in _chain[1:]:
+                        st["current"]["layer"] = {"kind": "fallback", "cc": _cc, "idx": _chain.index(_cc)}
+                    else:
+                        st["current"]["layer"] = {"kind": "global", "cc": _cc, "idx": -1}
+            except Exception:
+                pass
             if getattr(TUNNEL, "is_dual", False):
                 act = TUNNEL.active_slot()
                 st["dual"] = {"available": True,
@@ -878,6 +999,9 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                 return try_one_dual(n)
             return try_one_single(n)
         for n in cands:
+            if _over_budget():
+                add_event("切换超时（%d 秒预算耗尽），停止尝试" % SWITCH_BUDGET_SEC)
+                break
             if try_one(n):
                 if track_switch and target is not None:
                     set_switch(n, "success", "已连接 %s（%s），切换成功" % (n["ip"], n["cc"]))
@@ -886,6 +1010,22 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
         # 单隧道：旧隧道已被 try_one 停掉，必须回切原节点 / 冷备节点来恢复上网。
         # 双隧道：活动隧道全程没动过，当前连接本来就还在，无需回切，直接报失败即可。
         _dual_kept = getattr(TUNNEL, "is_dual", False) and getattr(TUNNEL, "active_slot", lambda: None)() is not None
+        # v5.6：双隧道下目标失败、当前连接还在时，顺延到已验证可切换的冷备节点
+        # （队列顺序，排除目标与当前节点），而不是直接报失败。
+        if target is not None and _dual_kept:
+            cur_ip = (get_state().get("current") or {}).get("ip")
+            ver_fbs = []
+            for fip in favs:
+                if fip == target["ip"] or fip == cur_ip: continue
+                if not _is_verified(fip): continue
+                nd = next((x for x in nodes if x["ip"] == fip), None)
+                if nd is not None: ver_fbs.append(nd)
+            for cand in ver_fbs:
+                if _over_budget(): break
+                if try_one(cand):
+                    if track_switch:
+                        set_switch(target, "failed", "%s 连接失败，已自动切换到冷备节点 %s（%s），当前连接保持" % (target["ip"], cand["ip"], cand["cc"]))
+                    return True
         if target is not None and not _dual_kept:
             add_event("目标 %s 失败，回切原节点 / 冷备节点…" % target["ip"])
             fb = []
@@ -893,10 +1033,15 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                 fb.append(prev)
             fav_nodes = [x for x in nodes if x["ip"] in favset and x["ip"] != target["ip"]
                          and (prev is None or x["ip"] != prev["ip"])]
-            if fav_nodes:
-                resp, unk = _preprobe(fav_nodes)
-                fb += [n for n, _m in resp] + list(unk)
+            # v5.6：已验证的冷备节点排在前面（不用再轻探），其余仍按轻探结果排。
+            ver_favs = [x for x in fav_nodes if _is_verified(x["ip"])]
+            rest = [x for x in fav_nodes if x not in ver_favs]
+            if rest:
+                resp, unk = _preprobe(rest)
+                rest = [n for n, _m in resp] + list(unk)
+            fb += ver_favs + rest
             for cand in fb[:3]:
+                if _over_budget(): break
                 if try_one(cand):
                     if track_switch:
                         if prev is not None and cand["ip"] == prev["ip"]:
@@ -960,7 +1105,7 @@ def watch_check():
 
 # ---------------------------------------------------------------- health loop
 def health_loop(cfg):
-    ctx = {"last_watch": 0, "last_fav": 0}
+    ctx = {"last_watch": 0, "last_fav": 0, "last_switchback_check": 0, "last_verify": 0}
     while True:
         time.sleep(30)
         try:
@@ -971,7 +1116,7 @@ def health_loop(cfg):
 
 def _health_tick(cfg, ctx):
     """健康检查单轮（供 health_loop 每 30 秒调用，也供测试直接调用）。
-    ctx 记 last_watch/last_fav。失败累计 2 次后按模式自动重连——双隧道下
+    ctx 记 last_watch/last_fav/last_verify。失败累计 2 次后按模式自动重连——双隧道下
     走 connect_node 的先连后断流程，旧隧道不断。"""
     add_event, enrich, exit_check, fetch_nodes, get_state, set_state = gc_common._bind("add_event", "enrich", "exit_check", "fetch_nodes", "get_state", "set_state")
     stw = get_state()
@@ -983,6 +1128,13 @@ def _health_tick(cfg, ctx):
         ctx["last_fav"] = time.time()
         try: fav_probe()
         except Exception as ex: print("[fav] error:", ex, flush=True)
+    # v5.7：隧道验证每 5 分钟一轮（见 verify_round）：收藏优先，再按评分验
+    # 轮探通过的节点；不依赖有没有收藏。fav_verify 仍保留（测试用），
+    # 生产路径已由 verify_round 覆盖（收藏在每轮里先验）。
+    if time.time() - ctx.get("last_verify", 0) >= VERIFY_INTERVAL_SEC:
+        ctx["last_verify"] = time.time()
+        try: verify_round(cfg)
+        except Exception as ex: print("[verify] error:", ex, flush=True)
     st = get_state(); cur = st.get("current")
     if not cur:
         if st.get("mode") == "auto": connect_node(cfg, None, "")
@@ -1025,3 +1177,25 @@ def _health_tick(cfg, ctx):
                 else:
                     add_event("手动模式：不自动切换，等面板操作")
                     _st["fail_count"] = 0; set_state(_st)
+    # v5.6 自动回切：健康、智能自动、当前不在主国家时，定期看主国家有没有
+    # 已验证可切换的节点，有就自动切回主国家。检查最多每 5 分钟一次、切回
+    # 冷却 10 分钟；判断只做轻探（收藏验证结果 + 主国家头部节点轻探），不加重轮探。
+    if info and info.get("status") == "success":
+        try:
+            _st2 = get_state()
+            _cur2 = _st2.get("current") or {}
+            if _st2.get("mode") == "auto" and _cur2.get("ip"):
+                _layer2 = _cur2.get("layer") or {}
+                _chain2 = auto_chain()
+                if _chain2 and _cur2.get("cc") != _chain2[0] and _layer2.get("kind") != "primary":
+                    if time.time() - ctx.get("last_switchback_check", 0) >= 300:
+                        ctx["last_switchback_check"] = time.time()
+                        if time.time() - float(_st2.get("last_switchback", 0) or 0) >= 600:
+                            if _primary_ready(_chain2) is not None:
+                                add_event("主国家 %s 已有可切换节点，自动切回主国家" % _chain2[0])
+                                _st3 = get_state()
+                                _st3["last_switchback"] = int(time.time())
+                                set_state(_st3)
+                                connect_node(cfg, None, "")
+        except Exception as ex:
+            print("[switchback] error:", ex, flush=True)
