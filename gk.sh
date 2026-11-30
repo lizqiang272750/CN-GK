@@ -15,7 +15,7 @@ ARGO_STATE="$XRAY_ETC/argo.json"
 SUB_FILE="$XRAY_ETC/subscribe.txt"
 PANEL_TLS_DIR="/usr/local/etc/gatecore-panel"
 PANEL_NGINX_CONF="/etc/nginx/conf.d/gatecore-panel.conf"
-REPO_URL="https://github.com/Geokkk/gatecore.git"
+REPO_URL="https://github.com/lizqiang272750/CN-GK.git"
 XRAY_VER_FALLBACK="v26.11.9"
 
 pause() { read -rp "回车继续..." _ || true; }

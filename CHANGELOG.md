@@ -1,6 +1,6 @@
 # CHANGELOG
 
-本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
+本仓库（CN-GK）源自 [Geokkk/gatecore](https://github.com/Geokkk/gatecore)，现为独立维护的版本，不再跟随上游。这里只记录本仓库自己的版本。
 
 ## v5.18 — 2026-11-30
 

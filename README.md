@@ -4,14 +4,14 @@
 
 **纯 Python 标准库、零第三方依赖、全源码可审计。**
 
-> 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork），在上游基础上增加了双隧道零间隙切换、可达轮探、自建节点镜像等功能，面向中文用户维护。原始作者与 MIT 许可见下方 License。
+> 本项目源自 [Geokkk/gatecore](https://github.com/Geokkk/gatecore)，现为独立维护的版本（CN-GK）：在原版基础上增加了双隧道零间隙切换、可达轮探、自建节点镜像等功能，面向中文用户维护。原始作者与 MIT 许可见下方 License。
 
 同类工具的核心多以闭源二进制分发，行为不可审计。gatecore 是为「可审计」而写的开源替代：约两千行 Python，任何人都可以逐行检查它做了什么、没做什么。
 
 ## 一行部署
 
 ```bash
-git clone https://github.com/lizqiang272750/gatecore.git && cd gatecore && sudo bash deploy.sh
+git clone https://github.com/lizqiang272750/CN-GK.git && cd CN-GK && sudo bash deploy.sh
 ```
 
 回车式向导四步走完（选入口 → Argo 备用入口 → 域名证书 → 面板挂域名），最后依次打印客户端链接与面板网址。装完 SSH 登录输入 `gk` 打开交互面板。细节见下方「快速开始」。第一次装、想照着一步一步来的，看 [新手部署教程](docs/tutorial.html)（从准备、放行防火墙到手机导入与验收的完整八步，下载后用浏览器打开）。
@@ -53,8 +53,8 @@ git clone https://github.com/lizqiang272750/gatecore.git && cd gatecore && sudo 
 要求：Linux（需要 `/dev/net/tun`）、Python 3.9+、OpenVPN、以 root 运行（创建 tun 设备所需）。
 
 ```bash
-git clone https://github.com/lizqiang272750/gatecore.git
-cd gatecore
+git clone https://github.com/lizqiang272750/CN-GK.git
+cd CN-GK
 sudo python3 gatecore.py serve
 ```
 
@@ -178,4 +178,4 @@ MIT
 
 ## English summary
 
-This is a maintained fork of Geokkk/gatecore: a zero-dependency, fully auditable residential-egress core built on the public [VPN Gate](https://www.vpngate.net/) relay network. It fetches and classifies relay nodes (residential vs datacenter, multi-signal), ranks them by connection history and measured through-tunnel latency, brings up an OpenVPN tunnel, and exposes an authenticated SOCKS5 (TCP + UDP) / HTTP gateway bound to the tunnel device with fail-closed DNS. A loopback web panel (secret path + Basic auth) offers country filtering, one-click switching, four run modes, and a notify-only country watch that never auto-connects. This fork adds make-before-break dual tunnels, a background reachability sweep, and a self-hosted node-list mirror as a fifth pool source. MIT licensed.
+This is CN-GK, an independently maintained residential-egress core originally based on Geokkk/gatecore: a zero-dependency, fully auditable residential-egress core built on the public [VPN Gate](https://www.vpngate.net/) relay network. It fetches and classifies relay nodes (residential vs datacenter, multi-signal), ranks them by connection history and measured through-tunnel latency, brings up an OpenVPN tunnel, and exposes an authenticated SOCKS5 (TCP + UDP) / HTTP gateway bound to the tunnel device with fail-closed DNS. A loopback web panel (secret path + Basic auth) offers country filtering, one-click switching, four run modes, and a notify-only country watch that never auto-connects. It adds make-before-break dual tunnels, a background reachability sweep, and a self-hosted node-list mirror as a fifth pool source. MIT licensed.
