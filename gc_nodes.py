@@ -5,7 +5,7 @@ import base64, csv, hashlib, io, ipaddress, json, math, os, random, re
 import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gc_common
-from gc_common import API_URLS, POOL_MAX, POOL_TTL, load_json, p, save_json
+from gc_common import API_URLS, POOL_MAX, POOL_TTL, DEAD_TTL_SEC, load_json, p, save_json
 
 # ---------------------------------------------------------------- node list
 def _fetch_one(url):
@@ -32,11 +32,45 @@ def _fetch_one(url):
     return rows
 
 
+def get_dead():
+    """淘汰名单 dead.json：{ip: {t: 淘汰时间戳, reason}}。验证失败淘汰的节点
+    48 小时内不重新进池（DEAD_TTL_SEC），过期自动失效。"""
+    d = load_json(p("dead.json"), {})
+    if not isinstance(d, dict): return {}
+    now = time.time()
+    kept = {}
+    for ip, v in d.items():
+        try: t = float((v or {}).get("t", 0) or 0)
+        except Exception: t = 0
+        if now - t <= DEAD_TTL_SEC: kept[ip] = v
+    if len(kept) != len(d):
+        try: save_json(p("dead.json"), kept)
+        except Exception: pass
+    return kept
+
+
+def evict_node(ip, reason="verify_failed"):
+    """把节点从累积池 nodes.json 移除，并记入淘汰名单（48 小时内抓取不再加回）。
+    调用方保证不传当前节点；收藏只在池里消失，队列里显示“已下线（池中无）”。
+    返回 True 表示该节点当时在池中。"""
+    pool = load_json(p("nodes.json"), [])
+    if not isinstance(pool, list): pool = []
+    new_pool = [n for n in pool if n.get("ip") != ip]
+    removed = len(new_pool) != len(pool)
+    if removed:
+        save_json(p("nodes.json"), new_pool)
+    dead = get_dead()
+    dead[ip] = {"t": time.time(), "reason": reason}
+    save_json(p("dead.json"), dead)
+    return removed
+
+
 def fetch_nodes(force=False):
     """多源抓取 + 累积池。官方每次只返回全部志愿者的一小部分子集，各源、各时刻的
     快照差异很大，所以抓取结果按 IP 并入持久池（nodes.json）：见过的节点保留
     first_seen/last_seen，只淘汰 48 小时未再出现的。返回整个池（新鲜的在前）。
-    全部源失败时沿用旧池；无池可用才抛异常。"""
+    全部源失败时沿用旧池；无池可用才抛异常。
+    v5.8：验证失败淘汰的节点记在 dead.json，48 小时内不重新进池。"""
     cache = p("nodes.json")
     pool = load_json(cache, [])
     if not isinstance(pool, list): pool = []
@@ -60,12 +94,15 @@ def fetch_nodes(force=False):
             print("[fetch] 全部源失败，沿用累积池（%d 个）" % len(pool), flush=True)
             return pool
         raise RuntimeError("API 返回异常（全部源失败）")
+    dead = get_dead()
     by_ip = {}
     for n in pool:
+        if n.get("ip") in dead: continue  # v5.8：验证失败淘汰的，48 小时内不重新进池
         n.setdefault("first_seen", now); n.setdefault("last_seen", now)
         by_ip[n["ip"]] = n
     for row in fresh:
         ip = row["ip"]
+        if ip in dead: continue  # v5.8：验证失败淘汰的，48 小时内不重新进池
         if ip in by_ip:
             keep = by_ip[ip]; fs = keep.get("first_seen", now)
             keep.update(row); keep["first_seen"] = fs; keep["last_seen"] = now

@@ -181,6 +181,7 @@ class FakeDualTunnel:
         self.ok_ips = set()
         self.exit_ok_ips = set()
         self.dev_fail_ips = set()
+        self.exit_why = {}  # v5.9：ip → 验出口失败原因码（默认 exit_tcp）
         self.log = []
 
     @property
@@ -278,9 +279,10 @@ class FakeDualTunnel:
     def verify_slot(self, slot, cfg):
         self.log.append(("verify", slot.dev, slot.node["ip"] if slot.node else None))
         if slot.node and slot.node["ip"] in self.exit_ok_ips:
-            return {"status": "success", "query": slot.node["ip"],
-                    "countryCode": "JP", "country": "Japan", "isp": "Test ISP"}
-        return None
+            return ({"status": "success", "query": slot.node["ip"],
+                    "countryCode": "JP", "country": "Japan", "isp": "Test ISP"}, None)
+        _why = self.exit_why.get(slot.node["ip"], "exit_tcp") if slot.node else "exit_tcp"
+        return (None, _why)
 
     def flip_to(self, slot):
         self.log.append(("flip", slot.dev))
@@ -567,8 +569,8 @@ _calls = []
 
 def _rec_slot_exit(dev, timeout=12):
     _calls.append((dev, timeout))
-    return {"status": "success", "query": "1.2.3.4", "countryCode": "US",
-            "country": "United States", "isp": "Test"}
+    return ({"status": "success", "query": "1.2.3.4", "countryCode": "US",
+            "country": "United States", "isp": "Test"}, None)
 
 
 try:
@@ -576,11 +578,11 @@ try:
     _router = FakeRouter()
     _tun = gc.DualTunnel(router=_router)
     _slot = FakeSlot("geotun1")
-    _info = _tun.verify_slot(_slot, {"gateway_port": 18500})
+    _info, _why = _tun.verify_slot(_slot, {"gateway_port": 18500})
     results.append(check("V12 verify_slot passes a numeric timeout, not the cfg dict",
                          _calls == [("geotun1", 8)], str(_calls)))
     results.append(check("V12 verify_slot returns the exit info (old code always None)",
-                         _info is not None and _info.get("status") == "success", str(_info)))
+                         _info is not None and _info.get("status") == "success" and _why is None, str((_info, _why))))
 finally:
     _tunmod.slot_exit_check = _orig_slot_exit
 

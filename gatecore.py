@@ -23,7 +23,7 @@ import gc_probe
 import gc_tunnel
 import gc_panel
 from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy
-from gc_nodes import _fetch_one, fetch_nodes, parse_remote, node_key, enrich, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
+from gc_nodes import _fetch_one, fetch_nodes, evict_node, parse_remote, node_key, enrich, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
 from gc_probe import probe_node, _dev_table, _dev_mark, fav_probe, fav_verify, verify_round, get_probe, probe_sweep, probe_loop
 from gc_tunnel import Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, slot_exit_check, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, auto_chain
 from gc_panel import esc, flag
@@ -142,6 +142,8 @@ button.sm{padding:6px 13px;font-size:12px;border-radius:8px}
 .badge.bad{background:rgba(255,59,92,.1);color:var(--red);border:1px solid rgba(255,59,92,.35)}
 .badge.idle{background:rgba(139,161,199,.08);color:var(--mut2);border:1px solid var(--line2)}
 .badge.verified{background:rgba(0,229,255,.12);color:var(--cyan);border:1px solid rgba(0,229,255,.45);box-shadow:0 0 10px rgba(0,229,255,.22)}
+.badge.verifying{background:rgba(255,176,32,.12);color:var(--amber);border:1px solid rgba(255,176,32,.45);animation:vpulse 1.6s infinite}
+@keyframes vpulse{0%,100%{box-shadow:0 0 6px rgba(255,176,32,.15)}50%{box-shadow:0 0 14px rgba(255,176,32,.35)}}
 .badge.main{background:var(--cyan);color:#02141c;box-shadow:0 0 12px rgba(0,229,255,.4)}
 .badge.dc{background:rgba(139,161,199,.08);color:var(--mut2);border:1px solid var(--line2)}
 .badge.now{background:var(--cyan);color:#02141c;box-shadow:0 0 12px rgba(0,229,255,.4)}
@@ -302,6 +304,13 @@ class Panel(BaseHTTPRequestHandler):
                 return v.get("verified") is False and (time.time() - float(v.get("vt", 0) or 0)) < _vttl(ip)
             except Exception:
                 return False
+        def _vwhy(ip):
+            # v5.9：失败原因中文（verify_status['why_text']，旧数据没有即空）。
+            v = _vrec(ip)
+            try:
+                return (v.get("why_text") or "") if isinstance(v, dict) else ""
+            except Exception:
+                return ""
         cur_fav = bool(cur) and cur.get("ip") in set(st.get("favorites", []))
         _layer = (cur or {}).get("layer") or {}
         if _layer.get("kind") == "primary":
@@ -354,7 +363,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>G</div></div><div><h1>GATECORE</h1><div class=ver>家宽出口核心 · VPN GATE · v5.7</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>G</div></div><div><h1>GATECORE</h1><div class=ver>家宽出口核心 · VPN GATE · v5.9</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -374,15 +383,35 @@ class Panel(BaseHTTPRequestHandler):
         # v5：隧道状态行（活动槽 + 备用槽），面板一眼能看到走的是哪条隧道。
         _dual = st.get("dual") or {}
         _sb = st.get("standby")
+        _lv = st.get("last_verify") or {}
+        # v5.8：备用隧道显示真实状态。验证中的 standby 超过 120 秒未更新视为脏数据，当空闲处理。
+        _verifying = None
+        if isinstance(_sb, dict) and _sb.get("status") == "正在验证":
+            _since = _sb.get("since") or 0
+            try: _since = float(_since)
+            except Exception: _since = 0
+            if not _since or time.time() - _since <= 120:
+                _verifying = _sb
+            else:
+                _sb = None  # 过期的验证状态当作不存在，按空闲显示（否则 elif _sb 会原样渲染旧状态）
+        _verifying_ip = _verifying.get("ip") if _verifying else None
         if _dual.get("available"):
             _act = (cur or {}).get("dev") or _dual.get("active_dev") or TUN_DEV_A
             _sbd = _dual.get("standby_dev") or (TUN_DEV_B if _act == TUN_DEV_A else TUN_DEV_A)
-            if _sb:
+            if _verifying:
+                _done = _verifying.get("done") or ""
+                _total = _verifying.get("total") or ""
+                _prog = "（第 %s/%s 个）" % (_done, _total) if _done and _total else ""
+                tun_s = "双隧道 · %s（当前）/ %s（正在验证 %s%s）" % (_act, _sbd, _verifying.get("ip", ""), _prog)
+                _sb_txt = "%s · 正在验证 %s%s" % (_sbd, _verifying.get("ip", ""), _prog)
+            elif _sb:
                 tun_s = "双隧道 · %s（当前）/ %s（%s %s）" % (_act, _sbd, _sb.get("status", ""), _sb.get("ip", ""))
                 _sb_txt = "%s · %s %s" % (_sbd, _sb.get("status", ""), _sb.get("ip", ""))
             else:
                 tun_s = "双隧道 · %s（当前）/ %s（空闲）" % (_act, _sbd)
                 _sb_txt = "%s · 空闲" % _sbd
+                if _lv.get("ip"):
+                    _sb_txt += "（上次验证 %s %s %s）" % (_lv.get("ip", ""), "通过" if _lv.get("ok") else "失败", _lv.get("t", ""))
         else:
             _act = (cur or {}).get("dev") or TUN_DEV_A
             _sbd = None
@@ -425,7 +454,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>GATECORE v5.7</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>GATECORE v5.9</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -485,10 +514,21 @@ class Panel(BaseHTTPRequestHandler):
                     live = "<span class='badge main'>主节点</span>"
                     btns = "<span class='badge idle'>当前连接</span>"
                     dot_html = "<span class=pdot style='background:#00ffa3'></span>"
+                elif _verifying_ip and ip == _verifying_ip:
+                    live = "<span class='badge verifying'>验证中…</span>"
+                    btns = _rm
+                    dot_html = "<span class=pdot style='background:#ffb020'></span>"
                 elif _verified(ip):
                     live = "<span class='badge verified'>✓ 已验证可切换</span>"
                     btns = ("<form method=post action='%s/switch'><input type=hidden name=ip value='%s'><button class=sm>切换</button></form>" % (base, esc(ip))) + _rm
                     dot_html = "<span class=pdot style='background:#00ffa3'></span>"
+                elif _verify_failed(ip):
+                    # v5.9：收藏节点验证失败过（有效期内）——显示失败原因，不再只显示轮探状态。
+                    live = "<span class='badge bad'>隧道验证失败</span>"
+                    _why = _vwhy(ip)
+                    if _why: live += " <span class=mut>· %s</span>" % esc(_why)
+                    btns = _rm
+                    dot_html = "<span class=pdot style='background:#ff3b5c'></span>"
                 elif fs.get("ok") is True:
                     live = "<span class=mut>轮探通 %s ms · 未验证</span>" % fs.get("ms")
                     btns = _rm
@@ -548,13 +588,17 @@ class Panel(BaseHTTPRequestHandler):
             # 轮探通过的节点都会排队验，不只收藏）。通过 → 青色“✓ 已验证可切换”
             # 徽标 + 轮探 ms 作次要信息；失败过（有效期内）→ 红色“隧道验证失败”；
             # 都没验过才看历史成功率 / 轮探；轮探通只代表端口有响应，不代表能切换。
-            if _verified(n["ip"]):
+            if _verifying_ip and n["ip"] == _verifying_ip:
+                cell = "<span class='badge verifying'>验证中…</span>"
+            elif _verified(n["ip"]):
                 cell = "<span class='badge verified'>✓ 已验证可切换</span>"
                 if pe and pe.get("ok") is True:
                     cell += " <span class=mut>轮探 %s ms</span>" % pe.get("ms")
                 if tot: cell += " / %s" % rate
             elif _verify_failed(n["ip"]):
                 cell = "<span class='badge bad'>隧道验证失败</span>"
+                _why = _vwhy(n["ip"])
+                if _why: cell += " <span class=mut>· %s</span>" % esc(_why)
                 if tot: cell += " / %s" % rate
             elif tot:
                 cell = "%s / %s" % (ms, rate)
@@ -576,7 +620,7 @@ class Panel(BaseHTTPRequestHandler):
             auto_btn = "<form method=post action='%s/auto'><input type=hidden name=cc value='%s'><button>连 %s 最优</button></form>" % (base, esc(cc), esc(cc))
         table = """<div class=card><h2>节点（%s，共 %d 个，家宽 %d 个%s）</h2><div class=frow>%s</div>
         <div class=tblwrap><table><tr><th>IP</th><th>国家</th><th>归属</th><th>协议</th><th>API延迟</th><th>速度</th><th>在线</th><th>实测 / 成功率</th><th>评分</th><th></th></tr>%s</table></div>
-        <div class=note>归属按主机名 / 运营者 / ip-api 多信号判定：vpn+数字主机名或个人运营者 = 家宽，public-vpn 学术服务器与机房归属 = 机房。实测与成功率来自本机历史连接记录，越用越准；成功率后的（n次）是实测次数，次数越多越可信。「只看有实测」默认开启，只显示连接过 ≥3 次的节点并按成功率排序；取消勾选可看全部节点。评分含家宽 / UDP / 实测时延加权。IP 前的圆点是后台可达轮探（E2 调低后约 125 分钟轮完一遍全池）：绿 = 轮探通、红 = 不可达、灰 = 未探或 tls-auth 探不了；轮探通只代表端口有响应，不代表隧道能建起来。真正能秒切换的是标“✓ 已验证可切换”的节点（后台已在空闲隧道上真实建隧道验过出口，轮探通过的节点都会排队验，不只收藏），以及实测成功率高的节点。标“隧道验证失败”的是最近真实建隧道没通的，别切。没有历史记录的节点，实测列直接显示轮探结果，也可用「只看可达」先筛掉死节点。</div></div>""" % (
+        <div class=note>归属按主机名 / 运营者 / ip-api 多信号判定：vpn+数字主机名或个人运营者 = 家宽，public-vpn 学术服务器与机房归属 = 机房。实测与成功率来自本机历史连接记录，越用越准；成功率后的（n次）是实测次数，次数越多越可信。「只看有实测」默认开启，只显示连接过 ≥3 次的节点并按成功率排序；取消勾选可看全部节点。评分含家宽 / UDP / 实测时延加权。IP 前的圆点是后台可达轮探（E2 调低后约 125 分钟轮完一遍全池）：绿 = 轮探通、红 = 不可达、灰 = 未探或 tls-auth 探不了；轮探通只代表端口有响应，不代表隧道能建起来。真正能秒切换的是标“✓ 已验证可切换”的节点（后台已在空闲隧道上真实建隧道验过出口，轮探通过的节点都会排队验，不只收藏），以及实测成功率高的节点。标“隧道验证失败”的是最近真实建隧道没通的（后跟失败原因），别切。没有历史记录的节点，实测列直接显示轮探结果，也可用「只看可达」先筛掉死节点。</div></div>""" % (
             esc(cc or "全部"), len(ranked), res_ranked, "" if cc else "，显示前 60", auto_btn, "".join(rows))
         ev = "\n".join("%s  %s" % (e["t"], e["msg"]) for e in st.get("events", [])[-15:][::-1])
         log = "<div class=card><h2>事件</h2><pre>%s</pre></div>" % esc(ev)

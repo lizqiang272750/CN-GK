@@ -8,7 +8,7 @@ import shutil
 import gc_common
 from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, VERIFY_INTERVAL_SEC, load_json, p, save_json, set_switch
 from gc_nodes import rank_score
-from gc_probe import _dev_mark, _dev_table, fav_probe, fav_verify, verify_round
+from gc_probe import _dev_mark, _dev_table, fav_probe, fav_verify, verify_round, WHY_TEXT
 
 class Router:
     """封装 ip rule/route 操作；所有方法失败返回 False，绝不抛异常。"""
@@ -235,12 +235,13 @@ class DualTunnel:
         ok, reason = idle.start(n)
         return (idle, ok, reason)
     def verify_slot(self, slot, cfg):
-        """经该槽的验证标记直接验出口（不走网关、不扰动主路由）。返回 dict 或 None。
+        """经该槽的验证标记直接验出口（不走网关、不扰动主路由）。返回 (dict 或 None, 失败原因码或 None)。
         v5.6 修正：旧代码把 cfg（dict）原样传给 slot_exit_check(dev, timeout=12)
         的 timeout 形参，socket.settimeout(dict) 抛 TypeError 被吞掉，导致备用
         隧道验证恒返回 None——已连接状态下的一切切换都在验出口这步失败，
         这就是 2026-11-30 用户点切换一直卡“切换中”然后失败的直接原因。
-        cfg 在此不再使用（保留签名以兼容调用方与测试替身），超时用固定 8 秒。"""
+        cfg 在此不再使用（保留签名以兼容调用方与测试替身），超时用固定 8 秒。
+        v5.9：失败分阶段返回原因码（见 slot_exit_check）。"""
         return slot_exit_check(slot.dev, 8)
     def flip_to(self, slot):
         """原子翻转主路由到 slot，再停旧活动槽。成功返回 True；失败则旧槽保持不动。"""
@@ -579,14 +580,21 @@ def exit_check(cfg, timeout=12):
 def slot_exit_check(dev, timeout=8):
     """经指定 tun 设备直接验出口（备用隧道验证用）：DNS 与 TCP 都打该槽的
     验证标记（0x2→geotun0，0x3→geotun1），不走网关、不扰动主路由。
-    返回 ip-api 的 dict 或 None。v5.6：TCP 连接超时 12→8 秒（健康隧道通常 1-3 秒验完）。"""
+    返回 (ip-api 的 dict 或 None, 失败原因码或 None)。
+    v5.6：TCP 连接超时 12→8 秒（健康隧道通常 1-3 秒验完）。
+    v5.9：失败分阶段——exit_dns（DNS 不通）、exit_tcp（TCP/HTTP 不通）、
+    exit_timeout（8 秒内没拿到结果）。"""
     dns_query_a, = gc_common._bind("dns_query_a")
     mark = _dev_mark(dev)
     try:
         ip = dns_query_a("ip-api.com", server="1.1.1.1", timeout=4.0, mark=mark)
         if not ip:
             ip = dns_query_a("ip-api.com", server="8.8.8.8", timeout=4.0, mark=mark)
-        if not ip: return None
+    except Exception:
+        return (None, "exit_dns")
+    if not ip: return (None, "exit_dns")
+    stage = "exit_tcp"
+    try:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.settimeout(timeout)
         _set_egress(s, mark)
         s.connect((ip, 80))
@@ -594,18 +602,21 @@ def slot_exit_check(dev, timeout=8):
         buf = b""
         while b"\r\n\r\n" not in buf:
             chunk = s.recv(4096)
-            if not chunk: s.close(); return None
+            if not chunk: s.close(); return (None, "exit_tcp")
             buf += chunk
         body = buf.split(b"\r\n\r\n", 1)[1]
         while True:
             try:
                 r = json.loads(body.decode("utf-8", "replace"))
-                s.close(); return r
+                s.close(); return (r, None)
             except Exception:
                 chunk = s.recv(4096)
-                if not chunk: s.close(); return None
+                if not chunk: s.close(); return (None, "exit_tcp")
                 body += chunk
-    except Exception: return None
+    except socket.timeout:
+        return (None, "exit_timeout")
+    except Exception:
+        return (None, stage)
 
 
 # ---------------------------------------------------------------- exit measurement（实测速度 / 网页延时）
@@ -976,10 +987,10 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
             _st = get_state()
             _st["standby"] = {"dev": slot.dev, "ip": n["ip"], "cc": n["cc"], "status": "verifying"}
             set_state(_st)
-            info = TUNNEL.verify_slot(slot, cfg)
+            info, _why = TUNNEL.verify_slot(slot, cfg)
             if not info or info.get("status") != "success":
                 hist_update(node_key(n), False)
-                add_event("✗ %s 出口验证失败（备用隧道，未影响当前连接）" % n["ip"])
+                add_event("✗ %s 出口验证失败（%s，备用隧道，未影响当前连接）" % (n["ip"], WHY_TEXT.get(_why, "原因未知") if _why else "原因未知"))
                 TUNNEL.stop_slot(slot)
                 _st = get_state(); _st["standby"] = None; set_state(_st)
                 return False

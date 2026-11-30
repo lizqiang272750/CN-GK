@@ -14,6 +14,14 @@ state files) like test_verified_switch.py.
   W8  verify_round only verifies probe-passed nodes (not failed / unprobed)
   W9  current node (non-favorite) marked verified without building a tunnel
   W10 _health_tick runs verify_round even with no favorites (5-min round)
+  W11 verifying status written to standby during round, cleared after, last_verify recorded
+  W12 switch busy leaves standby untouched
+  W13 panel shows verifying node with progress + 验证中 badge
+  W14 stale verifying treated as idle, last_verify shown
+  W15 failed node evicted from nodes.json + recorded in dead.json
+  W16 fetch does not re-add dead IPs until the 48h block expires
+  W17 circuit breaker: all-fail round (>=3) records failures but evicts nothing
+  W18 successful verification does not evict
 """
 import importlib.util
 import json
@@ -32,6 +40,8 @@ gc = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gc)
 
 DATA = gc.DATA
+
+import gc_nodes  # 真实 fetch_nodes / dead.json 测试用（gatecore 已把它载入 sys.modules）
 
 
 def node(ip, cc, country, proto="udp", port=1194, tls=False, residential=True,
@@ -84,6 +94,8 @@ class FakeSlot:
         self.dev = dev
         self.up = False
         self.node = None
+        # v5.9：假槽也有日志名，_build_why 读日志关键字用（W19 写假日志）。
+        self.log_name = "openvpn.log" if dev == "geotun0" else "openvpn2.log"
 
 
 class FakeDualTunnel:
@@ -98,7 +110,9 @@ class FakeDualTunnel:
         self.ok_ips = set()
         self.exit_ok_ips = set()
         self.dev_fail_ips = set()
+        self.exit_why = {}  # v5.9：ip → 验出口失败原因码（默认 exit_tcp）
         self.log = []
+        self.standby_seen = []  # v5.8：每次验出口时快照 state['standby']，验 W11 用
 
     @property
     def is_dual(self):
@@ -145,10 +159,13 @@ class FakeDualTunnel:
 
     def verify_slot(self, slot, cfg):
         self.log.append(("verify", slot.dev, slot.node["ip"] if slot.node else None))
+        try: self.standby_seen.append(dict(gc.get_state().get("standby") or {}))
+        except Exception: pass
         if slot.node and slot.node["ip"] in self.exit_ok_ips:
-            return {"status": "success", "query": slot.node["ip"],
-                    "countryCode": "US", "country": "United States", "isp": "Test ISP"}
-        return None
+            return ({"status": "success", "query": slot.node["ip"],
+                    "countryCode": "US", "country": "United States", "isp": "Test ISP"}, None)
+        _why = self.exit_why.get(slot.node["ip"], "exit_tcp") if slot.node else "exit_tcp"
+        return (None, _why)
 
 
 class FakeTunnel:
@@ -448,6 +465,269 @@ results.append(check("W10 health tick verifies probe-passed node with no favorit
                      vs.get("verified") is True, str(vs)))
 results.append(check("W10 health tick records last_verify",
                      _ctx.get("last_verify", 0) > 0, str(_ctx)))
+
+# ---------------- W11: verifying status written to standby during round ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+e.state["favorites"] = ["198.51.100.10"]
+_probe_ok("203.0.113.21", "203.0.113.22")
+e.tun.ok_ips = {"198.51.100.10", "203.0.113.21", "203.0.113.22"}
+e.tun.exit_ok_ips = {"198.51.100.10", "203.0.113.21", "203.0.113.22"}
+n = gc.verify_round({})
+seen = e.tun.standby_seen
+results.append(check("W11 standby shows verifying with ip/done/total during round",
+                     n == 3 and len(seen) == 3
+                     and [s.get("ip") for s in seen] == ["198.51.100.10", "203.0.113.21", "203.0.113.22"]
+                     and all(s.get("status") == "正在验证" for s in seen)
+                     and seen[0].get("done") == 1 and seen[0].get("total") == 3
+                     and seen[2].get("done") == 3 and seen[2].get("total") == 3,
+                     str(seen)))
+results.append(check("W11 standby cleared after round",
+                     e.state.get("standby") is None, str(e.state.get("standby"))))
+results.append(check("W11 last_verify recorded for last node",
+                     e.state.get("last_verify", {}).get("ip") == "203.0.113.22"
+                     and e.state.get("last_verify", {}).get("ok") is True,
+                     str(e.state.get("last_verify"))))
+
+# ---------------- W12: switch busy leaves standby untouched ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+e.state["standby"] = {"dev": "geotun1", "ip": "203.0.113.99", "cc": "US", "status": "verifying"}
+_probe_ok("203.0.113.21")
+e.tun.ok_ips = {"203.0.113.21"}
+e.tun.exit_ok_ips = {"203.0.113.21"}
+gc.switch_busy = lambda: True
+n = gc.verify_round({})
+results.append(check("W12 switch busy: round skipped and standby untouched",
+                     n == 0 and e.state.get("standby", {}).get("ip") == "203.0.113.99",
+                     str((n, e.state.get("standby")))))
+
+# ---------------- W13: panel shows verifying state ----------------
+st = {"mode": "manual", "cc": "", "current": {"ip": "138.64.209.183", "cc": "JP", "country": "Japan",
+      "port": 1194, "proto": "udp", "since": "2026-11-30 14:00:00", "dev": "geotun0",
+      "exit": {"ip": "138.64.209.183", "cc": "JP", "country": "Japan", "isp": "Test", "checked": "14:00:00"}},
+      "dual": {"available": True, "active_dev": "geotun0", "standby_dev": "geotun1"},
+      "standby": {"dev": "geotun1", "ip": "203.0.113.21", "cc": "US", "status": "正在验证",
+                  "since": time.time(), "done": 2, "total": 5},
+      "last_verify": {"ip": "203.0.113.22", "ok": True, "t": "14:30:00"},
+      "favorites": [], "fav_status": {}, "verify_status": {},
+      "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
+_probe_ok("203.0.113.21", "203.0.113.22", "203.0.113.23")
+_html = render_panel(st, pool=[US1, US2, US3], path="/x/?meas=0")
+results.append(check("W13 standby card shows verifying node with progress",
+                     "正在验证 203.0.113.21" in _html and "第 2/5 个" in _html))
+results.append(check("W13 verifying row shows 验证中 badge",
+                     "badge verifying'>验证中" in _html))
+
+# ---------------- W14: stale verifying treated as idle, last_verify shown ----------------
+st2 = dict(st)
+st2["standby"] = {"dev": "geotun1", "ip": "203.0.113.21", "cc": "US", "status": "正在验证",
+                  "since": time.time() - 300, "done": 2, "total": 5}
+_html2 = render_panel(st2, pool=[US1, US2, US3], path="/x/?meas=0")
+results.append(check("W14 stale verifying ignored (shows idle, not verifying)",
+                     "正在验证 203.0.113.21" not in _html2 and "空闲" in _html2))
+results.append(check("W14 idle standby shows last verification",
+                     "上次验证 203.0.113.22 通过 14:30:00" in _html2))
+
+# ---------------- W15: failed node is evicted from the pool ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+write_json("nodes.json", [dict(n) for n in POOL])
+_probe_ok("203.0.113.21", "203.0.113.22")
+e.tun.ok_ips = set()  # 建隧道就失败
+e.tun.exit_ok_ips = set()
+n = gc.verify_round({})
+_pool = json.load(open(os.path.join(DATA, "nodes.json"), encoding="utf-8"))
+_dead = json.load(open(os.path.join(DATA, "dead.json"), encoding="utf-8"))
+results.append(check("W15 failed nodes evicted from nodes.json",
+                     n == 2 and {x["ip"] for x in _pool} == {"138.64.209.183", "198.51.100.10", "203.0.113.23"},
+                     str([x["ip"] for x in _pool])))
+results.append(check("W15 failed nodes recorded in dead.json",
+                     {"203.0.113.21", "203.0.113.22"} <= set(_dead)
+                     and _dead["203.0.113.21"].get("reason") == "verify_failed",
+                     str(_dead)))
+
+# ---------------- W16: fetch does not re-add dead IPs until the block expires ----------------
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {"203.0.113.21": {"t": time.time(), "reason": "verify_failed"}})
+_fresh = [{"host": "203.0.113.21", "ip": "203.0.113.21", "hostname": "203.0.113.21",
+           "operator": "", "score": 500, "ping": 50, "speed": 5000000, "cc": "US",
+           "country": "United States", "sessions": 3, "uptime": 100, "cfg": "AAAA"},
+          {"host": "203.0.113.99", "ip": "203.0.113.99", "hostname": "203.0.113.99",
+           "operator": "", "score": 500, "ping": 50, "speed": 5000000, "cc": "US",
+           "country": "United States", "sessions": 3, "uptime": 100, "cfg": "AAAA"}]
+_old_fetch_one = gc_nodes._fetch_one
+gc_nodes._fetch_one = lambda url: list(_fresh)
+try:
+    _pool = gc_nodes.fetch_nodes(force=True)
+finally:
+    gc_nodes._fetch_one = _old_fetch_one
+results.append(check("W16 fetch skips dead IP but adds a new one",
+                     "203.0.113.21" not in {x["ip"] for x in _pool}
+                     and "203.0.113.99" in {x["ip"] for x in _pool},
+                     str([x["ip"] for x in _pool])))
+write_json("dead.json", {"203.0.113.21": {"t": time.time() - 200000, "reason": "verify_failed"}})
+gc_nodes._fetch_one = lambda url: list(_fresh)
+try:
+    _pool = gc_nodes.fetch_nodes(force=True)
+finally:
+    gc_nodes._fetch_one = _old_fetch_one
+results.append(check("W16 dead IP returns after the 48h block expires",
+                     "203.0.113.21" in {x["ip"] for x in _pool},
+                     str([x["ip"] for x in _pool])))
+
+# ---------------- W17: circuit breaker — all fail in a round, no eviction ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
+_probe_ok("203.0.113.21", "203.0.113.22", "203.0.113.23")
+e.tun.ok_ips = set()
+e.tun.exit_ok_ips = set()
+n = gc.verify_round({})
+_pool = json.load(open(os.path.join(DATA, "nodes.json"), encoding="utf-8"))
+_dead = json.load(open(os.path.join(DATA, "dead.json"), encoding="utf-8"))
+results.append(check("W17 all-fail round still records failures",
+                     n == 3 and all((e.state.get("verify_status", {}).get(ip) or {}).get("verified") is False
+                                    for ip in ("203.0.113.21", "203.0.113.22", "203.0.113.23")),
+                     str(e.state.get("verify_status"))))
+results.append(check("W17 all-fail round does not evict (breaker)",
+                     {x["ip"] for x in _pool} == {"138.64.209.183", "198.51.100.10", "203.0.113.21", "203.0.113.22", "203.0.113.23"}
+                     and not _dead,
+                     str(([x["ip"] for x in _pool], _dead))))
+
+# ---------------- W18: successful verification does not evict ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
+_probe_ok("203.0.113.21")
+e.tun.ok_ips = {"203.0.113.21"}
+e.tun.exit_ok_ips = {"203.0.113.21"}
+n = gc.verify_round({})
+_pool = json.load(open(os.path.join(DATA, "nodes.json"), encoding="utf-8"))
+_dead = json.load(open(os.path.join(DATA, "dead.json"), encoding="utf-8"))
+results.append(check("W18 successful node stays in the pool",
+                     n == 1 and "203.0.113.21" in {x["ip"] for x in _pool} and not _dead,
+                     str(([x["ip"] for x in _pool], _dead))))
+
+# ---------------- W19: build failure with AUTH_FAILED log → node_auth, evicted ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
+_probe_ok("203.0.113.21")
+e.tun.ok_ips = set()
+_log = os.path.join(DATA, "openvpn2.log")
+open(_log, "w", encoding="utf-8").write(
+    "2026-11-30 15:00:00 TLS Error: TLS key negotiation failed\n"
+    "2026-11-30 15:00:01 AUTH_FAILED\n")
+try:
+    n = gc.verify_round({})
+finally:
+    try: os.remove(_log)
+    except Exception: pass
+_vs = e.state["verify_status"].get("203.0.113.21", {})
+_pool = json.load(open(os.path.join(DATA, "nodes.json"), encoding="utf-8"))
+_dead = json.load(open(os.path.join(DATA, "dead.json"), encoding="utf-8"))
+results.append(check("W19 AUTH_FAILED log classified as node_auth",
+                     _vs.get("why") == "node_auth" and _vs.get("why_text") == "认证失败", str(_vs)))
+results.append(check("W19 permanent auth failure is evicted",
+                     "203.0.113.21" not in {x["ip"] for x in _pool} and "203.0.113.21" in _dead,
+                     str(([x["ip"] for x in _pool], _dead))))
+
+# ---------------- W20: local dev failure → local_dev, not evicted, fails not counted ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
+_probe_ok("203.0.113.21")
+e.tun.dev_fail_ips = {"203.0.113.21"}
+n = gc.verify_round({})
+_vs = e.state["verify_status"].get("203.0.113.21", {})
+_pool = json.load(open(os.path.join(DATA, "nodes.json"), encoding="utf-8"))
+_dead = json.load(open(os.path.join(DATA, "dead.json"), encoding="utf-8"))
+results.append(check("W20 dev failure classified as local_dev",
+                     _vs.get("why") == "local_dev" and _vs.get("why_text") == "本机 tun 失败", str(_vs)))
+results.append(check("W20 local failure does not count toward consecutive fails",
+                     _vs.get("fails") == 0, str(_vs)))
+results.append(check("W20 local failure is not evicted",
+                     "203.0.113.21" in {x["ip"] for x in _pool} and not _dead,
+                     str(([x["ip"] for x in _pool], _dead))))
+
+# ---------------- W21: exit DNS failure → exit_dns, fails counted ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
+_probe_ok("203.0.113.21")
+e.tun.ok_ips = {"203.0.113.21"}
+e.tun.exit_ok_ips = set()
+e.tun.exit_why = {"203.0.113.21": "exit_dns"}
+n = gc.verify_round({})
+_vs = e.state["verify_status"].get("203.0.113.21", {})
+results.append(check("W21 exit DNS failure classified as exit_dns",
+                     _vs.get("why") == "exit_dns" and _vs.get("why_text") == "出口 DNS 不通", str(_vs)))
+results.append(check("W21 node-side failure counts toward consecutive fails",
+                     _vs.get("fails") == 1, str(_vs)))
+
+# ---------------- W22: exit failure while current node is unhealthy → exit_service, not evicted ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+e.state["fail_count"] = 2
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
+_probe_ok("203.0.113.21")
+e.tun.ok_ips = {"203.0.113.21"}
+e.tun.exit_ok_ips = set()
+e.tun.exit_why = {"203.0.113.21": "exit_tcp"}
+n = gc.verify_round({})
+_vs = e.state["verify_status"].get("203.0.113.21", {})
+_pool = json.load(open(os.path.join(DATA, "nodes.json"), encoding="utf-8"))
+_dead = json.load(open(os.path.join(DATA, "dead.json"), encoding="utf-8"))
+results.append(check("W22 exit failure reclassified as exit_service when current node also fails",
+                     _vs.get("why") == "exit_service" and _vs.get("why_text") == "验出口服务故障", str(_vs)))
+results.append(check("W22 service failure is not evicted and does not count fails",
+                     "203.0.113.21" in {x["ip"] for x in _pool} and not _dead and _vs.get("fails") == 0,
+                     str(([x["ip"] for x in _pool], _dead, _vs))))
+
+# ---------------- W23: panel shows the failure cause (table + queue) ----------------
+st = {"mode": "manual", "cc": "", "current": None, "favorites": ["203.0.113.22"],
+      "fav_status": {"203.0.113.22": {"ok": True, "ms": 42, "inpool": True, "t": "12:00:00"}},
+      "verify_status": {
+          "203.0.113.22": {"verified": False, "vt": time.time(), "vms": 100, "vexit": None,
+                           "why": "node_noresponse", "why_text": "节点无响应", "fails": 1, "last_ok": None},
+      },
+      "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
+_probe_ok("203.0.113.21", "203.0.113.22", "203.0.113.23")
+_html = render_panel(st, pool=[US1, US2, US3], path="/x/?meas=0")
+results.append(check("W23 table shows failure cause next to the badge",
+                     "badge bad'>隧道验证失败</span> <span class=mut>· 节点无响应</span>" in _html,
+                     _html[_html.find("隧道验证失败") - 60:_html.find("隧道验证失败") + 120]))
+results.append(check("W23 queue shows failure cause for the failed favorite",
+                     "隧道验证失败" in _html[_html.find("冷备队列"):] and "节点无响应" in _html[_html.find("冷备队列"):],
+                     _html[_html.find("冷备队列"):][:1500]))
+
+# ---------------- W24: mixed round — local failure skipped, node failure evicted ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
+_probe_ok("203.0.113.21", "203.0.113.22")
+e.tun.dev_fail_ips = {"203.0.113.21"}
+e.tun.ok_ips = set()
+n = gc.verify_round({})
+_pool = json.load(open(os.path.join(DATA, "nodes.json"), encoding="utf-8"))
+_dead = json.load(open(os.path.join(DATA, "dead.json"), encoding="utf-8"))
+results.append(check("W24 mixed round evicts only the node-side failure",
+                     "203.0.113.21" in {x["ip"] for x in _pool}
+                     and "203.0.113.22" not in {x["ip"] for x in _pool}
+                     and "203.0.113.22" in _dead and "203.0.113.21" not in _dead,
+                     str(([x["ip"] for x in _pool], _dead))))
+results.append(check("W24 mixed round records both causes",
+                     (e.state["verify_status"].get("203.0.113.21") or {}).get("why") == "local_dev"
+                     and (e.state["verify_status"].get("203.0.113.22") or {}).get("why") == "node_noresponse",
+                     str(e.state["verify_status"])))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

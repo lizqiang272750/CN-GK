@@ -508,6 +508,7 @@ class FakeDualTunnel:
         self.ok_ips = set()
         self.exit_ok_ips = set()
         self.dev_fail_ips = set()
+        self.exit_why = {}  # v5.9：ip → 验出口失败原因码（默认 exit_tcp）
         self.log = []
     @property
     def is_dual(self):
@@ -585,9 +586,10 @@ class FakeDualTunnel:
     def verify_slot(self, slot, cfg):
         self.log.append(("verify", slot.dev, slot.node["ip"] if slot.node else None))
         if slot.node and slot.node["ip"] in self.exit_ok_ips:
-            return {"status": "success", "query": slot.node["ip"],
-                    "countryCode": "JP", "country": "Japan", "isp": "Test ISP"}
-        return None
+            return ({"status": "success", "query": slot.node["ip"],
+                    "countryCode": "JP", "country": "Japan", "isp": "Test ISP"}, None)
+        _why = self.exit_why.get(slot.node["ip"], "exit_tcp") if slot.node else "exit_tcp"
+        return (None, _why)
     def flip_to(self, slot):
         self.log.append(("flip", slot.dev))
         if not self.is_dual or slot is None: return False

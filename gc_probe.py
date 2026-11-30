@@ -74,35 +74,104 @@ def fav_probe():
     st = get_state(); st["fav_status"] = status; set_state(st)
 
 
-def _verify_write(ip, verified, ms, exit_ip):
+# v5.9：失败原因码（写进 verify_status['why']，面板直接显示 why_text）。
+# 建隧道失败：start_idle 的 reason + 空闲槽 OpenVPN 日志关键字；
+# 验出口失败：slot_exit_check 的分段原因。
+WHY_TEXT = {
+    "node_noresponse": "节点无响应",
+    "node_refused": "连接被拒",
+    "node_auth": "认证失败",
+    "node_config": "配置无效",
+    "local_dev": "本机 tun 失败",
+    "local_resource": "本机资源不足",
+    "exit_dns": "出口 DNS 不通",
+    "exit_tcp": "出口 TCP 不通",
+    "exit_timeout": "出口太慢",
+    "exit_service": "验出口服务故障",
+}
+# 不是节点的错：不累计连续失败次数，不淘汰。
+LOCAL_WHYS = {"local_dev", "local_resource", "exit_service"}
+
+
+def _build_why(slot, reason):
+    """建隧道失败的原因码。reason 是 start_idle 的返回值（ok/node/dev/busy）。
+    'node' 时再读空闲槽 OpenVPN 日志关键字细分；读不到日志就归大类
+    node_noresponse（不知道的就说不知道，不硬编）。"""
+    if reason == "dev":
+        return "local_dev"
+    if reason == "busy":
+        return "local_dev"  # 空闲槽被占：本机调度问题，不是节点之过
+    try:
+        _log = p(slot.log_name) if slot is not None and getattr(slot, "log_name", None) else None
+        text = ""
+        if _log and os.path.exists(_log):
+            with open(_log, "rb") as f:
+                text = f.read().decode("utf-8", "replace")
+        low = text.lower()
+        if "auth_failed" in low:
+            return "node_auth"
+        if "tls error" in low and "certificate" in low:
+            return "node_auth"
+        if "options error" in low or "unrecognized option" in low:
+            return "node_config"
+        if "connection refused" in low or "connection reset" in low:
+            return "node_refused"
+        return "node_noresponse"
+    except Exception:
+        return "node_noresponse"
+
+
+def _verify_write(ip, verified, ms, exit_ip, why=None):
     """写通用验证记录 state['verify_status'][ip]（全部节点，不只收藏）：
-    {verified: bool, vt: 时间戳, vms: 毫秒, vexit: 出口 IP}。
-    面板主节点表据此标“✓ 已验证可切换”/“隧道验证失败”。失败也写，
-    过期前不重复验。"""
+    {verified: bool, vt: 时间戳, vms: 毫秒, vexit: 出口 IP, why: 原因码,
+    why_text: 中文原因, fails: 连续失败次数, last_ok: 上次成功时间}。
+    面板主节点表据此标“✓ 已验证可切换”/“隧道验证失败 · 原因”。失败也写，
+    过期前不重复验。v5.9：本机/服务类原因不是节点的错，不累计失败次数。"""
     get_state, set_state = gc_common._bind("get_state", "set_state")
     st = get_state()
     vs = st.get("verify_status", {})
-    vs[ip] = {"verified": bool(verified), "vt": time.time(), "vms": ms, "vexit": exit_ip}
+    prev = vs.get(ip) or {}
+    if verified:
+        _fails = 0; _last_ok = time.time()
+    elif why in LOCAL_WHYS:
+        _fails = prev.get("fails", 0) or 0; _last_ok = prev.get("last_ok")
+    else:
+        _fails = (prev.get("fails", 0) or 0) + 1; _last_ok = prev.get("last_ok")
+    vs[ip] = {"verified": bool(verified), "vt": time.time(), "vms": ms, "vexit": exit_ip,
+              "why": why, "why_text": WHY_TEXT.get(why, "原因未知") if why else None,
+              "fails": _fails, "last_ok": _last_ok}
     st["verify_status"] = vs
     set_state(st)
 
 
-def _fav_verify_write(ip, verified, ms, exit_ip):
+def _fav_verify_write(ip, verified, ms, exit_ip, why=None):
     """只更新 fav_status[ip] 里的验证字段，不动轻探字段（ok/ms/inpool/t）。
     v5.7：同时写一份到 verify_status（通用验证记录），冷备队列与主节点表
-    都以 verify_status 为准、fav_status 为兼容，两处对收藏节点永远一致。"""
+    都以 verify_status 为准、fav_status 为兼容，两处对收藏节点永远一致。
+    v5.9：附失败原因码 why（见 _verify_write）。"""
     get_state, set_state = gc_common._bind("get_state", "set_state")
     st = get_state()
     fs = st.get("fav_status", {})
     ent = dict(fs.get(ip) or {})
+    prev_fails = ent.get("fails", 0) or 0
     ent["verified"] = bool(verified)
     ent["vt"] = time.time()
     ent["vms"] = ms
     ent["vexit"] = exit_ip
+    ent["why"] = why
+    ent["why_text"] = WHY_TEXT.get(why, "原因未知") if why else None
+    if verified:
+        ent["fails"] = 0; ent["last_ok"] = ent["vt"]
+    elif why in LOCAL_WHYS:
+        ent["fails"] = prev_fails
+    else:
+        ent["fails"] = prev_fails + 1
     fs[ip] = ent
     st["fav_status"] = fs
     vs = st.get("verify_status", {})
-    vs[ip] = {"verified": bool(verified), "vt": ent["vt"], "vms": ms, "vexit": exit_ip}
+    vs[ip] = {"verified": bool(verified), "vt": ent["vt"], "vms": ms, "vexit": exit_ip,
+              "why": why, "why_text": ent["why_text"], "fails": ent["fails"],
+              "last_ok": ent.get("last_ok")}
     st["verify_status"] = vs
     set_state(st)
 
@@ -110,23 +179,32 @@ def _fav_verify_write(ip, verified, ms, exit_ip):
 def _verify_tunnel(ip, n, cfg):
     """在空闲槽上对单个节点做真实隧道验证（verify_round 的公共原语）。
     调用方须已确认：双隧道可用、有活动隧道、无切换进行、已拿到 TUNNEL.lock
-    （非阻塞）。返回 (verified, ms, exit_ip)：建隧道失败或验出口不过都记
-    verified=False，不抛异常；验完必停该槽（finally），绝不留 OpenVPN 进程。"""
-    TUNNEL, = gc_common._bind("TUNNEL")
+    （非阻塞）。返回 (verified, ms, exit_ip, why)：建隧道失败或验出口不过都记
+    verified=False，不抛异常；why 是失败原因码（成功时 None）；验完必停该槽
+    （finally），绝不留 OpenVPN 进程。
+    v5.9：建隧道失败看 start_idle 的 reason + 空闲槽 OpenVPN 日志关键字
+    （_build_why）；验出口失败看 slot_exit_check 的分段原因；当前节点健康
+    检查也在失败时，出口类失败改判为 exit_service（验出口服务故障，非节点之过）。"""
+    TUNNEL, get_state = gc_common._bind("TUNNEL", "get_state")
     t0 = time.time()
     slot, ok, reason = TUNNEL.start_idle(n)
     if not ok:
         try: TUNNEL.stop_slot(slot)
         except Exception: pass
-        return (False, None, None)
+        return (False, None, None, _build_why(slot, reason))
     try:
-        info = TUNNEL.verify_slot(slot, cfg)
+        info, why = TUNNEL.verify_slot(slot, cfg)
         ms = round((time.time() - t0) * 1000)
         if info and info.get("status") == "success":
-            return (True, ms, info.get("query"))
-        return (False, ms, None)
+            return (True, ms, info.get("query"), None)
+        if why in ("exit_dns", "exit_tcp", "exit_timeout"):
+            try:
+                if (get_state() or {}).get("fail_count", 0) > 0:
+                    why = "exit_service"
+            except Exception: pass
+        return (False, ms, None, why or "exit_tcp")
     except Exception:
-        return (False, None, None)
+        return (False, None, None, "exit_tcp")
     finally:
         try: TUNNEL.stop_slot(slot)
         except Exception: pass
@@ -176,14 +254,14 @@ def fav_verify(cfg=None):
         t0 = time.time()
         slot, ok, reason = TUNNEL.start_idle(n)
         if not ok:
-            _fav_verify_write(target_ip, False, None, None)
+            _fav_verify_write(target_ip, False, None, None, _build_why(slot, reason))
             return
-        info = TUNNEL.verify_slot(slot, cfg)
+        info, why = TUNNEL.verify_slot(slot, cfg)
         ms = round((time.time() - t0) * 1000)
         if info and info.get("status") == "success":
             _fav_verify_write(target_ip, True, ms, info.get("query"))
         else:
-            _fav_verify_write(target_ip, False, ms, None)
+            _fav_verify_write(target_ip, False, ms, None, why or "exit_tcp")
     except Exception:
         try: _fav_verify_write(target_ip, False, None, None)
         except Exception: pass
@@ -209,9 +287,13 @@ def verify_round(cfg=None, limit=None):
     VERIFY_ROUND_BUDGET_SEC（120 秒）兜底，超时即停。失败也记下来（隧道建
     不起来或验出口不过），按同一 TTL 算，过期前不重复验，不会反复撞死节点。
     返回本轮实际验证的节点数（当前节点快捷标记也算 1 个，不建隧道所以不耗资源）。
+    v5.8：验证中把 {status:'正在验证', ip, done, total, since} 写进 state['standby']
+    （面板备用隧道卡片与节点行据此显示），验完清掉；每验完一个记 state['last_verify']。
+    v5.8（续）：验证不通过的节点直接出池（nodes.json 移除 + dead.json 记 48 小时，
+    期间抓取不再加回），当前节点永不淘汰；一轮里 >=3 个全失败时熔断，整轮不淘汰。
     fav_verify 仍保留（测试用），生产路径已由本函数覆盖（收藏在每轮里先验）。"""
-    TUNNEL, get_state, set_state, enrich, fetch_nodes, switch_busy = gc_common._bind(
-        "TUNNEL", "get_state", "set_state", "enrich", "fetch_nodes", "switch_busy")
+    TUNNEL, get_state, set_state, enrich, fetch_nodes, switch_busy, evict_node = gc_common._bind(
+        "TUNNEL", "get_state", "set_state", "enrich", "fetch_nodes", "switch_busy", "evict_node")
     if limit is None:
         limit = VERIFY_PER_ROUND
     if not getattr(TUNNEL, "is_dual", False): return 0
@@ -259,6 +341,44 @@ def verify_round(cfg=None, limit=None):
     if not targets: return 0
     t_start = time.time()
     done = 0
+    total = min(len(targets), limit)
+    attempted = 0  # 实际建过隧道的个数（淘汰与熔断用）
+    failed = 0
+    failed_ips = []
+    _mine = {"ip": None}  # 本轮最后写入 standby 的 IP（清掉时只清自己写的）
+    def _mark_verifying(ip, cc):
+        # v5.8：验证中把真实状态写进 state['standby']，面板备用隧道卡片与节点行据此显示“正在验证”。
+        try:
+            _dev = "geotun1"
+            try:
+                _idle = TUNNEL.idle_slot()
+                if _idle is not None and getattr(_idle, "dev", None): _dev = _idle.dev
+            except Exception: pass
+            _st = get_state()
+            _st["standby"] = {"dev": _dev, "ip": ip, "cc": cc or "", "status": "正在验证",
+                              "since": time.time(), "done": done + 1, "total": total}
+            set_state(_st)
+            _mine["ip"] = ip
+        except Exception:
+            pass
+    def _clear_verifying():
+        # 只清自己写的那条：切换流程也用 standby（status 是英文 verifying），绝不能抢。
+        try:
+            _st = get_state()
+            _sb = _st.get("standby")
+            if isinstance(_sb, dict) and _sb.get("status") == "正在验证" and _sb.get("ip") == _mine["ip"]:
+                _st["standby"] = None
+                set_state(_st)
+        except Exception:
+            pass
+        _mine["ip"] = None
+    def _mark_last(ip, ok):
+        try:
+            _st = get_state()
+            _st["last_verify"] = {"ip": ip, "ok": bool(ok), "t": time.strftime("%H:%M:%S")}
+            set_state(_st)
+        except Exception:
+            pass
     for target_ip, n in targets:
         if done >= limit: break
         if time.time() - t_start > VERIFY_ROUND_BUDGET_SEC: break
@@ -275,15 +395,39 @@ def verify_round(cfg=None, limit=None):
             done += 1
             continue
         if not TUNNEL.lock.acquire(blocking=False): break  # 有切换在进行，停下本轮
+        _mark_verifying(target_ip, n.get("cc", ""))
         try:
-            verified, ms, exit_ip = _verify_tunnel(target_ip, n, cfg)
+            verified, ms, exit_ip, why = _verify_tunnel(target_ip, n, cfg)
         finally:
             TUNNEL.lock.release()
+        attempted += 1
+        if not verified:
+            failed += 1
+            if target_ip != cur_ip:
+                failed_ips.append((target_ip, why))
         if target_ip in favset:
-            _fav_verify_write(target_ip, verified, ms, exit_ip)
+            _fav_verify_write(target_ip, verified, ms, exit_ip, why)
         else:
-            _verify_write(target_ip, verified, ms, exit_ip)
+            _verify_write(target_ip, verified, ms, exit_ip, why)
+        _mark_last(target_ip, verified)
         done += 1
+    # v5.8：验证不通过的节点出池（数量不重要，必须是真实能连的）。熔断：一轮里
+    # >=3 个全失败，疑似本机/验出口服务问题，整轮不淘汰（只标失败），避免一次系统性故障清空池子。
+    # v5.9：本机/服务类原因（local_dev、local_resource、exit_service）不是节点的错，逐个跳过、不淘汰。
+    if failed_ips:
+        if attempted >= 3 and failed == attempted:
+            print("[verify] 本轮 %d 个全部验证失败，疑似本机/验出口服务问题，暂不淘汰" % attempted, flush=True)
+        else:
+            _evicted = []
+            for _fip, _why in failed_ips:
+                if _why in LOCAL_WHYS:
+                    continue
+                try:
+                    if evict_node(_fip): _evicted.append(_fip)
+                except Exception: pass
+            if _evicted:
+                print("[verify] 淘汰 %d 个验证不通过的节点：%s" % (len(_evicted), ",".join(_evicted)), flush=True)
+    _clear_verifying()
     return done
 
 
