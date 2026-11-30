@@ -5,7 +5,7 @@ import base64, csv, hashlib, io, ipaddress, json, math, os, random, re
 import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json
+from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json
 
 # ---------------------------------------------------------------- probing
 def probe_node(n, timeout=3.0):
@@ -260,6 +260,9 @@ def verify_round(cfg=None, limit=None):
     节点最先验（本国 30 分钟 TTL，队列要新鲜）；(b) 本国内点过赞的先验；
     (c) 再按评分从高到低验轮探通过的节点（他国 2 小时 TTL）。只在空闲槽上做，
     绝不动当前连接；切换进行时整轮跳过。
+    v5.18：已验证节点 10 分钟复验——verified 记录超过 600 秒就算过期重验，
+    复验排在点赞之后、原因之前；复验失败按现有规则写 verified=False，节点
+    出队列，直到下次验过才回来。
     速率（E2 安全）：每轮最多 VERIFY_PER_ROUND（8）个。单个验证约 10–20 秒
     （建隧道 15 秒上限 + 验出口 8 秒上限，基本是等网络，CPU 几乎空闲），
     一轮约 80–160 秒，每 3 分钟占约一半时间，且同一时刻最多 1 个
@@ -348,7 +351,12 @@ def verify_round(cfg=None, limit=None):
         if _e.get("verified") is False and _e.get("why") == "local_dev":
             return True
         _ttl = ttl
-        if _e.get("verified") is False and _e.get("why") in TRANSIENT_WHYS:
+        # v5.18：已验证节点 10 分钟复验——verified 记录超过 600 秒就算过期，
+        # 重新建隧道验一次；复验失败就按现有规则写 verified=False，节点出队列，
+        # 直到下次验过才回来。队列里只留 10 分钟内确认还通的节点。
+        if _e.get("verified") is True:
+            _ttl = min(ttl, VERIFY_RECHECK_SEC)
+        elif _e.get("verified") is False and _e.get("why") in TRANSIENT_WHYS:
             _ttl = min(ttl, TRANSIENT_TTL_SEC)
         return (now - _last_vt(ip)) >= _ttl
 
@@ -360,9 +368,18 @@ def verify_round(cfg=None, limit=None):
             return 1
         return 0
 
+    def _recheck(ip):
+        # v5.18：已验证超过 10 分钟的节点要复验——排前面，复验才跟得上，
+        # 队列里不留过期未复验的“已验证”。
+        _e = _last_entry(ip)
+        try:
+            return 1 if (_e.get("verified") is True and (now - _vt(_e)) >= VERIFY_RECHECK_SEC) else 0
+        except Exception:
+            return 0
+
     # v5.12：候选 = 所有轮探通过且过期的节点，按“本国先 → 点赞先 →
-    # 无原因/存疑先（v5.11）→ 评分高先”排序。本国 30 分钟 TTL（队列要新鲜），
-    # 他国 2 小时 TTL。
+    # 复验先（v5.18：已验证超 10 分钟）→ 无原因/存疑先（v5.11）→ 评分高先”排序。
+    # 本国 30 分钟 TTL（队列要新鲜），他国 2 小时 TTL；已验证的复验 TTL 是 10 分钟。
     # v5.14：只验选定的国家（state['cc']）。选定国一个可用节点都没有
     # （无过期候选，且没有新鲜的已验证节点）时，回落验他国：只验有可用节点
     # 的国家，按“可用节点多的优先、质量好的优先”排——国家按可达节点数多、
@@ -403,6 +420,7 @@ def verify_round(cfg=None, limit=None):
                 _fb.sort(key=lambda n: (-_cc_n.get((n.get("cc") or "").upper(), 0),
                                         -_cc_best.get((n.get("cc") or "").upper(), 0.0),
                                         0 if n["ip"] in likes else 1,
+                                        -_recheck(n["ip"]),
                                         -_no_why(n["ip"]),
                                         -float(n.get("rank", 0) or 0)))
                 cands = _fb
@@ -412,6 +430,7 @@ def verify_round(cfg=None, limit=None):
     if not _fallback_cc:
         cands.sort(key=lambda n: (0 if _in_cc(n) else 1,
                                   0 if n["ip"] in likes else 1,
+                                  -_recheck(n["ip"]),
                                   -_no_why(n["ip"]),
                                   -float(n.get("rank", 0) or 0)))
     targets = [(n["ip"], n) for n in cands]

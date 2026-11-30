@@ -519,9 +519,14 @@ def _api_state():
             if cur and _target and cur.get("ip") == _target:
                 _status = "success"
                 _msg = "已连接 %s（%s），切换成功" % (cur["ip"], cur.get("cc", ""))
-            elif _age > 15:
+            elif _age > 120:
+                # v5.18：后台线程最长约 100 秒（60 秒预算 + 一次在途试连 15+8 秒 +
+                # 轻探几秒），120 秒还没结束才是真卡死，之前只报“切换中（已用 N 秒）”。
+                # 15 秒就报“超时”是错的——握手慢的节点 14 秒才连上，横幅却提前判了死刑。
                 _status = "timeout"
-                _msg = "%s 15 秒内未接通，仍在后台尝试（超时将自动顺延到已验证节点）" % _target
+                _msg = "%s 120 秒内未接通，后台已停止尝试，请查看事件日志" % _target
+            else:
+                _msg = "%s（已用 %d 秒）" % (_msg, int(_age))
         _sw_out = {"status": _status, "msg": _msg, "t": _t}
     # 滚动条。
     if cur:
@@ -529,7 +534,7 @@ def _api_state():
             ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—")
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>GATECORE v5.17</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>GATECORE v5.18</b>" % (
         tun_s, _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -754,7 +759,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>G</div></div><div><h1>GATECORE</h1><div class=ver>家宽出口核心 · VPN GATE · v5.17</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>G</div></div><div><h1>GATECORE</h1><div class=ver>家宽出口核心 · VPN GATE · v5.18</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -911,7 +916,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>GATECORE v5.17</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>GATECORE v5.18</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -996,7 +1001,7 @@ class Panel(BaseHTTPRequestHandler):
             <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
             <div class=mut style='margin-bottom:10px' id=q-sum>%s</div>
             <div id=q-rows>%s</div>
-            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其余按评分排）；主国家没有已验证的时，回落他国已验证（该国已验证数多、质量好的优先）。智能自动 / 固定国家模式下，主节点断开时按此队列顺序顺延连接；全部不可用时回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证每 3 分钟一轮、每轮最多 8 个（只验选定国家，选定国空了才回落他国），已验证有效期 30 分钟（主国家）/ 2 小时（其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。</div></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
+            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其余按评分排）；主国家没有已验证的时，回落他国已验证（该国已验证数多、质量好的优先）。智能自动 / 固定国家模式下，主节点断开时按此队列顺序顺延连接；全部不可用时回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证每 3 分钟一轮、每轮最多 8 个（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。</div></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
         else:
             _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
@@ -1092,9 +1097,12 @@ class Panel(BaseHTTPRequestHandler):
                 if cur and _target and cur.get("ip") == _target:
                     _status = "success"
                     _msg = "已连接 %s（%s），切换成功" % (cur["ip"], cur.get("cc", ""))
-                elif _age > 15:
+                elif _age > 120:
+                    # v5.18：同 _api_state——120 秒才判超时，之前只报“切换中（已用 N 秒）”。
                     _status = "timeout"
-                    _msg = "%s 15 秒内未接通，仍在后台尝试（超时将自动顺延到已验证节点）" % _target
+                    _msg = "%s 120 秒内未接通，后台已停止尝试，请查看事件日志" % _target
+                else:
+                    _msg = "%s（已用 %d 秒）" % (_msg, int(_age))
             _cls = {"connecting": "sw-ing", "success": "sw-ok", "timeout": "sw-bad"}.get(_status, "sw-bad")
             _label = {"connecting": "切换中", "success": "切换成功", "failed": "切换失败", "refused": "未切换", "timeout": "切换超时"}.get(_status, "切换")
             _spin = "<div class=spin></div>" if _status == "connecting" else ""
