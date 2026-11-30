@@ -5,7 +5,7 @@ import base64, csv, hashlib, io, ipaddress, json, math, os, random, re
 import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gc_common
-from gc_common import API_URLS, POOL_MAX, POOL_TTL, DEAD_TTL_SEC, load_json, p, save_json
+from gc_common import API_URLS, POOL_MAX, POOL_TTL, DEAD_TTL_SEC, VERIFY_TTL_SEC, load_json, p, save_json
 
 # ---------------------------------------------------------------- node list
 def _fetch_one(url):
@@ -96,10 +96,15 @@ def fetch_nodes(force=False):
         raise RuntimeError("API 返回异常（全部源失败）")
     dead = get_dead()
     by_ip = {}
+    by_host = {}  # v5.10：主机名 → 池内节点（同一志愿者的稳定身份）
     for n in pool:
         if n.get("ip") in dead: continue  # v5.8：验证失败淘汰的，48 小时内不重新进池
         n.setdefault("first_seen", now); n.setdefault("last_seen", now)
         by_ip[n["ip"]] = n
+        _hn = (n.get("hostname") or "").strip()
+        if _hn and _hn not in by_host:
+            by_host[_hn] = n
+    ip_changes = []  # (old_ip, new_ip, hostname)：本轮同一主机名换了 IP
     for row in fresh:
         ip = row["ip"]
         if ip in dead: continue  # v5.8：验证失败淘汰的，48 小时内不重新进池
@@ -107,12 +112,46 @@ def fetch_nodes(force=False):
             keep = by_ip[ip]; fs = keep.get("first_seen", now)
             keep.update(row); keep["first_seen"] = fs; keep["last_seen"] = now
         else:
-            row["first_seen"] = now; row["last_seen"] = now
-            by_ip[ip] = row
+            _hn = (row.get("hostname") or "").strip()
+            _old = by_host.get(_hn) if _hn else None
+            if _old is not None and _old.get("ip") != ip:
+                # v5.10：同一主机名出现新 IP——志愿者换地址，不是死了+新节点。
+                # 原地更新 IP（保留 first_seen/历史/收藏），记一次 ip_changed。
+                _old_ip = _old.get("ip")
+                _fs = _old.get("first_seen", now)
+                _old.update(row); _old["first_seen"] = _fs; _old["last_seen"] = now
+                del by_ip[_old_ip]
+                by_ip[ip] = _old
+                by_host[_hn] = _old
+                ip_changes.append((_old_ip, ip, _hn))
+            else:
+                row["first_seen"] = now; row["last_seen"] = now
+                by_ip[ip] = row
+                if _hn and _hn not in by_host:
+                    by_host[_hn] = row
     merged = [n for n in by_ip.values() if now - n.get("last_seen", now) <= POOL_TTL]
     merged.sort(key=lambda n: -n.get("last_seen", now))
     merged = merged[:POOL_MAX]
     save_json(cache, merged)
+    # v5.10：IP 变更后，收藏跟过去新 IP（否则收藏指向的旧 IP 不在池中，队列显示“已下线”），
+    # 并记一条事件。state 不可用时（如独立脚本）只更新池子，不写收藏/事件。
+    if ip_changes:
+        try:
+            _get_state, _set_state, _add_event = gc_common._bind("get_state", "set_state", "add_event")
+            _st = _get_state()
+            _favs = list(_st.get("favorites", []) or [])
+            _changed_favs = False
+            for _old_ip, _new_ip, _hn in ip_changes:
+                if _old_ip in _favs:
+                    _favs = [_new_ip if x == _old_ip else x for x in _favs]
+                    _changed_favs = True
+            if _changed_favs:
+                _st["favorites"] = _favs
+                _set_state(_st)
+            for _old_ip, _new_ip, _hn in ip_changes:
+                _add_event("[IP变更] %s 换 IP：%s → %s" % (_hn, _old_ip, _new_ip))
+        except Exception:
+            pass
     return merged
 
 
@@ -134,7 +173,27 @@ def parse_remote(cfg_text):
     return host, port, proto, tls
 
 
-def node_key(n): return "%s|%s" % (n["ip"], n.get("port") or "")
+def node_key(n):
+    """v5.10：节点身份改为主机名+端口（同一志愿者的稳定身份），主机名缺失时回落到 IP+端口。
+    历史记录用新 key 写、旧 key 兼容读（见 hist_get），志愿者换 IP 后历史不丢。"""
+    _hn = (n.get("hostname") or "").strip()
+    if _hn:
+        return "%s|%s" % (_hn, n.get("port") or "")
+    return "%s|%s" % (n["ip"], n.get("port") or "")
+
+
+def hist_get(hist, n):
+    """历史记录兼容读：先按新 key（主机名|端口）找，找不到再按旧 key（IP|端口）找。
+    志愿者换 IP 后，旧 key 下的历史仍能读到，不丢。
+    key 经 _bind 取（入口打补丁的 node_key 可见），取不到时用本模块的 node_key。"""
+    try:
+        _nk, = gc_common._bind("node_key")
+    except Exception:
+        _nk = node_key
+    e = hist.get(_nk(n))
+    if e:
+        return e
+    return hist.get("%s|%s" % (n["ip"], n.get("port") or "")) or {}
 
 
 def enrich(nodes):
@@ -254,9 +313,10 @@ def hist_latency(key, ms):
     h[key] = e; save_json(p("history.json"), h)
 
 
-def rank_score(n, hist):
-    """可解释的排序分：API 评分/速度/延迟 + 历史成功率加权（越用越准）"""
-    node_key, = gc_common._bind("node_key")
+def rank_score(n, hist, vstat=None):
+    """可解释的排序分：API 评分/速度/延迟 + 历史成功率加权（越用越准）。
+    v5.10：历史用 hist_get 兼容读（主机名 key / 旧 IP key）；vstat 传入时，
+    出口太慢（exit_timeout，有效期内）的节点降 40 分、不优先，但不淘汰。"""
     s = math.log10(max(n["score"], 1)) * 100
     s += min(n["speed"] / 1e6, 300) / 3.0
     s -= n["ping"] * 0.5
@@ -264,19 +324,33 @@ def rank_score(n, hist):
         if n.get("residential") is True: s += 70
         elif n.get("residential") is False: s -= 50
     if str(n.get("proto", "")).startswith("udp"): s += 15  # UDP 节点免 TCP-over-TCP 闷死
-    e = hist.get(node_key(n))
+    e = hist_get(hist, n)
     if e:
         total = e["ok"] + e["fail"]
         if total: s += (e["ok"] / total) * 60 - (e["fail"] / total) * 30
         if e["ms"] is not None: s -= min(e["ms"], 3000) * 0.01
         if e.get("lat"): s += max(-20.0, min(20.0, (110.0 - e["lat"]) * 0.2))  # 经隧道实测时延：±20 封顶，只做同档微调
         if time.time() - e.get("last_ok", 0) > 86400 and e["ok"]: s -= 10
+    if vstat is not None:
+        _v = vstat.get(n["ip"]) or {}
+        try:
+            if (_v.get("verified") is False and _v.get("why") == "exit_timeout"
+                    and (time.time() - float(_v.get("vt", 0) or 0)) < VERIFY_TTL_SEC):
+                s -= 40
+        except Exception:
+            pass
     return round(s, 1)
 
 
 def rank(nodes, cc=None):
     get_history, = gc_common._bind("get_history")
     hist = get_history()
+    _vstat = None
+    try:
+        _get_state, = gc_common._bind("get_state")
+        _vstat = (_get_state() or {}).get("verify_status", {}) or {}
+    except Exception:
+        _vstat = None
     out = [n for n in nodes if (not cc or n["cc"] == cc)]
-    for n in out: n["rank"] = rank_score(n, hist)
+    for n in out: n["rank"] = rank_score(n, hist, _vstat)
     return sorted(out, key=lambda x: -x["rank"])

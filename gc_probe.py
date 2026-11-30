@@ -91,6 +91,12 @@ WHY_TEXT = {
 }
 # 不是节点的错：不累计连续失败次数，不淘汰。
 LOCAL_WHYS = {"local_dev", "local_resource", "exit_service"}
+# v5.10：按原因的处置分组（方案第 3 节）。
+TRANSIENT_WHYS = {"node_noresponse", "exit_dns", "exit_tcp"}  # 暂时不行：连续 2 次才淘汰，TTL 缩到 30 分钟
+PERMANENT_WHYS = {"node_auth", "node_config"}  # 永久不行：1 次直接淘汰
+EVICT_AFTER_2_WHYS = {"node_refused"} | TRANSIENT_WHYS  # 连续 2 次失败才淘汰
+NEVER_EVICT_WHYS = LOCAL_WHYS | {"exit_timeout"}  # 永不淘汰（本机/服务问题 + 出口太慢只降级）
+TRANSIENT_TTL_SEC = 1800  # 暂时失败重验 TTL（30 分钟）
 
 
 def _build_why(slot, reason):
@@ -291,6 +297,9 @@ def verify_round(cfg=None, limit=None):
     （面板备用隧道卡片与节点行据此显示），验完清掉；每验完一个记 state['last_verify']。
     v5.8（续）：验证不通过的节点直接出池（nodes.json 移除 + dead.json 记 48 小时，
     期间抓取不再加回），当前节点永不淘汰；一轮里 >=3 个全失败时熔断，整轮不淘汰。
+    v5.10：失败记录里没有原因（v5.9 之前的旧记录）视为过期，下一轮就重验补原因；
+    按原因淘汰（永久不行 1 次淘汰，暂时不行/连接被拒连续 2 次才淘汰，出口太慢与
+    本机/服务问题永不淘汰）；暂时失败 TTL 缩到 30 分钟，下一轮就重验。
     fav_verify 仍保留（测试用），生产路径已由本函数覆盖（收藏在每轮里先验）。"""
     TUNNEL, get_state, set_state, enrich, fetch_nodes, switch_busy, evict_node = gc_common._bind(
         "TUNNEL", "get_state", "set_state", "enrich", "fetch_nodes", "switch_busy", "evict_node")
@@ -320,9 +329,30 @@ def verify_round(cfg=None, limit=None):
         # 两处记录取较新的一条（收藏会同时写 fav_status 与 verify_status）。
         return max(_vt(vstat.get(ip)), _vt(fstat.get(ip)))
 
+    def _last_entry(ip):
+        # 两处记录取较新的一条（收藏会同时写 fav_status 与 verify_status）。
+        best = None; best_vt = -1
+        for _store in (vstat, fstat):
+            v = _store.get(ip) or {}
+            try: _vt = float(v.get("vt", 0) or 0)
+            except Exception: _vt = 0
+            if _vt > best_vt:
+                best_vt = _vt; best = v
+        return best or {}
+
     def _stale(ip, ttl):
         # 只看时间，不看 verified 真假：通过与失败都按 TTL 算，过期前不重复验。
-        return (now - _last_vt(ip)) >= ttl
+        # v5.10：失败记录里没有原因（v5.9 之前的旧记录）视为过期，下一轮就重验补原因，
+        # 否则用户在面板上永远看不到这些节点的失败原因。
+        # v5.10（按原因 TTL）：暂时失败（节点无响应/出口 DNS/TCP 不通）TTL 缩到 30 分钟，
+        # 下一轮就重验；其余原因按正常 TTL。
+        _e = _last_entry(ip)
+        if _e.get("verified") is False and not _e.get("why"):
+            return True
+        _ttl = ttl
+        if _e.get("verified") is False and _e.get("why") in TRANSIENT_WHYS:
+            _ttl = min(ttl, TRANSIENT_TTL_SEC)
+        return (now - _last_vt(ip)) >= _ttl
 
     # (a) 收藏：最久未验证的先（30 分钟 TTL）。
     fav_cands = [ip for ip in favs if _stale(ip, FAV_VERIFY_TTL_SEC)]
@@ -414,17 +444,29 @@ def verify_round(cfg=None, limit=None):
     # v5.8：验证不通过的节点出池（数量不重要，必须是真实能连的）。熔断：一轮里
     # >=3 个全失败，疑似本机/验出口服务问题，整轮不淘汰（只标失败），避免一次系统性故障清空池子。
     # v5.9：本机/服务类原因（local_dev、local_resource、exit_service）不是节点的错，逐个跳过、不淘汰。
+    # v5.10（按原因淘汰）：永久不行（认证失败/配置无效）1 次直接淘汰；连接被拒与暂时不行
+    # （节点无响应/出口 DNS/TCP 不通）连续失败 2 次才淘汰；出口太慢只降级、不淘汰。
     if failed_ips:
         if attempted >= 3 and failed == attempted:
             print("[verify] 本轮 %d 个全部验证失败，疑似本机/验出口服务问题，暂不淘汰" % attempted, flush=True)
         else:
             _evicted = []
+            _st2 = get_state()
+            _vs = _st2.get("verify_status", {}) or {}
             for _fip, _why in failed_ips:
-                if _why in LOCAL_WHYS:
+                if _why in NEVER_EVICT_WHYS:
                     continue
-                try:
-                    if evict_node(_fip): _evicted.append(_fip)
-                except Exception: pass
+                if _why in PERMANENT_WHYS:
+                    _evict = True
+                elif _why in EVICT_AFTER_2_WHYS:
+                    _fails = ((_vs.get(_fip) or {}).get("fails", 0) or 0)
+                    _evict = _fails >= 2
+                else:
+                    _evict = True  # 未知原因：按旧行为淘汰（宁可错杀，不留坏节点）
+                if _evict:
+                    try:
+                        if evict_node(_fip): _evicted.append(_fip)
+                    except Exception: pass
             if _evicted:
                 print("[verify] 淘汰 %d 个验证不通过的节点：%s" % (len(_evicted), ",".join(_evicted)), flush=True)
     _clear_verifying()

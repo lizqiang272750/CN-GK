@@ -22,6 +22,18 @@ state files) like test_verified_switch.py.
   W16 fetch does not re-add dead IPs until the 48h block expires
   W17 circuit breaker: all-fail round (>=3) records failures but evicts nothing
   W18 successful verification does not evict
+  W25 v5.10: old failure record without why is re-verified next round (migration fix)
+  W26 v5.10: transient failure re-verified at 30-min TTL, not 2h
+  W27 v5.10: transient failure evicted only on 2nd consecutive failure
+  W28 v5.10: permanent config failure evicted on 1st failure
+  W29 v5.10: exit_timeout never evicted; rank downgrades slow nodes
+  W30 v5.10: disconnect drop_ip_changed → follow the new IP
+  W31 v5.10: disconnect drop_node (probe fails, no new IP), manual waits
+  W32 v5.10: disconnect drop_idle (Inactivity timeout in log)
+  W33 v5.10: same hostname new IP updates pool in place, favorite follows, event recorded
+  W34 v5.10: node_key hostname-based; history compat read (old IP key)
+  W35 v5.10: panel shows last disconnect on the current card
+  W36 v5.10: panel pool stats grouped by cause
 """
 import importlib.util
 import json
@@ -166,6 +178,22 @@ class FakeDualTunnel:
                     "countryCode": "US", "country": "United States", "isp": "Test ISP"}, None)
         _why = self.exit_why.get(slot.node["ip"], "exit_tcp") if slot.node else "exit_tcp"
         return (None, _why)
+
+    def flip_to(self, slot):
+        # v5.10：connect_node 先连后断用。照 test_verified_switch.py 的同名桩。
+        self.log.append(("flip", slot.dev))
+        if not self.is_dual or slot is None:
+            return False
+        old = self.active
+        if old is slot:
+            return True
+        self.router.setup()
+        self.active = slot
+        if old is not None:
+            self.log.append(("stop_slot", old.dev))
+            old.up = False
+            old.node = None
+        return True
 
 
 class FakeTunnel:
@@ -382,11 +410,12 @@ e.set_current(JP)
 _probe_ok("203.0.113.21", "203.0.113.22", "203.0.113.23", "198.51.100.10")
 # US1 fresh OK, US2 stale OK, US3 fresh failure, US_FAV stale failure.
 # (US_FAV is a non-favorite here: favorites list is empty, so 2h TTL applies.)
+# v5.10：失败记录带 why（v5.9+ 的正常记录），否则会被当成 v5.9 前的旧记录重验（见 W25）。
 e.state["verify_status"] = {
     "203.0.113.21": {"verified": True, "vt": now, "vms": 120, "vexit": "203.0.113.21"},
     "203.0.113.22": {"verified": True, "vt": now - 8000, "vms": 120, "vexit": "203.0.113.22"},
-    "203.0.113.23": {"verified": False, "vt": now, "vms": None, "vexit": None},
-    "198.51.100.10": {"verified": False, "vt": now - 8000, "vms": None, "vexit": None},
+    "203.0.113.23": {"verified": False, "vt": now, "vms": None, "vexit": None, "why": "node_noresponse", "why_text": "节点无响应", "fails": 1, "last_ok": None},
+    "198.51.100.10": {"verified": False, "vt": now - 8000, "vms": None, "vexit": None, "why": "node_noresponse", "why_text": "节点无响应", "fails": 1, "last_ok": None},
 }
 e.tun.ok_ips = {"203.0.113.21", "203.0.113.22", "203.0.113.23", "198.51.100.10"}
 e.tun.exit_ok_ips = {"203.0.113.21", "203.0.113.22", "203.0.113.23", "198.51.100.10"}
@@ -530,13 +559,21 @@ results.append(check("W14 idle standby shows last verification",
                      "上次验证 203.0.113.22 通过 14:30:00" in _html2))
 
 # ---------------- W15: failed node is evicted from the pool ----------------
+# v5.10：暂时失败（节点无响应）第 1 次不淘汰，所以这里用永久失败（认证失败）测淘汰机制。
 e = Env(dual=True); e.install()
 e.set_current(JP)
 write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
 _probe_ok("203.0.113.21", "203.0.113.22")
 e.tun.ok_ips = set()  # 建隧道就失败
 e.tun.exit_ok_ips = set()
-n = gc.verify_round({})
+_log = os.path.join(DATA, "openvpn2.log")
+open(_log, "w", encoding="utf-8").write("2026-11-30 15:00:01 AUTH_FAILED\n")
+try:
+    n = gc.verify_round({})
+finally:
+    try: os.remove(_log)
+    except Exception: pass
 _pool = json.load(open(os.path.join(DATA, "nodes.json"), encoding="utf-8"))
 _dead = json.load(open(os.path.join(DATA, "dead.json"), encoding="utf-8"))
 results.append(check("W15 failed nodes evicted from nodes.json",
@@ -709,11 +746,13 @@ results.append(check("W23 queue shows failure cause for the failed favorite",
                      _html[_html.find("冷备队列"):][:1500]))
 
 # ---------------- W24: mixed round — local failure skipped, node failure evicted ----------------
+# v5.10：节点侧暂时失败连续 2 次才淘汰，所以给 US2 预置 1 次失败，本轮是第 2 次。
 e = Env(dual=True); e.install()
 e.set_current(JP)
 write_json("nodes.json", [dict(n) for n in POOL])
 write_json("dead.json", {})
 _probe_ok("203.0.113.21", "203.0.113.22")
+e.state["verify_status"] = {"203.0.113.22": {"verified": False, "vt": time.time() - 2000, "vms": None, "vexit": None, "why": "node_noresponse", "why_text": "节点无响应", "fails": 1, "last_ok": None}}
 e.tun.dev_fail_ips = {"203.0.113.21"}
 e.tun.ok_ips = set()
 n = gc.verify_round({})
@@ -728,6 +767,246 @@ results.append(check("W24 mixed round records both causes",
                      (e.state["verify_status"].get("203.0.113.21") or {}).get("why") == "local_dev"
                      and (e.state["verify_status"].get("203.0.113.22") or {}).get("why") == "node_noresponse",
                      str(e.state["verify_status"])))
+
+# ---------------- W25: v5.10 — old failure record without why is re-verified next round ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
+_probe_ok("203.0.113.21")
+# v5.9 之前的旧记录：失败过、时间在 TTL 内、但没有 why 字段。
+e.state["verify_status"] = {"203.0.113.21": {"verified": False, "vt": time.time() - 100, "vms": None, "vexit": None}}
+e.tun.ok_ips = set()
+n = gc.verify_round({})
+_vs = e.state["verify_status"].get("203.0.113.21", {})
+results.append(check("W25 old failure without why is re-verified and gets a cause",
+                     _vs.get("why") == "node_noresponse" and _vs.get("why_text") == "节点无响应", str(_vs)))
+
+# ---------------- W26: v5.10 — transient failure re-verified at 30-min TTL, not 2h ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
+_probe_ok("203.0.113.21", "203.0.113.22")
+# US1：暂时失败 33 分钟前（超 30 分钟 TTL）→ 该重验；US2：暂时失败 16 分钟前（TTL 内）→ 不重验。
+_now = time.time()
+e.state["verify_status"] = {
+    "203.0.113.21": {"verified": False, "vt": _now - 2000, "vms": None, "vexit": None, "why": "node_noresponse", "why_text": "节点无响应", "fails": 1, "last_ok": None},
+    "203.0.113.22": {"verified": False, "vt": _now - 1000, "vms": None, "vexit": None, "why": "node_noresponse", "why_text": "节点无响应", "fails": 1, "last_ok": None},
+}
+e.tun.ok_ips = set()
+n = gc.verify_round({})
+_vs1 = e.state["verify_status"].get("203.0.113.21", {})
+_vs2 = e.state["verify_status"].get("203.0.113.22", {})
+results.append(check("W26 transient failure older than 30min is re-verified",
+                     _vs1.get("vt", 0) > _now - 100 and _vs1.get("fails") == 2, str(_vs1)))
+results.append(check("W26 transient failure within 30min is not re-verified",
+                     _vs2.get("vt", 0) < _now - 500 and _vs2.get("fails") == 1, str(_vs2)))
+
+# ---------------- W27: v5.10 — transient failure evicted only on 2nd consecutive failure ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
+_probe_ok("203.0.113.21")
+e.tun.ok_ips = set()
+n = gc.verify_round({})
+_vs = e.state["verify_status"].get("203.0.113.21", {})
+_pool = json.load(open(os.path.join(DATA, "nodes.json"), encoding="utf-8"))
+_dead = json.load(open(os.path.join(DATA, "dead.json"), encoding="utf-8"))
+results.append(check("W27 first transient failure is kept (fails=1, not evicted)",
+                     _vs.get("why") == "node_noresponse" and _vs.get("fails") == 1
+                     and "203.0.113.21" in {x["ip"] for x in _pool} and "203.0.113.21" not in _dead,
+                     str((_vs, [x["ip"] for x in _pool], _dead))))
+
+# ---------------- W28: v5.10 — permanent config failure evicted on 1st failure ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
+_probe_ok("203.0.113.21")
+e.tun.ok_ips = set()
+_log = os.path.join(DATA, "openvpn2.log")
+open(_log, "w", encoding="utf-8").write("2026-11-30 15:00:00 Options error: Unrecognized option\n")
+try:
+    n = gc.verify_round({})
+finally:
+    try: os.remove(_log)
+    except Exception: pass
+_vs = e.state["verify_status"].get("203.0.113.21", {})
+_pool = json.load(open(os.path.join(DATA, "nodes.json"), encoding="utf-8"))
+_dead = json.load(open(os.path.join(DATA, "dead.json"), encoding="utf-8"))
+results.append(check("W28 config failure classified as node_config and evicted on 1st failure",
+                     _vs.get("why") == "node_config" and _vs.get("fails") == 1
+                     and "203.0.113.21" not in {x["ip"] for x in _pool} and "203.0.113.21" in _dead,
+                     str((_vs, [x["ip"] for x in _pool], _dead))))
+
+# ---------------- W29: v5.10 — exit_timeout never evicted; rank downgrades slow nodes ----------------
+e = Env(dual=True); e.install()
+e.set_current(JP)
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
+_probe_ok("203.0.113.21")
+e.tun.ok_ips = {"203.0.113.21"}
+e.tun.exit_ok_ips = set()
+e.tun.exit_why = {"203.0.113.21": "exit_timeout"}
+n = gc.verify_round({})
+_vs = e.state["verify_status"].get("203.0.113.21", {})
+_pool = json.load(open(os.path.join(DATA, "nodes.json"), encoding="utf-8"))
+_dead = json.load(open(os.path.join(DATA, "dead.json"), encoding="utf-8"))
+results.append(check("W29 exit_timeout is never evicted",
+                     _vs.get("why") == "exit_timeout" and "203.0.113.21" in {x["ip"] for x in _pool}
+                     and "203.0.113.21" not in _dead, str((_vs, _dead))))
+# rank 降级：同一节点，有新鲜 exit_timeout 记录时比没有低 40 分。
+_n = dict(US1)
+_r0 = gc_nodes.rank_score(_n, {})
+_r1 = gc_nodes.rank_score(_n, {}, {"203.0.113.21": {"verified": False, "why": "exit_timeout", "vt": time.time()}})
+results.append(check("W29 exit_timeout node is downgraded 40 in rank",
+                     abs((_r0 - _r1) - 40) < 0.01, str((_r0, _r1))))
+
+# ---------------- W30: v5.10 — disconnect: same hostname new IP → follow it ----------------
+_new = node("203.0.113.99", "JP", "Japan", rank=800)
+_new["hostname"] = "vpn123456"
+_old = dict(JP); _old["hostname"] = "vpn123456"
+e = Env(pool=[_old, _new, US1, US2, US3], dual=True); e.install()
+e.set_current(_old)
+e.state["current"]["hostname"] = "vpn123456"
+e.state["mode"] = "auto"
+e.exit_map["default"] = {"status": "error"}  # 健康检查失败
+e.probe_map = {"138.64.209.183": (False, None, "tcp"), "203.0.113.99": (True, 10, "tcp")}
+e.tun.ok_ips = {"203.0.113.99"}
+e.tun.exit_ok_ips = {"203.0.113.99"}
+_ctx = {"last_watch": time.time(), "last_fav": time.time(), "last_verify": time.time(), "last_switchback_check": time.time()}
+gc._health_tick({}, _ctx)
+gc._health_tick({}, _ctx)
+_diag = e.state.get("last_disconnect") or {}
+results.append(check("W30 disconnect diagnosed as drop_ip_changed",
+                     _diag.get("why") == "drop_ip_changed" and _diag.get("ip_changed") == "203.0.113.99"
+                     and _diag.get("action") == "已跟过去新 IP", str(_diag)))
+results.append(check("W30 reconnect follows the new IP",
+                     e.state.get("current", {}).get("ip") == "203.0.113.99", str(e.state.get("current"))))
+results.append(check("W30 diagnosis event recorded",
+                     any("[诊断]" in m and "节点换 IP" in m for m in e.events), str(e.events)))
+
+# ---------------- W31: v5.10 — disconnect: probe fails, no new IP → drop_node, manual waits ----------------
+e = Env(pool=[JP, US1, US2, US3], dual=True); e.install()
+e.set_current(JP)
+e.state["current"]["hostname"] = "vpn123456"
+e.state["mode"] = "manual"
+e.exit_map["default"] = {"status": "error"}
+e.probe_map = {"138.64.209.183": (False, None, "tcp")}
+_ctx = {"last_watch": time.time(), "last_fav": time.time(), "last_verify": time.time(), "last_switchback_check": time.time()}
+gc._health_tick({}, _ctx)
+gc._health_tick({}, _ctx)
+_diag = e.state.get("last_disconnect") or {}
+results.append(check("W31 disconnect diagnosed as drop_node when probe fails and no new IP",
+                     _diag.get("why") == "drop_node" and _diag.get("ip_changed") is None
+                     and _diag.get("action") == "等手动处理", str(_diag)))
+results.append(check("W31 manual mode does not auto-switch",
+                     e.state.get("current", {}).get("ip") == "138.64.209.183", str(e.state.get("current"))))
+
+# ---------------- W32: v5.10 — disconnect: Inactivity timeout in log → drop_idle ----------------
+e = Env(pool=[JP, US1, US2, US3], dual=True); e.install()
+e.set_current(JP)
+e.state["current"]["hostname"] = "vpn123456"
+e.state["mode"] = "manual"
+e.exit_map["default"] = {"status": "error"}
+e.probe_map = {"138.64.209.183": (True, 10, "tcp")}
+_log = os.path.join(DATA, "openvpn.log")
+open(_log, "w", encoding="utf-8").write("2026-11-30 15:00:00 Inactivity timeout (--ping-restart), restarting\n")
+try:
+    _ctx = {"last_watch": time.time(), "last_fav": time.time(), "last_verify": time.time(), "last_switchback_check": time.time()}
+    gc._health_tick({}, _ctx)
+    gc._health_tick({}, _ctx)
+finally:
+    try: os.remove(_log)
+    except Exception: pass
+_diag = e.state.get("last_disconnect") or {}
+results.append(check("W32 Inactivity timeout in log diagnosed as drop_idle",
+                     _diag.get("why") == "drop_idle" and _diag.get("why_text") == "空闲超时", str(_diag)))
+
+# ---------------- W33: v5.10 — same hostname new IP updates pool in place, favorite follows ----------------
+write_json("nodes.json", [dict(JP, hostname="vpn123456", first_seen=1000, last_seen=1000)])
+write_json("dead.json", {})
+_fresh = [{"host": "vpn123456", "ip": "203.0.113.99", "hostname": "vpn123456",
+           "operator": "", "score": 600, "ping": 40, "speed": 6000000, "cc": "JP",
+           "country": "Japan", "sessions": 5, "uptime": 200, "cfg": "AAAA"}]
+_old_fetch_one = gc_nodes._fetch_one
+gc_nodes._fetch_one = lambda url: list(_fresh)
+_gc_state = {"mode": "manual", "cc": "", "current": None, "favorites": ["138.64.209.183"],
+             "fav_status": {}, "verify_status": {}, "fail_count": 0, "events": [],
+             "watch": [], "watch_interval": 900, "watch_hits": []}
+_gc_events = []
+_old_get_state = gc.get_state; _old_set_state = gc.set_state; _old_add_event = gc.add_event
+gc.get_state = lambda: _gc_state
+gc.set_state = lambda st: _gc_state.update(st) or None
+gc.add_event = lambda msg: _gc_events.append(msg)
+try:
+    _pool = gc_nodes.fetch_nodes(force=True)
+finally:
+    gc_nodes._fetch_one = _old_fetch_one
+    gc.get_state = _old_get_state; gc.set_state = _old_set_state; gc.add_event = _old_add_event
+_by_ip = {n["ip"]: n for n in _pool}
+results.append(check("W33 same hostname new IP updates the pool entry in place",
+                     "203.0.113.99" in _by_ip and "138.64.209.183" not in _by_ip
+                     and _by_ip["203.0.113.99"].get("first_seen") == 1000, str([n["ip"] for n in _pool])))
+results.append(check("W33 favorite follows the new IP",
+                     _gc_state.get("favorites") == ["203.0.113.99"], str(_gc_state.get("favorites"))))
+results.append(check("W33 IP change event recorded",
+                     any("[IP变更]" in m and "203.0.113.99" in m for m in _gc_events), str(_gc_events)))
+
+# ---------------- W34: v5.10 — node_key is hostname-based; history reads old IP key ----------------
+# 注意：Env 把 gc.node_key 打桩成裸 IP；这里要测真实的 node_key（主机名），先换回真实函数，测完恢复。
+_real_nk = gc_nodes.node_key
+_old_nk = gc.node_key
+gc.node_key = _real_nk
+try:
+    _n1 = dict(JP, hostname="vpn123456", port=1194)
+    _n2 = dict(JP, hostname="vpn123456", port=1194, ip="203.0.113.99")
+    results.append(check("W34 node_key uses hostname|port",
+                         gc_nodes.node_key(_n1) == "vpn123456|1194" and gc_nodes.node_key(_n2) == "vpn123456|1194",
+                         str((gc_nodes.node_key(_n1), gc_nodes.node_key(_n2)))))
+    # 迁移前的历史按旧 IP key 存；未换 IP 的节点仍能通过兼容读找到。
+    _hist = {"138.64.209.183|1194": {"ok": 5, "fail": 1, "ms": 100, "last_ok": 1000}}
+    results.append(check("W34 history compat read finds the old IP key",
+                         gc_nodes.hist_get(_hist, _n1).get("ok") == 5, str(gc_nodes.hist_get(_hist, _n1))))
+    # 换 IP 后，新 key（主机名）不变，历史跟过去。
+    _hist2 = {"vpn123456|1194": {"ok": 7, "fail": 0, "ms": 90, "last_ok": 2000}}
+    results.append(check("W34 history follows the hostname after IP change",
+                         gc_nodes.hist_get(_hist2, _n2).get("ok") == 7, str(gc_nodes.hist_get(_hist2, _n2))))
+    results.append(check("W34 node_key falls back to IP when hostname is missing",
+                         gc_nodes.node_key(dict(JP, hostname="", port=1194)) == "138.64.209.183|1194",
+                         gc_nodes.node_key(dict(JP, hostname="", port=1194))))
+finally:
+    gc.node_key = _old_nk
+
+# ---------------- W35: v5.10 — panel shows last disconnect on the current card ----------------
+_st = {"mode": "auto", "cc": "", "current": _cur("149.137.171.7", "US", "United States"),
+       "favorites": [], "fav_status": {}, "verify_status": {}, "fail_count": 0,
+       "events": [], "watch": [], "watch_interval": 900, "watch_hits": [],
+       "last_disconnect": {"ip": "138.64.209.183", "t": "15:00:00", "why": "drop_ip_changed",
+                           "why_text": "节点换 IP", "node_alive": False,
+                           "ip_changed": "203.0.113.99", "action": "已跟过去新 IP"}}
+_html = render_panel(_st, pool=[US1], path="/x/?meas=0")
+results.append(check("W35 panel shows last disconnect with reason and new IP",
+                     "上次断开" in _html and "节点换 IP" in _html and "203.0.113.99" in _html
+                     and "已跟过去新 IP" in _html,
+                     _html[_html.find("上次断开") - 50:_html.find("上次断开") + 200] if "上次断开" in _html else _html[:500]))
+
+# ---------------- W36: v5.10 — panel pool stats grouped by cause ----------------
+_now = time.time()
+_st2 = {"mode": "auto", "cc": "", "current": _cur("149.137.171.7", "US", "United States"),
+        "favorites": [], "fav_status": {}, "verify_status": {
+            "203.0.113.21": {"verified": True, "vt": _now - 100, "vms": 100, "vexit": "203.0.113.21"},
+            "203.0.113.22": {"verified": False, "vt": _now - 100, "vms": None, "vexit": None, "why": "node_noresponse", "why_text": "节点无响应", "fails": 1, "last_ok": None},
+            "203.0.113.23": {"verified": False, "vt": _now - 100, "vms": None, "vexit": None, "why": "exit_dns", "why_text": "出口 DNS 不通", "fails": 1, "last_ok": None},
+        },
+        "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
+_html2 = render_panel(_st2, pool=[US1, US2, US3], path="/x/?meas=0")
+results.append(check("W36 panel pool stats grouped by cause",
+                     "池子验证" in _html2 and "已验证 1" in _html2 and "节点无响应 1" in _html2
+                     and "出口不通 1" in _html2,
+                     _html2[_html2.find("池子验证") - 20:_html2.find("池子验证") + 150] if "池子验证" in _html2 else _html2[:500]))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

@@ -23,7 +23,7 @@ import gc_probe
 import gc_tunnel
 import gc_panel
 from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy
-from gc_nodes import _fetch_one, fetch_nodes, evict_node, parse_remote, node_key, enrich, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
+from gc_nodes import _fetch_one, fetch_nodes, evict_node, parse_remote, node_key, hist_get, enrich, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
 from gc_probe import probe_node, _dev_table, _dev_mark, fav_probe, fav_verify, verify_round, get_probe, probe_sweep, probe_loop
 from gc_tunnel import Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, slot_exit_check, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, auto_chain
 from gc_panel import esc, flag
@@ -120,6 +120,8 @@ body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono
 .metric span{display:block;color:var(--mut);font-size:11px;letter-spacing:1px;margin-bottom:4px}
 .metric b{font-size:17px;color:#eaf2ff;font-variant-numeric:tabular-nums}
 .metric b.c{color:var(--cyan)} .metric b.g{color:var(--green)}
+.disc{margin-top:12px;padding:10px 13px;border:1px solid var(--line);border-radius:10px;background:rgba(255,176,32,.05);color:#eaf2ff;font-size:13px;line-height:1.6}
+.disc b{color:var(--amber)}
 /* actions */
 .actions{display:flex;gap:10px;margin-top:18px;flex-wrap:wrap}
 button{background:linear-gradient(135deg,#00b8d4,#00e5ff);color:#02141c;border:0;border-radius:10px;padding:9px 18px;cursor:pointer;font-size:13px;font-weight:700;letter-spacing:1px;box-shadow:0 0 18px rgba(0,229,255,.35)}
@@ -311,6 +313,13 @@ class Panel(BaseHTTPRequestHandler):
                 return (v.get("why_text") or "") if isinstance(v, dict) else ""
             except Exception:
                 return ""
+        def _vfails(ip):
+            # v5.10：连续失败次数（verify_status['fails']），用于显示“（第 N 次）”。
+            v = _vrec(ip)
+            try:
+                return int(v.get("fails", 0) or 0) if isinstance(v, dict) else 0
+            except Exception:
+                return 0
         cur_fav = bool(cur) and cur.get("ip") in set(st.get("favorites", []))
         _layer = (cur or {}).get("layer") or {}
         if _layer.get("kind") == "primary":
@@ -343,10 +352,10 @@ class Panel(BaseHTTPRequestHandler):
                 # 再按实测次数、评分排。家宽数按过滤后重算，表头才对得上。
                 _h = get_history()
                 def _tot2(n):
-                    e = _h.get(node_key(n), {})
+                    e = hist_get(_h, n)
                     return e.get("ok", 0) + e.get("fail", 0)
                 def _adj(n):
-                    e = _h.get(node_key(n), {})
+                    e = hist_get(_h, n)
                     return (e.get("ok", 0) + 1.0) / (_tot2(n) + 2.0) if _tot2(n) else 0.0
                 ranked = [n for n in ranked if _tot2(n) >= 3]
                 ranked.sort(key=lambda n: (-_adj(n), -_tot2(n), -n["rank"]))
@@ -363,7 +372,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>G</div></div><div><h1>GATECORE</h1><div class=ver>家宽出口核心 · VPN GATE · v5.9</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>G</div></div><div><h1>GATECORE</h1><div class=ver>家宽出口核心 · VPN GATE · v5.10</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -435,6 +444,15 @@ class Panel(BaseHTTPRequestHandler):
                 esc(ex.get("isp", "")), esc(web_s), esc(speed_s),
                 esc(cur.get("since", "")), esc(ex.get("checked", "")), esc(speed_s), esc(web_s),
                 esc(_act), esc(_sb_txt), base, esc(cur.get("ip", "")), "★" if cur_fav else "☆", base, base)
+            # v5.10：当前卡片显示上次断开（时间 + 原因 + 处置；换 IP 时附新 IP）。
+            _disc = st.get("last_disconnect") or {}
+            if _disc.get("ip"):
+                _disc_text = _disc.get("why_text", "") + ("，" + _disc.get("action", "") if _disc.get("action") else "")
+                if _disc.get("ip_changed"):
+                    _disc_text += "（新 IP %s）" % _disc["ip_changed"]
+                _disc_html = "<div class=disc>上次断开 <b>%s</b> · %s · %s</div>" % (
+                    esc(_disc.get("t", "")), esc(_disc.get("ip", "")), esc(_disc_text))
+                status = status.replace("<div class=actions>", _disc_html + "<div class=actions>", 1)
         else:
             status = """<div class='hud ring'><div class=inner><span class=c3></span><span class=c4></span>
             <h2>当前出口节点 <span class=tag>OFFLINE</span></h2>
@@ -447,6 +465,34 @@ class Panel(BaseHTTPRequestHandler):
         _fav_n = len([ip for ip in st.get("favorites", []) if ip])
         stats = """<div class=stats><div class=stat><b data-count='%d'>0</b><span>节点池</span></div><div class=stat><b class=g data-count='%d'>0</b><span>家宽节点</span></div><div class=stat><b class=c data-count='%d'>0</b><span>覆盖国家</span></div><div class=stat><b class=g>%d / %d</b><span>已验证可切换</span></div></div>""" % (
             len(nodes), res_all, cc_all, _verified_n, _fav_n)
+        # v5.10：池子按原因统计（已验证 / 节点无响应 / 出口不通 / 连接被拒·认证 / 本机问题 / 待验证）。
+        _cause_n = {"verified": 0, "noresponse": 0, "exit": 0, "refused": 0, "local": 0, "pending": 0}
+        for _n in nodes:
+            _v = _vrec(_n["ip"])
+            _fresh = False
+            try:
+                _fresh = bool(_v) and (time.time() - float(_v.get("vt", 0) or 0)) < _vttl(_n["ip"])
+            except Exception:
+                _fresh = False
+            if not _fresh:
+                _cause_n["pending"] += 1
+            elif _v.get("verified") is True:
+                _cause_n["verified"] += 1
+            else:
+                _w = _v.get("why") or ""
+                if _w == "node_noresponse":
+                    _cause_n["noresponse"] += 1
+                elif _w in ("exit_dns", "exit_tcp", "exit_timeout"):
+                    _cause_n["exit"] += 1
+                elif _w in ("node_refused", "node_auth", "node_config"):
+                    _cause_n["refused"] += 1
+                elif _w in ("local_dev", "local_resource", "exit_service"):
+                    _cause_n["local"] += 1
+                else:
+                    _cause_n["pending"] += 1
+        stats += "<div class=note style='margin-top:8px'>池子验证：已验证 %d · 节点无响应 %d · 出口不通 %d · 连接被拒/认证 %d · 本机问题 %d · 待验证 %d</div>" % (
+            _cause_n["verified"], _cause_n["noresponse"], _cause_n["exit"],
+            _cause_n["refused"], _cause_n["local"], _cause_n["pending"])
         # 底部滚动横幅：纯服务端渲染的文本 + CSS 横向滚动，不向服务器发请求。
         if cur:
             _ex = cur.get("exit") or {}
@@ -454,7 +500,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>GATECORE v5.9</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>GATECORE v5.10</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -524,9 +570,12 @@ class Panel(BaseHTTPRequestHandler):
                     dot_html = "<span class=pdot style='background:#00ffa3'></span>"
                 elif _verify_failed(ip):
                     # v5.9：收藏节点验证失败过（有效期内）——显示失败原因，不再只显示轮探状态。
+                    # v5.10：附连续失败次数（第 N 次），暂时失败 2 次即淘汰。
                     live = "<span class='badge bad'>隧道验证失败</span>"
                     _why = _vwhy(ip)
                     if _why: live += " <span class=mut>· %s</span>" % esc(_why)
+                    _fl = _vfails(ip)
+                    if _fl >= 1: live += " <span class=mut>（第%d次）</span>" % _fl
                     btns = _rm
                     dot_html = "<span class=pdot style='background:#ff3b5c'></span>"
                 elif fs.get("ok") is True:
@@ -565,7 +614,7 @@ class Panel(BaseHTTPRequestHandler):
         prb = get_probe()
         rows = []
         for n in ranked[:60]:
-            e = hist.get(node_key(n), {})
+            e = hist_get(hist, n)
             tot = e.get("ok", 0) + e.get("fail", 0)
             rate = ("%d%%（%d次）" % (round(e["ok"] * 100 / tot), tot)) if tot else "—"
             ms = e.get("ms"); ms = ("%s ms" % ms) if ms is not None else "—"
@@ -599,6 +648,8 @@ class Panel(BaseHTTPRequestHandler):
                 cell = "<span class='badge bad'>隧道验证失败</span>"
                 _why = _vwhy(n["ip"])
                 if _why: cell += " <span class=mut>· %s</span>" % esc(_why)
+                _fl = _vfails(n["ip"])
+                if _fl >= 1: cell += " <span class=mut>（第%d次）</span>" % _fl
                 if tot: cell += " / %s" % rate
             elif tot:
                 cell = "%s / %s" % (ms, rate)

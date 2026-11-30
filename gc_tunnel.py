@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
 import gc_common
 from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, VERIFY_INTERVAL_SEC, load_json, p, save_json, set_switch
-from gc_nodes import rank_score
+from gc_nodes import rank_score, hist_get
 from gc_probe import _dev_mark, _dev_table, fav_probe, fav_verify, verify_round, WHY_TEXT
 
 class Router:
@@ -725,8 +725,8 @@ def _primary_ready(chain):
     返回候选节点 dict 或 None。只做轻探，不建隧道、不动当前连接。"""
     if not chain: return None
     primary = chain[0]
-    get_state, enrich, fetch_nodes, _preprobe, get_history, node_key = gc_common._bind(
-        "get_state", "enrich", "fetch_nodes", "_preprobe", "get_history", "node_key")
+    get_state, enrich, fetch_nodes, _preprobe, get_history = gc_common._bind(
+        "get_state", "enrich", "fetch_nodes", "_preprobe", "get_history")
     st = get_state()
     fav_status = st.get("fav_status", {})
     now = time.time()
@@ -745,7 +745,7 @@ def _primary_ready(chain):
     hist = get_history()
     cands = [n for n in nodes if n["cc"] == primary and n.get("residential") is True]
     def _measured(n):
-        e = hist.get(node_key(n)) or {}
+        e = hist_get(hist, n) or {}
         return (e.get("ok", 0) + e.get("fail", 0)) >= 3 and e.get("ok", 0) > e.get("fail", 0)
     cands.sort(key=lambda n: 0 if _measured(n) else 1)
     cands = cands[:4]
@@ -873,7 +873,7 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
             # 刚抓到的新节点常排在实测节点前面——今早智能自动就是这么选中了
             # 58.3.154.51（刚抓到、没实测），连上几分钟就下线断网。收藏仍排最前。
             def _measured(nm):
-                e = hist.get(node_key(nm[0])) or {}
+                e = hist_get(hist, nm[0]) or {}
                 return (e.get("ok", 0) + e.get("fail", 0)) >= 3
             g_meas = [n for n, _m in g_resp if _measured((n, _m))]
             g_new = [n for n, _m in g_resp if not _measured((n, _m))]
@@ -910,6 +910,7 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
             st = get_state()
             st["current"] = {"ip": n["ip"], "cc": n["cc"], "country": n["country"],
                              "port": n.get("port"), "proto": n.get("proto"),
+                             "hostname": n.get("hostname", ""),
                              "since": time.strftime("%Y-%m-%d %H:%M:%S"),
                              "exit": {"ip": info.get("query"), "cc": info.get("countryCode"),
                                       "country": info.get("country"), "isp": info.get("isp") or info.get("org"),
@@ -1125,6 +1126,98 @@ def health_loop(cfg):
             print("[health] error:", ex, flush=True)
 
 
+# v5.10：当前节点断开原因码（方案第 1.3 节）。
+DROP_WHY_TEXT = {
+    "drop_node": "节点断开",
+    "drop_ip_changed": "节点换 IP",
+    "drop_local": "本机问题",
+    "drop_idle": "空闲超时",
+}
+
+
+def _diagnose_disconnect(cur, cfg):
+    """v5.10：当前节点断开诊断。_health_tick 累计 2 次失败要重连时调用一次：
+    读活动槽 OpenVPN 日志关键字 + 轻探原节点 + 查源里同一主机名的新 IP。
+    返回 (diag, new_node)：diag 是记进 state['last_disconnect'] 的字典
+    {ip, t, why, why_text, node_alive, ip_changed, action}；new_node 是同主机名
+    的新 IP 节点（没有就是 None），调用方按结论决定跟过去还是切走。
+    诊断只在断开时做一次（一次轻探 + 读日志 + 查源），不增加常驻后台任务。
+    匹配不到就回落大类（方案第 7 节：不知道的就说不知道，不把推测写成定论）。"""
+    TUNNEL, add_event, enrich, fetch_nodes, get_state, probe_node = gc_common._bind(
+        "TUNNEL", "add_event", "enrich", "fetch_nodes", "get_state", "probe_node")
+    _ip = (cur or {}).get("ip")
+    _t = time.strftime("%H:%M:%S")
+    _log_text = ""
+    try:
+        _slot = TUNNEL.active_slot() if hasattr(TUNNEL, "active_slot") else None
+        _log = p(_slot.log_name) if _slot is not None and getattr(_slot, "log_name", None) else None
+        if _log and os.path.exists(_log):
+            with open(_log, "rb") as f:
+                _log_text = f.read()[-8000:].decode("utf-8", "replace")
+    except Exception:
+        _log_text = ""
+    _low = _log_text.lower()
+    _node_err = ("connection reset" in _low or "connection refused" in _low
+                 or "tls error" in _low or "auth_failed" in _low
+                 or "tls handshake failed" in _low)
+    # 原节点：先从池里找（有主机名/端口/协议），不在池中就用 current 里存的字段轻探。
+    _node = None
+    _hostname = (cur or {}).get("hostname") or ""
+    try:
+        _nodes = enrich(fetch_nodes())
+    except Exception:
+        _nodes = []
+    for _n in _nodes:
+        if _n.get("ip") == _ip:
+            _node = _n
+            break
+    if _node is not None and not _hostname:
+        _hostname = _node.get("hostname") or ""
+    _alive = None
+    if _node is not None:
+        try:
+            _pr = probe_node(_node, timeout=3.0)
+            _alive = bool(_pr and _pr[0] is True)
+        except Exception:
+            _alive = None
+    elif _ip:
+        # 不在池中：用 current 存的端口/协议轻探（tls 未知，按不带 tls 探）。
+        try:
+            _pr = probe_node({"ip": _ip, "port": (cur or {}).get("port"),
+                              "proto": (cur or {}).get("proto") or "udp",
+                              "remote_host": _ip, "tls": False}, timeout=3.0)
+            _alive = bool(_pr and _pr[0] is True)
+        except Exception:
+            _alive = None
+    # 同主机名的新 IP：志愿者还在，只是换地址了。
+    _new_node = None
+    if _hostname:
+        for _n in _nodes:
+            if (_n.get("hostname") or "") == _hostname and _n.get("ip") != _ip:
+                _new_node = _n
+                break
+    if "inactivity timeout" in _low:
+        _why = "drop_idle"
+    elif _new_node is not None:
+        _why = "drop_ip_changed"
+    elif _alive is False:
+        _why = "drop_node"
+    elif _node_err:
+        _why = "drop_node"
+    elif _alive is True:
+        # 轻探还通、日志无节点侧错误：节点活着，断开更可能是本机侧（E2 抖动/tun 故障），
+        # 标为推断——见方案第 7 节。
+        _why = "drop_local"
+    else:
+        _why = "drop_node"
+    _diag = {"ip": _ip, "t": _t, "why": _why,
+             "why_text": DROP_WHY_TEXT.get(_why, "节点断开"),
+             "node_alive": _alive,
+             "ip_changed": _new_node.get("ip") if _new_node else None,
+             "action": ""}
+    return _diag, _new_node
+
+
 def _health_tick(cfg, ctx):
     """健康检查单轮（供 health_loop 每 30 秒调用，也供测试直接调用）。
     ctx 记 last_watch/last_fav/last_verify。失败累计 2 次后按模式自动重连——双隧道下
@@ -1179,7 +1272,28 @@ def _health_tick(cfg, ctx):
             add_event("健康检查失败（%d/2）" % _st["fail_count"])
             if _st["fail_count"] >= 2:
                 mode = _st.get("mode", "manual")
-                if mode == "fixed-ip":
+                # v5.10：断开先诊断（读活动槽日志 + 轻探原节点 + 查同主机名新 IP），
+                # 再按结论选重连策略；诊断只在断开时做一次。
+                _diag, _new_node = _diagnose_disconnect(_cur, cfg)
+                if _new_node is not None and mode != "manual":
+                    _action = "已跟过去新 IP"
+                    _detail = "，同主机名新 IP %s" % _diag["ip_changed"]
+                elif mode == "manual":
+                    _action = "等手动处理"
+                    _detail = ""
+                elif mode == "fixed-ip":
+                    _action = "已重连同一节点"
+                    _detail = "（轻探仍通）" if _diag.get("node_alive") else ""
+                else:
+                    _action = "已切到已验证节点"
+                    _detail = "（轻探仍通）" if _diag.get("node_alive") else ""
+                _diag["action"] = _action
+                _st2 = get_state(); _st2["last_disconnect"] = _diag; set_state(_st2)
+                add_event("[诊断] %s 断开：%s%s，%s" % (
+                    _diag["ip"], _diag["why_text"], _detail, _action))
+                if _new_node is not None and mode != "manual":
+                    connect_node(cfg, _new_node)
+                elif mode == "fixed-ip":
                     nodes = enrich(fetch_nodes())
                     tgt = next((n for n in nodes if n["ip"] == _cur["ip"]), None)
                     if tgt: connect_node(cfg, tgt)
