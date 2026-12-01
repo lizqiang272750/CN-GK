@@ -306,7 +306,7 @@ _html = sent["html"]
 results.append(check("T15 banner self-heals to success", "切换成功" in _html and "sw-ok" in _html))
 results.append(check("T15 no refresh after self-heal", "http-equiv='refresh'" not in _html))
 
-# T16: connecting for >15s and current is not the target -> timeout, no refresh
+# T16: v5.18 — connecting for 20s and current is not the target -> still switching (no timeout yet), shows elapsed seconds
 gc.get_state = lambda: {"mode": "auto", "cc": "", "current": _cur("138.64.209.183"), "favorites": [],
                         "fail_count": 0, "events": [], "watch": [], "watch_interval": 900,
                         "watch_hits": [], "fav_status": {},
@@ -315,9 +315,22 @@ gc.get_state = lambda: {"mode": "auto", "cc": "", "current": _cur("138.64.209.18
 sent.clear()
 gc.Panel.do_GET(panel)
 _html = sent["html"]
-results.append(check("T16 banner shows timeout", "切换超时" in _html and "15 秒内未接通" in _html))
-results.append(check("T16 timeout has bad class", "sw-bad" in _html))
-results.append(check("T16 no refresh after timeout", "http-equiv='refresh'" not in _html))
+results.append(check("T16 banner still switching at 20s, shows elapsed seconds", "<b>切换中</b>" in _html and "已用 20 秒" in _html and "<b>切换超时</b>" not in _html))
+results.append(check("T16 switching has ing class", "sw-ing" in _html))
+results.append(check("T16 no refresh while switching", "http-equiv='refresh'" not in _html))
+
+# T16b: v5.18 — connecting for >120s -> timeout (the background thread is bounded by ~100s), no refresh
+gc.get_state = lambda: {"mode": "auto", "cc": "", "current": _cur("138.64.209.183"), "favorites": [],
+                        "fail_count": 0, "events": [], "watch": [], "watch_interval": 900,
+                        "watch_hits": [], "fav_status": {},
+                        "switch": {"target": "203.0.113.10", "cc": "JP", "status": "connecting",
+                                   "msg": "正在切换到 203.0.113.10（JP）…", "t": "23:50:16", "ts": _time.time() - 130}}
+sent.clear()
+gc.Panel.do_GET(panel)
+_html = sent["html"]
+results.append(check("T16b banner shows timeout after 120s", "<b>切换超时</b>" in _html and "120 秒内未接通" in _html))
+results.append(check("T16b timeout has bad class", "sw-bad" in _html))
+results.append(check("T16b no refresh after timeout", "http-equiv='refresh'" not in _html))
 
 # T17: connecting for <15s, current not target -> still connecting, no meta refresh (v5.14: 3s poller, not 5s refresh)
 gc.get_state = lambda: {"mode": "auto", "cc": "", "current": _cur("138.64.209.183"), "favorites": [],
