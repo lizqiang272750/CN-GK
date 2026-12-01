@@ -1306,7 +1306,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.19" in _data53.get("ticker", "")
+                     and "v5.20" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -1360,6 +1360,44 @@ results.append(check("W55 verified node older than 10 min is re-verified; freshe
                      ("start_idle", "geotun1", "203.0.113.31") in starts55
                      and ("start_idle", "geotun1", "203.0.113.32") not in starts55,
                      str(starts55)))
+
+# ---------------- W56: v5.20 — queue shows ALL verified nodes, scrollable ----------------
+# 6 个 US 已验证节点：API 队列返回全部 6 行（不再只截前 4 行），面板队列区
+# 里 6 个 IP 都在、冷备排到 5 号，列表带滚动（#q-rows max-height + overflow）。
+_pool56 = [node("203.0.113.31", "US", "United States", rank=900),
+           node("203.0.113.32", "US", "United States", rank=800),
+           node("203.0.113.33", "US", "United States", rank=700),
+           node("203.0.113.34", "US", "United States", rank=600),
+           node("203.0.113.35", "US", "United States", rank=500),
+           node("203.0.113.36", "US", "United States", rank=400)]
+_now56 = time.time()
+_st56 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"], "current": _cur("203.0.113.31", "US", "United States"),
+         "favorites": [], "fav_status": {},
+         "verify_status": {ip: {"verified": True, "vt": _now56, "vms": 120, "vexit": ip}
+                           for ip in ["203.0.113.31", "203.0.113.32", "203.0.113.33",
+                                      "203.0.113.34", "203.0.113.35", "203.0.113.36"]},
+         "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": [],
+         "dual": {"available": True, "active_dev": "geotun0", "standby_dev": "geotun1"}}
+_data56 = render_api(_st56, pool=_pool56)
+results.append(check("W56 API queue returns all 6 verified rows (no 4-row cap)",
+                     [r["ip"] for r in _data56.get("queue", {}).get("rows", [])]
+                     == ["203.0.113.31", "203.0.113.32", "203.0.113.33",
+                         "203.0.113.34", "203.0.113.35", "203.0.113.36"]
+                     and _data56.get("queue", {}).get("verified_n") == 6,
+                     str(_data56.get("queue", {}))))
+_html56 = render_panel(_st56, pool=_pool56, path="/x/")
+# 只取队列行容器里的内容（从 <div id=q-rows> 起、到它后面的说明 note 之前），
+# 页面前面还有别的 note，find 必须从 q-rows 往后找，不然切出来是空的。
+_i56 = _html56.find("<div id=q-rows>")
+_q56 = _html56[_i56:_html56.find("<div class=note>", _i56)]
+results.append(check("W56 panel queue shows all 6 IPs incl. cold-standby 5",
+                     all(ip in _q56 for ip in ["203.0.113.31", "203.0.113.32", "203.0.113.33",
+                                                "203.0.113.34", "203.0.113.35", "203.0.113.36"])
+                     and "冷备 5" in _q56
+                     and _q56.count("✓ 已验证可切换") == 5,
+                     _q56[:1500]))
+results.append(check("W56 queue list is scrollable",
+                     "#q-rows{max-height:320px;overflow-y:auto}" in _html56))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

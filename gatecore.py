@@ -140,6 +140,7 @@ button.sm{padding:6px 13px;font-size:12px;border-radius:8px}
 /* queue */
 .qrow{display:flex;align-items:center;gap:10px;padding:12px 4px;border-bottom:1px solid var(--line)}
 .qrow:last-child{border-bottom:0}
+#q-rows{max-height:320px;overflow-y:auto}
 .qrow.cur{background:rgba(0,229,255,.06);border-radius:10px;padding-left:10px;padding-right:10px}
 .qip{font-weight:700;font-size:14px;color:#eaf2ff;font-variant-numeric:tabular-nums}
 .qip small{display:block;color:var(--mut);font-size:11px;font-weight:400;margin-top:2px;letter-spacing:1px}
@@ -296,7 +297,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
       setText("q-sum",d.queue.sum);
       setText("q-tag","已验证驱动 · "+d.queue.label);
       var qr=document.getElementById("q-rows");
-      if(qr)qr.innerHTML=d.queue.rows.map(qrow).join("");
+      if(qr){var _st=qr.scrollTop;qr.innerHTML=d.queue.rows.map(qrow).join("");qr.scrollTop=_st;}
     }
     if(d.stats){
       var s=d.stats;
@@ -440,7 +441,7 @@ def _api_state():
     if _cc_cfg:
         _q_in = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
         if _q_in:
-            queue_nodes = _q_in[:4]
+            queue_nodes = _q_in
         else:
             _fb_cnt = {}
             _fb_best = {}
@@ -452,10 +453,10 @@ def _api_state():
                                  key=lambda n: (-_fb_cnt.get((n.get("cc") or "").upper(), 0),
                                                 -_fb_best.get((n.get("cc") or "").upper(), 0.0),
                                                 0 if n["ip"] in _likeset else 1,
-                                                -float(n.get("rank", 0) or 0)))[:4]
+                                                -float(n.get("rank", 0) or 0)))
             _q_fallback = (queue_nodes[0].get("cc") or "").upper() if queue_nodes else None
     else:
-        queue_nodes = sorted(_verified_nodes, key=_qkey)[:4]
+        queue_nodes = sorted(_verified_nodes, key=_qkey)
     prb_q = get_probe()
     _qrows = []
     _pos = 0
@@ -534,7 +535,7 @@ def _api_state():
             ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—")
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.19</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.20</b>" % (
         tun_s, _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -759,7 +760,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.19</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.20</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -916,7 +917,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.19</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.20</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -940,7 +941,7 @@ class Panel(BaseHTTPRequestHandler):
         if _cc_cfg:
             _q_in = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
             if _q_in:
-                queue_nodes = _q_in[:4]
+                queue_nodes = _q_in
             else:
                 _fb_cnt = {}
                 _fb_best = {}
@@ -952,10 +953,10 @@ class Panel(BaseHTTPRequestHandler):
                                      key=lambda n: (-_fb_cnt.get((n.get("cc") or "").upper(), 0),
                                                     -_fb_best.get((n.get("cc") or "").upper(), 0.0),
                                                     0 if n["ip"] in _likeset else 1,
-                                                    -float(n.get("rank", 0) or 0)))[:4]
+                                                    -float(n.get("rank", 0) or 0)))
                 _q_fallback = (queue_nodes[0].get("cc") or "").upper() if queue_nodes else None
         else:
-            queue_nodes = sorted(_verified_nodes, key=_qkey)[:4]
+            queue_nodes = sorted(_verified_nodes, key=_qkey)
         queue_card = ""
         if queue_nodes:
             qrows = []
