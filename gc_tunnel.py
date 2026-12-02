@@ -757,8 +757,12 @@ def _primary_ready(chain):
             return v.get("verified") is True and (now - float(v.get("vt", 0) or 0)) < FAV_VERIFY_TTL_SEC
         except Exception:
             return False
+    # v5.22：回切目标按验证延时排——与冷备队列同一顺序，排第一的就是最好的。
+    def _pvms(ip):
+        _vm = (vstat.get(ip) or {}).get("vms")
+        return float(_vm) if isinstance(_vm, (int, float)) else float("inf")
     _ready = sorted([n for n in _cc_nodes if _fresh_verified(n)],
-                    key=lambda n: (0 if n["ip"] in likes else 1, -float(n.get("rank", 0) or 0)))
+                    key=lambda n: (0 if n["ip"] in likes else 1, _pvms(n["ip"]), -float(n.get("rank", 0) or 0)))
     if _ready:
         return _ready[0]
     hist = get_history()
@@ -855,7 +859,11 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
             # （该国已验证数多、最高评分高）排进回落段。点赞只是偏好。
             by_ip = {n["ip"]: n for n in nodes}
             def _vkey(n):
-                return (0 if n["ip"] in likeset else 1, -float(n.get("rank", 0) or 0))
+                # v5.22：已验证节点按实测质量排——点赞优先，其余按验证延时（vms）从低到高，
+                # 与冷备队列同一顺序；没测过排最后，评分作平局。
+                _vm = (_vs0.get(n["ip"]) or {}).get("vms")
+                _vm = float(_vm) if isinstance(_vm, (int, float)) else float("inf")
+                return (0 if n["ip"] in likeset else 1, _vm, -float(n.get("rank", 0) or 0))
             _verified_nodes = [n for n in nodes if _is_verified(n["ip"])]
             _chain0 = auto_chain() if not cc_hint else []
             # 选定国优先看 state['cc']（选择器/模式表单设的），没有才看链首。
@@ -962,6 +970,10 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
             try:
                 if st.get("mode") == "auto":
                     _chain = auto_chain()
+                    # v5.22：层级认的“主国家”优先看 state['cc']，与回切口径一致（链可能滞后）。
+                    _cc_sel3 = (st.get("cc") or "").upper()
+                    if _cc_sel3 and _chain and _chain[0] != _cc_sel3:
+                        _chain = [_cc_sel3] + [c for c in _chain if c != _cc_sel3]
                     _cc = n["cc"]
                     if _chain and _cc == _chain[0]:
                         st["current"]["layer"] = {"kind": "primary", "cc": _cc, "idx": 0}
@@ -1369,6 +1381,12 @@ def _health_tick(cfg, ctx):
             if _st2.get("mode") == "auto" and _cur2.get("ip"):
                 _layer2 = _cur2.get("layer") or {}
                 _chain2 = auto_chain()
+                # v5.22：回切认的“主国家”优先看 state['cc'（选择器/模式表单设的），没有才看
+                # 链首——与 connect_node 的选定国口径一致。链可能因旧版本/手动改链而滞后，
+                # 只信链首会在换国家后一直找错国家（2026-12-02：cc 已是 JP，链首还是 US）。
+                _cc_sel2 = (_st2.get("cc") or "").upper()
+                if _cc_sel2 and _chain2 and _chain2[0] != _cc_sel2:
+                    _chain2 = [_cc_sel2] + [c for c in _chain2 if c != _cc_sel2]
                 if _chain2 and _cur2.get("cc") != _chain2[0] and _layer2.get("kind") != "primary":
                     if time.time() - ctx.get("last_switchback_check", 0) >= 300:
                         ctx["last_switchback_check"] = time.time()

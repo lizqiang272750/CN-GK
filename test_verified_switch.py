@@ -900,6 +900,37 @@ finally:
     if _old_ss is not None:
         _gcc._G["set_state"] = _old_ss
 
+# ---------------- V60: v5.22 — switch-back uses the selected country (cc), not a stale chain head ----------------
+# 2026-12-02：cc 已是 JP，chain 链首还是 US，自动回切一直找 US 节点（0 个已验证），
+# JP 明明已验证也不切。回切现在优先看 cc，且目标按验证延时排（最快的先）。
+JP_SLOW = node("203.0.113.41", "JP", "Japan"); JP_SLOW["rank"] = 900
+JP_FAST = node("203.0.113.42", "JP", "Japan"); JP_FAST["rank"] = 100
+JP_MID = node("203.0.113.43", "JP", "Japan"); JP_MID["rank"] = 500
+e = Env(pool=[JP_SLOW, JP_FAST, JP_MID, CA1], dual=True); e.install()
+e.set_current(CA1, layer={"kind": "fallback", "cc": "CA", "idx": 1})
+e.state["cc"] = "JP"
+e.state["chain"] = ["US", "CA", "GB", "AU", "DE", "NL", "JP"]
+e.state["likes"] = []
+_now60 = time.time()
+e.state["verify_status"] = {
+    "203.0.113.41": {"verified": True, "vt": _now60, "vms": 500, "vexit": "203.0.113.41"},
+    "203.0.113.42": {"verified": True, "vt": _now60, "vms": 150, "vexit": "203.0.113.42"},
+    "203.0.113.43": {"verified": True, "vt": _now60, "vms": 300, "vexit": "203.0.113.43"}}
+e.tun.ok_ips = {"203.0.113.41", "203.0.113.42", "203.0.113.43", "192.0.2.11"}
+e.tun.exit_ok_ips = {"203.0.113.41", "203.0.113.42", "203.0.113.43", "192.0.2.11"}
+e.exit_map["default"] = {"status": "success", "query": "192.0.2.11",
+                         "countryCode": "CA", "country": "Canada", "isp": "Test ISP"}
+_ctx60 = {"last_watch": 0, "last_fav": time.time(), "last_switchback_check": 0}
+gc._health_tick({}, _ctx60)
+results.append(check("V60 switch-back uses cc=JP despite stale chain head US, picks fastest verified JP",
+                     e.state["current"]["ip"] == "203.0.113.42",
+                     str(e.state.get("current"))))
+results.append(check("V60 layer is primary after switch-back to JP",
+                     e.state["current"].get("layer", {}).get("kind") == "primary",
+                     str(e.state.get("current"))))
+results.append(check("V60 switch-back event recorded for JP",
+                     any("自动切回主国家" in m and "JP" in m for m in e.events), str(e.events)))
+
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)

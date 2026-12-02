@@ -1318,7 +1318,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.21" in _data53.get("ticker", "")
+                     and "v5.22" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -1410,6 +1410,61 @@ results.append(check("W56 panel queue shows all 6 IPs incl. cold-standby 5",
                      _q56[:1500]))
 results.append(check("W56 queue list is scrollable",
                      "#q-rows{max-height:320px;overflow-y:auto}" in _html56))
+
+# ---------------- W60: v5.22 — /mode POST syncs the chain head to the new country ----------------
+# 2026-12-02 实测教训：模式表单把国家切到 JP 只改了 cc 不动 chain，自动回切还按旧链首 US
+# 找节点，JP 明明已验证 20 个也不切，拖了 16 分钟才靠主节点死透重连过去。
+import io as _io60
+_st60 = {"mode": "manual", "cc": "US", "chain": ["US", "CA", "GB"], "current": None,
+         "favorites": [], "fav_status": {}, "verify_status": {},
+         "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
+def _post60(path, body):
+    panel = gc.Panel.__new__(gc.Panel)
+    panel.cfg = {"panel_path": "x", "panel_user": "admin"}
+    panel.path = path
+    panel._auth_ok = lambda: True
+    panel.rfile = _io60.BytesIO(body.encode("utf-8"))
+    panel.headers = {"Content-Length": str(len(body.encode("utf-8")))}
+    _sent60 = {}
+    panel.send_response = lambda code: _sent60.setdefault("code", code)
+    panel.send_header = lambda k, v: _sent60.setdefault("headers", []).append((k, v))
+    panel.end_headers = lambda: None
+    gc.get_state = lambda: _st60
+    gc.set_state = lambda st: _st60.update(st) or None
+    gc.add_event = lambda msg: None
+    gc.Panel.do_POST(panel)
+    return _sent60
+_r60 = _post60("/x/mode", "mode=auto&cc=JP")
+results.append(check("W60 /mode POST sets cc=JP and moves JP to the chain head",
+                     _st60.get("mode") == "auto" and _st60.get("cc") == "JP"
+                     and _st60.get("chain") == ["JP", "US", "CA", "GB"]
+                     and _r60.get("code") == 303,
+                     str((_st60, _r60))))
+
+# ---------------- W61: v5.22 — cold queue sorted by verification latency (vms), best first ----------------
+# 评分最高的节点不一定最快：验证延时（真实建隧道+验出口的毫秒数）才是实测质量。
+# 排第一的必须是最快的（150 ms），而不是评分最高的（900 分、500 ms）；没测过延时的
+# 当前节点（vms 为空）排最后。
+_now61 = time.time()
+_pool61 = [node("203.0.113.41", "JP", "Japan", rank=900),
+           node("203.0.113.42", "JP", "Japan", rank=100),
+           node("203.0.113.43", "JP", "Japan", rank=500),
+           node("203.0.113.44", "JP", "Japan", rank=999)]
+_st61 = {"mode": "auto", "cc": "JP", "chain": ["JP", "US"], "current": _cur("203.0.113.44", "JP", "Japan"),
+         "favorites": [], "fav_status": {},
+         "verify_status": {"203.0.113.41": {"verified": True, "vt": _now61, "vms": 500, "vexit": "203.0.113.41"},
+                           "203.0.113.42": {"verified": True, "vt": _now61, "vms": 150, "vexit": "203.0.113.42"},
+                           "203.0.113.43": {"verified": True, "vt": _now61, "vms": 300, "vexit": "203.0.113.43"},
+                           "203.0.113.44": {"verified": True, "vt": _now61, "vms": None, "vexit": "203.0.113.44"}},
+         "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": [],
+         "dual": {"available": True, "active_dev": "geotun0", "standby_dev": "geotun1"}}
+_data61 = render_api(_st61, pool=_pool61)
+_rows61 = [r["ip"] for r in _data61.get("queue", {}).get("rows", [])]
+_vms61 = [r.get("vms") for r in _data61.get("queue", {}).get("rows", [])]
+results.append(check("W61 queue sorted by verification latency (fastest first, rank ignored)",
+                     _rows61 == ["203.0.113.42", "203.0.113.43", "203.0.113.41", "203.0.113.44"]
+                     and _vms61 == [150, 300, 500, None],
+                     str((_rows61, _vms61))))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

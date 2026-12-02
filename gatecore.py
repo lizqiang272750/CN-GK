@@ -267,6 +267,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
     else{
       live="<span class='badge verified'>✓ 已验证可切换</span>";
       if(r.probe_ms!=null)live+=" <span class=mut>轮探 "+r.probe_ms+" ms</span>";
+      if(r.vms!=null)live+=" <span class=mut>验证 "+r.vms+" ms</span>";
       bts=swf;
     }
     return "<div class='qrow"+(r.is_cur?" cur":"")+"'><div><div class=qip>"+esc(r.ip)+"<small>"+sub+"</small></div></div><div class=qstat>"+dot+live+"<div class=qbtns>"+bts+"</div></div></div>";
@@ -435,8 +436,14 @@ def _api_state():
             _disc_txt += "（新 IP %s）" % _disc["ip_changed"]
     # 冷备队列（v5.14：只认选定国，空了才按国家实力回落他国）。
     _verified_nodes = [n for n in nodes if _verified(n["ip"])]
+    def _qvms(ip):
+        # v5.22：验证延时（vms，真实建隧道+验出口的毫秒数）；没测过（当前节点等）排最后。
+        _vm = _vrec(ip).get("vms")
+        return float(_vm) if isinstance(_vm, (int, float)) else float("inf")
     def _qkey(n):
-        return (0 if n["ip"] in _likeset else 1, -float(n.get("rank", 0) or 0))
+        # v5.22：队列按实测质量排——点赞优先，其余按验证延时从低到高，越快越靠前，
+        # 排第一的就是最好的；评分只作平局。
+        return (0 if n["ip"] in _likeset else 1, _qvms(n["ip"]), -float(n.get("rank", 0) or 0))
     _q_fallback = None
     if _cc_cfg:
         _q_in = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
@@ -453,6 +460,7 @@ def _api_state():
                                  key=lambda n: (-_fb_cnt.get((n.get("cc") or "").upper(), 0),
                                                 -_fb_best.get((n.get("cc") or "").upper(), 0.0),
                                                 0 if n["ip"] in _likeset else 1,
+                                                _qvms(n["ip"]),
                                                 -float(n.get("rank", 0) or 0)))
             _q_fallback = (queue_nodes[0].get("cc") or "").upper() if queue_nodes else None
     else:
@@ -473,7 +481,8 @@ def _api_state():
                        "isp": (nd.get("isp") or "")[:30] or "—", "role": role,
                        "liked": ip in _likeset, "verifying": bool(_verifying_ip and ip == _verifying_ip),
                        "is_cur": is_cur,
-                       "probe_ms": _pe.get("ms") if _pe and _pe.get("ok") is True else None})
+                       "probe_ms": _pe.get("ms") if _pe and _pe.get("ok") is True else None,
+                       "vms": _vrec(ip).get("vms")})
     _cc_nodes = [n for n in nodes if (not _cc_cfg or (n.get("cc") or "").upper() == _cc_cfg)]
     _verified_n = sum(1 for n in _cc_nodes if _verified(n["ip"]))
     if _verified_n:
@@ -535,7 +544,7 @@ def _api_state():
             ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—")
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.21</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.22</b>" % (
         tun_s, _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -553,7 +562,7 @@ def _api_state():
         _disc_out = {"t": _disc.get("t", ""), "ip": _disc.get("ip", ""), "text": _disc_txt}
     mode = st.get("mode", "manual")
     _mode_label = {"manual": "手动模式", "auto": "智能自动", "fixed-country": "固定国家", "fixed-ip": "固定 IP"}.get(mode, mode)
-    _chain0 = (st.get("chain") or DEFAULT_CHAIN or [""])[0]
+    _chain0 = (st.get("cc") or (st.get("chain") or DEFAULT_CHAIN or [""])[0] or "").upper()
     if mode == "auto":
         mode_chip = "智能自动 · %s优先" % _chain0 if _chain0 else "智能自动"
     elif mode == "fixed-country":
@@ -751,7 +760,7 @@ class Panel(BaseHTTPRequestHandler):
         except Exception as ex:
             nodes = []; ranked = []; res_ranked = 0; res_all = 0; cc_all = 0
             err_html = "<div class='card err'>节点列表拉取失败：%s</div>" % esc(ex)
-        _chain0 = (st.get("chain") or DEFAULT_CHAIN or [""])[0]
+        _chain0 = (st.get("cc") or (st.get("chain") or DEFAULT_CHAIN or [""])[0] or "").upper()
         if mode == "auto":
             mode_chip = "智能自动 · %s优先" % _chain0 if _chain0 else "智能自动"
         elif mode == "fixed-country":
@@ -760,7 +769,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.21</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.22</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -917,7 +926,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.21</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.22</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -935,8 +944,11 @@ class Panel(BaseHTTPRequestHandler):
         # 按国家实力（该国已验证数多、最高评分高）排，不再盲目补全局。
         prb_q = get_probe()
         _verified_nodes = [n for n in nodes if _verified(n["ip"])]
+        def _qvms(ip):
+            _vm = _vrec(ip).get("vms")
+            return float(_vm) if isinstance(_vm, (int, float)) else float("inf")
         def _qkey(n):
-            return (0 if n["ip"] in _likeset else 1, -float(n.get("rank", 0) or 0))
+            return (0 if n["ip"] in _likeset else 1, _qvms(n["ip"]), -float(n.get("rank", 0) or 0))
         _q_fallback = None
         if _cc_cfg:
             _q_in = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
@@ -953,6 +965,7 @@ class Panel(BaseHTTPRequestHandler):
                                      key=lambda n: (-_fb_cnt.get((n.get("cc") or "").upper(), 0),
                                                     -_fb_best.get((n.get("cc") or "").upper(), 0.0),
                                                     0 if n["ip"] in _likeset else 1,
+                                                    _qvms(n["ip"]),
                                                     -float(n.get("rank", 0) or 0)))
                 _q_fallback = (queue_nodes[0].get("cc") or "").upper() if queue_nodes else None
         else:
@@ -987,6 +1000,9 @@ class Panel(BaseHTTPRequestHandler):
                     _pe = prb_q.get(ip)
                     if _pe and _pe.get("ok") is True:
                         live += " <span class=mut>轮探 %s ms</span>" % _pe.get("ms")
+                    _vm2 = _vrec(ip).get("vms")
+                    if isinstance(_vm2, (int, float)):
+                        live += " <span class=mut>验证 %s ms</span>" % int(_vm2)
                     btns = _sw
                     dot_html = "<span class=pdot style='background:#00ffa3'></span>"
                 qrows.append("<div class='qrow%s'><div><div class=qip>%s<small>%s</small></div></div><div class=qstat>%s%s<div class=qbtns>%s</div></div></div>" % (
@@ -1002,7 +1018,7 @@ class Panel(BaseHTTPRequestHandler):
             <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
             <div class=mut style='margin-bottom:10px' id=q-sum>%s</div>
             <div id=q-rows>%s</div>
-            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其余按评分排）；主国家没有已验证的时，回落他国已验证（该国已验证数多、质量好的优先）。智能自动 / 固定国家模式下，主节点断开时按此队列顺序顺延连接；全部不可用时回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。</div></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
+            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其余按验证延时从低到高排，越快越靠前；验证延时是上次真实建隧道+验出口用的毫秒数，10 分钟复验时刷新）；主国家没有已验证的时，回落他国已验证（该国已验证数多、质量好的优先）。智能自动 / 固定国家模式下，主节点断开时按此队列顺序顺延连接；全部不可用时回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。</div></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
         else:
             _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
@@ -1168,7 +1184,15 @@ class Panel(BaseHTTPRequestHandler):
             else:
                 self.send_response(303); self.send_header("Location", base + "/"); self.end_headers()
         elif action == "/mode":
-            st = get_state(); st["mode"] = val("mode") or "manual"; st["cc"] = val("cc").upper(); set_state(st)
+            st = get_state(); st["mode"] = val("mode") or "manual"; st["cc"] = val("cc").upper()
+            # v5.22：模式表单改国家时，链首同步为新国家（与 /country、/chain 一致）——
+            # 链首就是主国家。之前只改 cc 不动 chain，自动回切还按旧链首（US）找节点，
+            # 新国家明明已验证一堆也不切，只能等主节点死透才靠重连过去（2026-12-02 16 分钟教训）。
+            _cc2 = st["cc"]
+            if _cc2:
+                _ch2 = [c for c in (st.get("chain") or []) if c and str(c).upper() != _cc2]
+                st["chain"] = [_cc2] + [str(c).upper() for c in _ch2]
+            set_state(st)
             add_event("模式设为 %s（国家 %s）" % (st["mode"], st["cc"] or "-"))
             # v5.21：改国家/模式立刻叫醒验证循环，下一轮马上按新国家排队验，不用等间隔。
             try: wake_verify()
