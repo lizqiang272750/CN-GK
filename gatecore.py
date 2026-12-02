@@ -533,7 +533,7 @@ def _api_state():
             ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—")
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.23</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.24</b>" % (
         tun_s, _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -758,7 +758,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.23</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.24</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -915,7 +915,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.23</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.24</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)

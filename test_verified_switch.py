@@ -950,6 +950,62 @@ results.append(check("V61 auto-select falls back to verified JP (fastest first) 
                      r is True and e.state["current"]["ip"] == "203.0.113.10",
                      str(e.state.get("current"))))
 
+# ---------------- V62: v5.24 — manual switch failure shows the specific reason and clears the badge ----------------
+# 目标是已验证的美国节点 216.67.40.108，空闲槽建隧道失败（dev）→ 单隧道也失败；
+# 横幅要写具体原因（本机 tun 失败），该节点的“已验证”要立刻失效（不等 10 分钟复验），
+# 回切原节点后当前连接保持。
+US108 = node("216.67.40.108", "US", "United States")
+e = Env(pool=[JP, JP2, US1, US108], dual=True); e.install()
+e.set_current(JP, layer={"kind": "primary", "cc": "JP", "idx": 0})
+e.state["cc"] = "US"
+e.state["chain"] = ["US", "JP"]
+e.state["likes"] = []
+_now62 = time.time()
+e.state["verify_status"] = {
+    "216.67.40.108": {"verified": True, "vt": _now62, "vms": 3539, "vexit": "216.67.40.108"},
+    "138.64.209.183": {"verified": True, "vt": _now62, "vms": 200, "vexit": "138.64.209.183"}}
+e.tun.dev_fail_ips = {"216.67.40.108"}
+e.tun.ok_ips = {"138.64.209.183"}
+e.tun.exit_ok_ips = {"138.64.209.183"}
+r = gc.connect_node({}, US108, "", True)
+_sw62 = e.state.get("switch") or {}
+_vs62 = (e.state.get("verify_status") or {}).get("216.67.40.108") or {}
+results.append(check("V62 switch failure banner names the reason and the badge is cleared at once",
+                     r is True
+                     and e.state["current"]["ip"] == "138.64.209.183"
+                     and "本机 tun 失败" in _sw62.get("msg", "")
+                     and "已回切原节点" in _sw62.get("msg", "")
+                     and _vs62.get("verified") is False
+                     and _vs62.get("why") == "local_dev",
+                     str(_sw62) + " | " + str(_vs62)))
+
+# ---------------- V63: v5.24 — exit-check failure also names the reason and clears the badge ----------------
+# 目标是已验证的美国节点，空闲槽建隧道成功但验出口失败（出口 TCP 不通）；
+# 横幅写“出口 TCP 不通”，该节点徽标立刻失效，自动切到已验证的冷备节点。
+e = Env(pool=[JP, JP2, US1], dual=True); e.install()
+e.set_current(JP, layer={"kind": "primary", "cc": "JP", "idx": 0})
+e.state["cc"] = "US"
+e.state["chain"] = ["US", "JP"]
+e.state["likes"] = []
+_now63 = time.time()
+e.state["verify_status"] = {
+    "203.0.113.21": {"verified": True, "vt": _now63, "vms": 3539, "vexit": "203.0.113.21"},
+    "138.64.209.183": {"verified": True, "vt": _now63, "vms": 200, "vexit": "138.64.209.183"},
+    "203.0.113.10": {"verified": True, "vt": _now63, "vms": 150, "vexit": "203.0.113.10"}}
+e.tun.ok_ips = {"203.0.113.21", "138.64.209.183", "203.0.113.10"}
+e.tun.exit_ok_ips = {"138.64.209.183", "203.0.113.10"}  # US1 验出口失败（默认原因 exit_tcp）
+r = gc.connect_node({}, US1, "", True)
+_sw63 = e.state.get("switch") or {}
+_vs63 = (e.state.get("verify_status") or {}).get("203.0.113.21") or {}
+results.append(check("V63 exit-check failure banner names the reason and the badge is cleared at once",
+                     r is True
+                     and e.state["current"]["ip"] == "203.0.113.10"
+                     and "出口 TCP 不通" in _sw63.get("msg", "")
+                     and "已自动切换到冷备节点" in _sw63.get("msg", "")
+                     and _vs63.get("verified") is False
+                     and _vs63.get("why") == "exit_tcp",
+                     str(_sw63) + " | " + str(_vs63)))
+
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)

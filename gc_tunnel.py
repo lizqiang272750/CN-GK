@@ -8,7 +8,7 @@ import shutil
 import gc_common
 from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, load_json, p, save_json, set_switch
 from gc_nodes import rank_score, hist_get
-from gc_probe import _dev_mark, _dev_table, fav_verify, WHY_TEXT
+from gc_probe import _dev_mark, _dev_table, _verify_write, fav_verify, WHY_TEXT
 
 class Router:
     """封装 ip rule/route 操作；所有方法失败返回 False，绝不抛异常。"""
@@ -820,6 +820,25 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
             return v.get("verified") is True and (time.time() - float(v.get("vt", 0) or 0)) < VERIFY_TTL_SEC
         except Exception:
             return False
+    # v5.24：试连失败的原因（码 + 中文）与“摘徽标”——切换失败要写进横幅，
+    # 且该节点的“✓ 已验证可切换”要立刻失效（不等 10 分钟复验）。
+    _fail = {"why": None, "text": "连接失败", "ms": 0, "stage": "", "invalidate": True}
+    def _fail_note(why, text, ms=0, stage="", invalidate=True):
+        _fail["why"] = why; _fail["text"] = text; _fail["ms"] = ms
+        _fail["stage"] = stage; _fail["invalidate"] = invalidate
+    def _invalidate(n):
+        # 试连失败的已验证节点：徽标立刻失效（写 verified=False + 原因码），
+        # 队列里马上消失；常驻验证循环会重新验它，验过了再回来。
+        # 本机类原因不累计失败次数（_verify_write 现有规则），不淘汰。
+        # 没真正试过（无空闲隧道）或节点本身已证明可用（路由翻转失败）的不摘。
+        if not _fail.get("invalidate", True):
+            return
+        if not _is_verified(n["ip"]):
+            return
+        try:
+            _verify_write(n["ip"], False, _fail.get("ms", 0), None, why=_fail.get("why"))
+        except Exception:
+            pass
     with TUNNEL.lock:
         nodes = enrich(fetch_nodes())
         hist = get_history()
@@ -1018,11 +1037,14 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
             ok = TUNNEL.start(n)
             ms = round((time.time() - t0) * 1000)
             if not ok:
-                hist_update(node_key(n), False); add_event("✗ %s 隧道建立失败" % n["ip"]); return False
+                hist_update(node_key(n), False); add_event("✗ %s 隧道建立失败" % n["ip"])
+                _fail_note(None, "隧道建立失败", ms, stage="start"); return False
             info = exit_check(cfg)
             if not info or info.get("status") != "success":
                 hist_update(node_key(n), False); add_event("✗ %s 出口验证失败" % n["ip"])
-                TUNNEL.stop(); return False
+                TUNNEL.stop()
+                _fail_note(None, "出口验证失败", round((time.time() - t0) * 1000), stage="exit")
+                return False
             hist_update(node_key(n), True, ms)
             _commit_connected(n, info, ms)
             return True
@@ -1045,8 +1067,25 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                     # 轮次会如实失败并打日志，不会静默停摆。
                     print("[dual] %s 空闲槽建隧道失败（dev），本次回落单隧道，双隧道保持开启" % n["ip"], flush=True)
                     add_event("空闲槽建隧道失败，本次回落单隧道")
-                    return try_one_single(n)
-                add_event("✗ %s 隧道建立失败（备用槽）" % n["ip"]); return False
+                    _fail_note("local_dev", "本机 tun 失败", ms, stage="start")
+                    if try_one_single(n):
+                        return True
+                    # 单隧道也失败：若它死在建隧道这步，很可能还是同一个 tun 问题，
+                    # 保留“本机 tun 失败”；若死在验出口，报验出口的失败。
+                    if _fail.get("stage") == "start":
+                        _fail_note("local_dev", "本机 tun 失败", ms, stage="start")
+                    return False
+                if reason == "busy":
+                    add_event("✗ %s 无空闲隧道（备用槽）" % n["ip"])
+                    _fail_note("local_resource", "无空闲隧道", ms, stage="start", invalidate=False)
+                    return False
+                if reason == "node":
+                    add_event("✗ %s 节点无响应（备用槽）" % n["ip"])
+                    _fail_note("node_noresponse", "节点无响应", ms, stage="start")
+                    return False
+                add_event("✗ %s 隧道建立失败（备用槽）" % n["ip"])
+                _fail_note(None, "隧道建立失败", ms, stage="start")
+                return False
             _st = get_state()
             _st["standby"] = {"dev": slot.dev, "ip": n["ip"], "cc": n["cc"], "status": "verifying"}
             set_state(_st)
@@ -1056,22 +1095,32 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                 add_event("✗ %s 出口验证失败（%s，备用隧道，未影响当前连接）" % (n["ip"], WHY_TEXT.get(_why, "原因未知") if _why else "原因未知"))
                 TUNNEL.stop_slot(slot)
                 _st = get_state(); _st["standby"] = None; set_state(_st)
+                _fail_note(_why, WHY_TEXT.get(_why, "原因未知") if _why else "出口验证失败",
+                           round((time.time() - t0) * 1000), stage="exit")
                 return False
             if not TUNNEL.flip_to(slot):
                 hist_update(node_key(n), False)
                 add_event("✗ %s 路由切换失败，当前连接保持" % n["ip"])
                 TUNNEL.stop_slot(slot)
                 _st = get_state(); _st["standby"] = None; set_state(_st)
+                _fail_note(None, "路由切换失败", round((time.time() - t0) * 1000), stage="flip", invalidate=False)
                 return False
             hist_update(node_key(n), True, ms)
             _commit_connected(n, info, ms, dev=slot.dev)
             return True
         def try_one(n):
             """试连单个节点：建隧道 + 验出口。成功返回 True，失败返回 False。
-            双隧道且已有活动隧道时走先连后断（零间隙）；否则走 v4 单隧道流程。"""
+            双隧道且已有活动隧道时走先连后断（零间隙）；否则走 v4 单隧道流程。
+            v5.24：失败时记下原因（_fail），并把该节点的“已验证”徽标摘掉（_invalidate）。"""
+            _fail_note(None, "连接失败", 0)
             if getattr(TUNNEL, "is_dual", False) and getattr(TUNNEL, "active_slot", lambda: None)() is not None:
-                return try_one_dual(n)
-            return try_one_single(n)
+                ok = try_one_dual(n)
+            else:
+                ok = try_one_single(n)
+            if not ok:
+                _invalidate(n)
+            return ok
+        _target_fail_text = "连接失败"  # v5.24：目标节点的失败原因（横幅用）
         for n in cands:
             if _over_budget():
                 add_event("切换超时（%d 秒预算耗尽），停止尝试" % SWITCH_BUDGET_SEC)
@@ -1080,6 +1129,8 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                 if track_switch and target is not None:
                     set_switch(n, "success", "已连接 %s（%s），切换成功" % (n["ip"], n["cc"]))
                 return True
+            if target is not None and n["ip"] == target["ip"]:
+                _target_fail_text = _fail["text"]
         # 手动指定目标失败后的处理（分单/双隧道）：
         # 单隧道：旧隧道已被 try_one 停掉，必须回切原节点 / 冷备节点来恢复上网。
         # 双隧道：活动隧道全程没动过，当前连接本来就还在，无需回切，直接报失败即可。
@@ -1103,7 +1154,7 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                 if _over_budget(): break
                 if try_one(cand):
                     if track_switch:
-                        set_switch(target, "failed", "%s 连接失败，已自动切换到冷备节点 %s（%s），当前连接保持" % (target["ip"], cand["ip"], cand["cc"]))
+                        set_switch(target, "failed", "%s %s，已自动切换到冷备节点 %s（%s），当前连接保持" % (target["ip"], _target_fail_text, cand["ip"], cand["cc"]))
                     return True
         if target is not None and not _dual_kept:
             add_event("目标 %s 失败，回切原节点 / 冷备节点…" % target["ip"])
@@ -1137,16 +1188,16 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                 if try_one(cand):
                     if track_switch:
                         if prev is not None and cand["ip"] == prev["ip"]:
-                            set_switch(target, "failed", "%s 连接失败，已回切原节点 %s（当前连接保持）" % (target["ip"], prev["ip"]))
+                            set_switch(target, "failed", "%s %s，已回切原节点 %s（当前连接保持）" % (target["ip"], _target_fail_text, prev["ip"]))
                         else:
-                            set_switch(target, "failed", "%s 连接失败，已自动切换到冷备节点 %s（%s），当前连接保持" % (target["ip"], cand["ip"], cand["cc"]))
+                            set_switch(target, "failed", "%s %s，已自动切换到冷备节点 %s（%s），当前连接保持" % (target["ip"], _target_fail_text, cand["ip"], cand["cc"]))
                     return True
         add_event("全部候选失败")
         if track_switch and target is not None:
             if _dual_kept:
-                set_switch(target, "failed", "切换到 %s 失败，当前连接保持（未断网）" % target["ip"])
+                set_switch(target, "failed", "%s %s，当前连接保持（未断网）" % (target["ip"], _target_fail_text))
             else:
-                set_switch(target, "failed", "切换到 %s 失败，当前无连接" % target["ip"])
+                set_switch(target, "failed", "%s %s，当前无连接" % (target["ip"], _target_fail_text))
         return False
 
 
