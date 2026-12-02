@@ -5,7 +5,7 @@ import base64, csv, hashlib, io, ipaddress, json, math, os, random, re
 import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json
+from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json
 
 # ---------------------------------------------------------------- probing
 def probe_node(n, timeout=3.0):
@@ -251,10 +251,46 @@ def fav_verify(cfg=None):
         TUNNEL.lock.release()
 
 
+_VERIFY_WAKE = threading.Event()
+
+def wake_verify():
+    """v5.21：叫醒验证循环——改国家/模式后下一轮立刻按新国家排队，不用等间隔。"""
+    _VERIFY_WAKE.set()
+
+def _wait_wake(secs):
+    """等 secs 秒，期间被 wake_verify() 叫醒就立刻返回（并清掉叫醒标志）。"""
+    _VERIFY_WAKE.wait(timeout=secs)
+    _VERIFY_WAKE.clear()
+
+def verify_loop(cfg=None):
+    """v5.21：验证常驻循环——备用隧道不停工。
+    上一轮验完歇 VERIFY_GAP_SEC（10 秒）就排下一轮，有过期候选就一直验下去；
+    没候选时等 VERIFY_EMPTY_GAP_SEC（30 秒）再看（等轮探出新候选 / 记录过期）；
+    切换进行中时等 15 秒再试，不去抢空闲槽。双隧道不可用 / 无活动隧道时
+    verify_round 自己跳过并记一笔，循环照常等下一轮。
+    改国家/模式时 /mode 调 wake_verify() 叫醒它，下一轮马上按新国家排队。
+    速率（E2 安全）：单轮仍是最多 8 个、单个验证 10–20 秒（基本是等网络，
+    CPU 几乎空闲），常驻后约每小时 200 个左右，和原来 3 分钟一轮（160/小时）
+    差不多一个量级，不会把 E2 验死；失败仍按同一 TTL 算，过期前不重复验，
+    不会反复撞死节点。"""
+    while True:
+        try:
+            try:
+                _sb = gc_common._bind("switch_busy")[0]
+                if _sb():
+                    _wait_wake(15); continue
+            except Exception:
+                pass
+            n = verify_round(cfg)
+            _wait_wake(VERIFY_GAP_SEC if n else VERIFY_EMPTY_GAP_SEC)
+        except Exception as ex:
+            print("[verify] loop error:", ex, flush=True)
+            _wait_wake(15)
+
 def verify_round(cfg=None, limit=None):
     """v5.7：对所有轮探通过的节点做真实隧道验证（不只收藏），结果写进
     state['verify_status']，面板主节点表据此标“✓ 已验证可切换”/“隧道验证失败”。
-    由 _health_tick 每 3 分钟调一轮（VERIFY_INTERVAL_SEC）。v5.11：300→180 秒。
+    由 verify_loop 常驻循环连续调用（v5.21 之前是 _health_tick 每 3 分钟调一轮）。
     v5.12：收藏改点赞，验证优先级不再按收藏排——按“本国优先、点赞优先”排：
     (a) 用户设定的国家（state['cc']，智能自动的主国家 / 固定国家的国家）的
     节点最先验（本国 30 分钟 TTL，队列要新鲜）；(b) 本国内点过赞的先验；
@@ -265,8 +301,9 @@ def verify_round(cfg=None, limit=None):
     出队列，直到下次验过才回来。
     速率（E2 安全）：每轮最多 VERIFY_PER_ROUND（8）个。单个验证约 10–20 秒
     （建隧道 15 秒上限 + 验出口 8 秒上限，基本是等网络，CPU 几乎空闲），
-    一轮约 80–160 秒，每 3 分钟占约一半时间，且同一时刻最多 1 个
-    OpenVPN 进程（逐个建、验完即停，不堆积），比已有的 24 线程并行轮探轻；
+    一轮约 80–160 秒，同一时刻最多 1 个 OpenVPN 进程（逐个建、验完即停，
+    不堆积），比已有的 24 线程并行轮探轻；常驻循环约每小时 200 个左右，和
+    原来 3 分钟一轮（160/小时）差不多一个量级，不会把 E2 验死。
     15 个节点的国家视图约 2 轮（6 分钟）验完。单轮另有
     VERIFY_ROUND_BUDGET_SEC（150 秒）兜底，超时即停。失败也记下来（隧道建
     不起来或验出口不过），按同一 TTL 算，过期前不重复验，不会反复撞死节点。

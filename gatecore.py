@@ -24,7 +24,7 @@ import gc_tunnel
 import gc_panel
 from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy
 from gc_nodes import _fetch_one, fetch_nodes, evict_node, parse_remote, node_key, hist_get, enrich, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
-from gc_probe import probe_node, _dev_table, _dev_mark, fav_verify, verify_round, get_probe, probe_sweep, probe_loop
+from gc_probe import probe_node, _dev_table, _dev_mark, fav_verify, verify_round, verify_loop, wake_verify, get_probe, probe_sweep, probe_loop
 from gc_tunnel import Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, slot_exit_check, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, auto_chain
 from gc_panel import esc, flag
 
@@ -535,7 +535,7 @@ def _api_state():
             ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—")
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.20</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.21</b>" % (
         tun_s, _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -760,7 +760,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.20</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.21</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -917,7 +917,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.20</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.21</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1002,12 +1002,12 @@ class Panel(BaseHTTPRequestHandler):
             <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
             <div class=mut style='margin-bottom:10px' id=q-sum>%s</div>
             <div id=q-rows>%s</div>
-            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其余按评分排）；主国家没有已验证的时，回落他国已验证（该国已验证数多、质量好的优先）。智能自动 / 固定国家模式下，主节点断开时按此队列顺序顺延连接；全部不可用时回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证每 3 分钟一轮、每轮最多 8 个（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。</div></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
+            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其余按评分排）；主国家没有已验证的时，回落他国已验证（该国已验证数多、质量好的优先）。智能自动 / 固定国家模式下，主节点断开时按此队列顺序顺延连接；全部不可用时回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。</div></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
         else:
             _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
             <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
-            <div class=mut id=q-sum>暂无已验证可切换节点 — 后台每 3 分钟一轮验证（只验选定国家，选定国空了才回落他国），验证通过后这里会标出。点赞只是偏好，不决定谁进队列。</div><div id=q-rows></div></div>""" % _cc_label
+            <div class=mut id=q-sum>暂无已验证可切换节点 — 后台常驻验证（只验选定国家，选定国空了才回落他国），验证通过后这里会标出。点赞只是偏好，不决定谁进队列。</div><div id=q-rows></div></div>""" % _cc_label
         hist = get_history()
         likeset = set(st.get("likes", []))
 
@@ -1170,6 +1170,9 @@ class Panel(BaseHTTPRequestHandler):
         elif action == "/mode":
             st = get_state(); st["mode"] = val("mode") or "manual"; st["cc"] = val("cc").upper(); set_state(st)
             add_event("模式设为 %s（国家 %s）" % (st["mode"], st["cc"] or "-"))
+            # v5.21：改国家/模式立刻叫醒验证循环，下一轮马上按新国家排队验，不用等间隔。
+            try: wake_verify()
+            except Exception: pass
             self.send_response(303); self.send_header("Location", base + "/"); self.end_headers()
         elif action == "/watch":
             codes = [c for c in re.split(r"[,，\s]+", val("watch").upper()) if re.fullmatch(r"[A-Z]{2}", c)]
@@ -1316,6 +1319,7 @@ def main():
             cfg["panel_bind"], cfg["panel_port"], cfg["panel_path"]), flush=True)
         threading.Thread(target=gateway_loop, args=(cfg,), daemon=True).start()
         threading.Thread(target=health_loop, args=(cfg,), daemon=True).start()
+        threading.Thread(target=verify_loop, args=(cfg,), daemon=True).start()
         threading.Thread(target=speed_loop, args=(cfg,), daemon=True).start()
         threading.Thread(target=probe_loop, daemon=True).start()
         threading.Thread(target=lambda: enrich(fetch_nodes()), daemon=True).start()

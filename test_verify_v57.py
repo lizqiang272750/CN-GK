@@ -13,7 +13,7 @@ state files) like test_verified_switch.py.
   W7  panel table: verified badge (non-favorite), failure mark, probe-only label
   W8  verify_round only verifies probe-passed nodes (not failed / unprobed)
   W9  current node (non-favorite) marked verified without building a tunnel
-  W10 _health_tick runs verify_round even with no favorites (5-min round)
+  W10 v5.21: verify moved to verify_loop (health tick no longer verifies); wake_verify() wakes the loop at once
   W11 verifying status written to standby during round, cleared after, last_verify recorded
   W12 switch busy leaves standby untouched
   W13 panel shows verifying node with progress + 验证中 badge
@@ -495,7 +495,7 @@ results.append(check("W9 current node verified without a new tunnel",
                      and not any(ev[0] == "start_idle" for ev in e.tun.log),
                      str((vs, e.tun.log))))
 
-# ---------------- W10: _health_tick runs verify_round with no favorites ----------------
+# ---------------- W10: v5.21 — verify moved to verify_loop; health tick no longer verifies ----------------
 e = Env(dual=True); e.install()
 e.set_current(JP)
 _probe_ok("203.0.113.21")
@@ -504,10 +504,22 @@ e.tun.exit_ok_ips = {"203.0.113.21"}
 _ctx = {"last_watch": 0, "last_fav": 0, "last_switchback_check": 0, "last_verify": 0}
 gc._health_tick({}, _ctx)
 vs = e.state["verify_status"].get("203.0.113.21", {})
-results.append(check("W10 health tick verifies probe-passed node with no favorites",
-                     vs.get("verified") is True, str(vs)))
-results.append(check("W10 health tick records last_verify",
-                     _ctx.get("last_verify", 0) > 0, str(_ctx)))
+results.append(check("W10 health tick no longer runs verify_round (verify_loop owns it)",
+                     vs.get("verified") is not True, str(vs)))
+results.append(check("W10 health tick leaves last_verify untouched",
+                     _ctx.get("last_verify", 0) == 0, str(_ctx)))
+# verify_round itself still verifies the probe-passed node when called directly (the loop's unit of work)
+n = gc.verify_round({})
+vs = e.state["verify_status"].get("203.0.113.21", {})
+results.append(check("W10 verify_round still verifies probe-passed node with no favorites",
+                     n >= 1 and vs.get("verified") is True, str(vs)))
+# wake_verify() wakes the loop immediately: _wait_wake returns at once when the event is set
+import gc_probe as _gcp10
+_gcp10.wake_verify()
+_t0 = time.time()
+_gcp10._wait_wake(30)
+results.append(check("W10 wake_verify wakes the verify loop immediately",
+                     time.time() - _t0 < 5, "%.2fs" % (time.time() - _t0)))
 
 # ---------------- W11: verifying status written to standby during round ----------------
 e = Env(dual=True); e.install()
@@ -1306,7 +1318,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.20" in _data53.get("ticker", "")
+                     and "v5.21" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 

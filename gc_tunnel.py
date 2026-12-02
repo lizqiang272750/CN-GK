@@ -6,9 +6,9 @@ import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, VERIFY_INTERVAL_SEC, load_json, p, save_json, set_switch
+from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, load_json, p, save_json, set_switch
 from gc_nodes import rank_score, hist_get
-from gc_probe import _dev_mark, _dev_table, fav_verify, verify_round, WHY_TEXT
+from gc_probe import _dev_mark, _dev_table, fav_verify, WHY_TEXT
 
 class Router:
     """封装 ip rule/route 操作；所有方法失败返回 False，绝不抛异常。"""
@@ -1182,7 +1182,7 @@ def watch_check():
 
 # ---------------------------------------------------------------- health loop
 def health_loop(cfg):
-    ctx = {"last_watch": 0, "last_fav": 0, "last_switchback_check": 0, "last_verify": 0}
+    ctx = {"last_watch": 0, "last_fav": 0, "last_switchback_check": 0}
     while True:
         time.sleep(30)
         try:
@@ -1285,20 +1285,17 @@ def _diagnose_disconnect(cur, cfg):
 
 def _health_tick(cfg, ctx):
     """健康检查单轮（供 health_loop 每 30 秒调用，也供测试直接调用）。
-    ctx 记 last_watch/last_fav/last_verify。失败累计 2 次后按模式自动重连——双隧道下
+    ctx 记 last_watch/last_fav/last_switchback_check。失败累计 2 次后按模式自动重连——双隧道下
     走 connect_node 的先连后断流程，旧隧道不断。"""
     add_event, enrich, exit_check, fetch_nodes, get_state, set_state = gc_common._bind("add_event", "enrich", "exit_check", "fetch_nodes", "get_state", "set_state")
     # v5.15：守候已拿掉（面板卡片 + 后台定时检查都停了，只通知不连接，
     # 没人用）。watch_check() 函数与 /watch 接口留着，以后想加回来只用
     # 把下面这三行和卡片贴回去。
-    # v5.12：fav_probe 已删除（收藏改点赞，队列不再由收藏驱动）。隧道验证
-    # 每 3 分钟一轮（见 verify_round）：本国优先、点赞优先，再按评分验轮探
-    # 通过的节点；不依赖有没有点赞。fav_verify 仍保留（测试用），生产路径
-    # 已由 verify_round 覆盖。
-    if time.time() - ctx.get("last_verify", 0) >= VERIFY_INTERVAL_SEC:
-        ctx["last_verify"] = time.time()
-        try: verify_round(cfg)
-        except Exception as ex: print("[verify] error:", ex, flush=True)
+    # v5.12：fav_probe 已删除（收藏改点赞，队列不再由收藏驱动）。fav_verify
+    # 仍保留（测试用），生产路径已由 verify_round 覆盖。
+    # v5.21：验证改由 verify_loop 常驻循环负责（备用隧道不停工），健康检查
+    # 不再每 3 分钟调一轮；改国家/模式时 /mode 调 wake_verify() 立刻叫醒循环，
+    # 下一轮马上按新国家排队。
     st = get_state(); cur = st.get("current")
     if not cur:
         if st.get("mode") == "auto": connect_node(cfg, None, "")
