@@ -434,7 +434,8 @@ def _api_state():
         _disc_txt = _disc.get("why_text", "") + ("," + _disc.get("action", "") if _disc.get("action") else "")
         if _disc.get("ip_changed"):
             _disc_txt += "（新 IP %s）" % _disc["ip_changed"]
-    # 冷备队列（v5.14：只认选定国，空了才按国家实力回落他国）。
+    # 冷备队列（v5.23：只认选定国，不再回落他国显示——切国家后立刻清空，验出一个进一个；
+    # 回落只留在自动切换内部（connect_node 选候选时仍先选定国、再他国已验证兜底），不断网）。
     _verified_nodes = [n for n in nodes if _verified(n["ip"])]
     def _qvms(ip):
         # v5.22：验证延时（vms，真实建隧道+验出口的毫秒数）；没测过（当前节点等）排最后。
@@ -444,25 +445,9 @@ def _api_state():
         # v5.22：队列按实测质量排——点赞优先，其余按验证延时从低到高，越快越靠前，
         # 排第一的就是最好的；评分只作平局。
         return (0 if n["ip"] in _likeset else 1, _qvms(n["ip"]), -float(n.get("rank", 0) or 0))
-    _q_fallback = None
+    _q_fallback = None  # v5.23：队列不再回落他国显示，恒为 None（字段保留兼容）。
     if _cc_cfg:
-        _q_in = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
-        if _q_in:
-            queue_nodes = _q_in
-        else:
-            _fb_cnt = {}
-            _fb_best = {}
-            for _n in _verified_nodes:
-                _c = (_n.get("cc") or "").upper()
-                _fb_cnt[_c] = _fb_cnt.get(_c, 0) + 1
-                _fb_best[_c] = max(_fb_best.get(_c, 0.0), float(_n.get("rank", 0) or 0))
-            queue_nodes = sorted(_verified_nodes,
-                                 key=lambda n: (-_fb_cnt.get((n.get("cc") or "").upper(), 0),
-                                                -_fb_best.get((n.get("cc") or "").upper(), 0.0),
-                                                0 if n["ip"] in _likeset else 1,
-                                                _qvms(n["ip"]),
-                                                -float(n.get("rank", 0) or 0)))
-            _q_fallback = (queue_nodes[0].get("cc") or "").upper() if queue_nodes else None
+        queue_nodes = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
     else:
         queue_nodes = sorted(_verified_nodes, key=_qkey)
     prb_q = get_probe()
@@ -487,10 +472,14 @@ def _api_state():
     _verified_n = sum(1 for n in _cc_nodes if _verified(n["ip"]))
     if _verified_n:
         qsum = "已验证可切换：%d 个（点切换基本秒连）" % _verified_n
-    elif queue_nodes:
-        qsum = "选定国暂无可切换，已回落 %s：共 %d 个" % (_q_fallback, len(_verified_nodes))
     else:
-        qsum = "暂无已验证可切换节点"
+        # v5.23：选定国暂无已验证——说清正在验证（第几个），并说明断开仍会兜底。
+        _vprog = ""
+        if _verifying_ip:
+            _done = (_verifying or {}).get("done") or ""
+            _total = (_verifying or {}).get("total") or ""
+            _vprog = "，正在验证 %s（第 %s/%s 个）" % (_verifying_ip, _done, _total) if _done and _total else "，正在验证 %s" % _verifying_ip
+        qsum = "%s 暂无已验证节点%s；主节点断开时仍会自动切到其他国家已验证节点兜底，不断网" % (_cc_cfg or "全局", _vprog)
     # 统计 + 原因统计（与 do_GET 同口径）。
     res_all = sum(1 for n in nodes if n.get("residential") is True)
     cc_all = len(set(n["cc"] for n in nodes))
@@ -544,7 +533,7 @@ def _api_state():
             ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—")
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.22</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.23</b>" % (
         tun_s, _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -769,7 +758,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.22</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.23</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -926,7 +915,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.22</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.23</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -949,25 +938,9 @@ class Panel(BaseHTTPRequestHandler):
             return float(_vm) if isinstance(_vm, (int, float)) else float("inf")
         def _qkey(n):
             return (0 if n["ip"] in _likeset else 1, _qvms(n["ip"]), -float(n.get("rank", 0) or 0))
-        _q_fallback = None
+        _q_fallback = None  # v5.23：队列不再回落他国显示，恒为 None。
         if _cc_cfg:
-            _q_in = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
-            if _q_in:
-                queue_nodes = _q_in
-            else:
-                _fb_cnt = {}
-                _fb_best = {}
-                for _n in _verified_nodes:
-                    _c = (_n.get("cc") or "").upper()
-                    _fb_cnt[_c] = _fb_cnt.get(_c, 0) + 1
-                    _fb_best[_c] = max(_fb_best.get(_c, 0.0), float(_n.get("rank", 0) or 0))
-                queue_nodes = sorted(_verified_nodes,
-                                     key=lambda n: (-_fb_cnt.get((n.get("cc") or "").upper(), 0),
-                                                    -_fb_best.get((n.get("cc") or "").upper(), 0.0),
-                                                    0 if n["ip"] in _likeset else 1,
-                                                    _qvms(n["ip"]),
-                                                    -float(n.get("rank", 0) or 0)))
-                _q_fallback = (queue_nodes[0].get("cc") or "").upper() if queue_nodes else None
+            queue_nodes = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
         else:
             queue_nodes = sorted(_verified_nodes, key=_qkey)
         queue_card = ""
@@ -1009,21 +982,19 @@ class Panel(BaseHTTPRequestHandler):
                     " cur" if is_cur else "", esc(ip), sub, dot_html, live, btns))
             if _verified_n:
                 qsum = "已验证可切换：%d 个（点切换基本秒连）" % _verified_n
-            elif queue_nodes:
-                qsum = "选定国暂无可切换，已回落 %s：共 %d 个" % (_q_fallback, len(_verified_nodes))
             else:
-                qsum = "暂无已验证可切换节点"
+                qsum = "%s 暂无已验证节点；主节点断开时仍会自动切到其他国家已验证节点兜底，不断网" % (_cc_cfg or "全局")
             _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
             <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
             <div class=mut style='margin-bottom:10px' id=q-sum>%s</div>
             <div id=q-rows>%s</div>
-            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其余按验证延时从低到高排，越快越靠前；验证延时是上次真实建隧道+验出口用的毫秒数，10 分钟复验时刷新）；主国家没有已验证的时，回落他国已验证（该国已验证数多、质量好的优先）。智能自动 / 固定国家模式下，主节点断开时按此队列顺序顺延连接；全部不可用时回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。</div></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
+            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其余按验证延时从低到高排，越快越靠前；验证延时是上次真实建隧道+验出口用的毫秒数，10 分钟复验时刷新）；切国家后队列立刻清空、只显示新国家，验出一个进一个。智能自动 / 固定国家模式下，主节点断开时先按此队列顺延，队列为空或都不可用时回落他国已验证节点、再回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。</div></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
         else:
             _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
             <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
-            <div class=mut id=q-sum>暂无已验证可切换节点 — 后台常驻验证（只验选定国家，选定国空了才回落他国），验证通过后这里会标出。点赞只是偏好，不决定谁进队列。</div><div id=q-rows></div></div>""" % _cc_label
+            <div class=mut id=q-sum>暂无已验证可切换节点 — 后台正在验证选定国家，验证通过一个这里就进一个；主节点断开时仍会自动切到其他国家已验证节点兜底，不断网。点赞只是偏好，不决定谁进队列。</div><div id=q-rows></div></div>""" % _cc_label
         hist = get_history()
         likeset = set(st.get("likes", []))
 

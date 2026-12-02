@@ -931,6 +931,25 @@ results.append(check("V60 layer is primary after switch-back to JP",
 results.append(check("V60 switch-back event recorded for JP",
                      any("自动切回主国家" in m and "JP" in m for m in e.events), str(e.events)))
 
+# ---------------- V61: v5.23 — auto-switch still falls back to other verified countries (display only) ----------------
+# 队列显示不再回落他国，但自动切换内部仍先选定国、再他国已验证兜底：US 一个已验证都没有，
+# 主节点断开时也要能切到已验证的 JP 节点，不断网（挑验证延时最快的那个）。
+e = Env(pool=[JP, JP2, US1], dual=True); e.install()
+e.set_current(JP, layer={"kind": "primary", "cc": "JP", "idx": 0})
+e.state["cc"] = "US"
+e.state["chain"] = ["US", "JP"]
+e.state["likes"] = []
+_now61 = time.time()
+e.state["verify_status"] = {
+    "138.64.209.183": {"verified": True, "vt": _now61, "vms": 200, "vexit": "138.64.209.183"},
+    "203.0.113.10": {"verified": True, "vt": _now61, "vms": 150, "vexit": "203.0.113.10"}}
+e.tun.ok_ips = {"138.64.209.183", "203.0.113.10", "203.0.113.21"}
+e.tun.exit_ok_ips = {"138.64.209.183", "203.0.113.10", "203.0.113.21"}
+r = gc.connect_node({}, None, "")
+results.append(check("V61 auto-select falls back to verified JP (fastest first) when no US node is verified",
+                     r is True and e.state["current"]["ip"] == "203.0.113.10",
+                     str(e.state.get("current"))))
+
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)

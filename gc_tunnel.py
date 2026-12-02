@@ -858,12 +858,14 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
             # 他国已验证不再是盲目兜底——只在选定国没有已验证时才按“国家实力”
             # （该国已验证数多、最高评分高）排进回落段。点赞只是偏好。
             by_ip = {n["ip"]: n for n in nodes}
+            def _vms0(ip):
+                # v5.23：验证延时（vms，真实建隧道+验出口的毫秒数）；没测过排最后。
+                _vm = (_vs0.get(ip) or {}).get("vms")
+                return float(_vm) if isinstance(_vm, (int, float)) else float("inf")
             def _vkey(n):
                 # v5.22：已验证节点按实测质量排——点赞优先，其余按验证延时（vms）从低到高，
                 # 与冷备队列同一顺序；没测过排最后，评分作平局。
-                _vm = (_vs0.get(n["ip"]) or {}).get("vms")
-                _vm = float(_vm) if isinstance(_vm, (int, float)) else float("inf")
-                return (0 if n["ip"] in likeset else 1, _vm, -float(n.get("rank", 0) or 0))
+                return (0 if n["ip"] in likeset else 1, _vms0(n["ip"]), -float(n.get("rank", 0) or 0))
             _verified_nodes = [n for n in nodes if _is_verified(n["ip"])]
             _chain0 = auto_chain() if not cc_hint else []
             # 选定国优先看 state['cc']（选择器/模式表单设的），没有才看链首。
@@ -875,6 +877,7 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                                  key=lambda n: (-_vcc_cnt.get(n["cc"], 0),
                                                 -_vcc_best.get(n["cc"], 0.0),
                                                 0 if n["ip"] in likeset else 1,
+                                                _vms0(n["ip"]),
                                                 -float(n.get("rank", 0) or 0)))
             else:
                 ver_in, ver_out = sorted(_verified_nodes, key=_vkey), []

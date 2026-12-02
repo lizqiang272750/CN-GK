@@ -1244,15 +1244,18 @@ results.append(check("W48 no fallback when the selected country still has a fres
                      _n48 == 0 and starts48 == [] and "138.64.209.183" not in e.state["verify_status"],
                      str((_n48, starts48))))
 
-# ---------------- W49: v5.14 — panel queue falls back to other countries when the selected country is empty ----------------
+# ---------------- W49: v5.23 — panel queue is empty (no fallback display) when the selected country has none ----------------
+# v5.14 的回落显示已取消：切到 US 后队列立刻清空，不再把 JP 已验证节点顶上来。
+# 回落只留在自动切换内部（见 V61），不断网。
 _now49 = time.time()
 _st49 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"], "current": _cur("203.0.113.21", "US", "United States"),
          "favorites": [], "fav_status": {},
          "verify_status": {"138.64.209.183": {"verified": True, "vt": _now49, "vms": 120, "vexit": "138.64.209.183"}},
          "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
 _html49 = render_panel(_st49, pool=[US1, US2, JP], path="/x/?meas=0")
-results.append(check("W49 queue falls back to JP verified when US has none",
-                     "已回落 JP" in _html49 and "138.64.209.183" in _html49, _html49[:2000]))
+results.append(check("W49 queue is empty (no JP fallback) when the selected country has no verified node",
+                     "已回落" not in _html49 and '<div id=q-rows></div>' in _html49
+                     and "暂无已验证可切换节点" in _html49, _html49[:2000]))
 
 # ---------------- W50: v5.14 — panel queue shows only the selected country when it has verified nodes ----------------
 _now50 = time.time()
@@ -1318,7 +1321,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.22" in _data53.get("ticker", "")
+                     and "v5.23" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -1465,6 +1468,31 @@ results.append(check("W61 queue sorted by verification latency (fastest first, r
                      _rows61 == ["203.0.113.42", "203.0.113.43", "203.0.113.41", "203.0.113.44"]
                      and _vms61 == [150, 300, 500, None],
                      str((_rows61, _vms61))))
+
+# ---------------- W62: v5.23 — cold queue shows only the selected country, no fallback display ----------------
+# 切到 US 后队列立刻清空（US 暂无已验证），不再把 JP 已验证节点顶上来显示；
+# US 验出一个，队列里就进一个。回落只留在自动切换内部（见 V61），不断网。
+_now62 = time.time()
+_st62 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"], "current": _cur("138.64.209.183", "JP", "Japan"),
+         "favorites": [], "fav_status": {},
+         "verify_status": {"138.64.209.183": {"verified": True, "vt": _now62, "vms": 200, "vexit": "138.64.209.183"}},
+         "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": [],
+         "dual": {"available": True, "active_dev": "geotun0", "standby_dev": "geotun1"}}
+_data62 = render_api(_st62, pool=[JP, US1, US2])
+_q62 = _data62.get("queue", {})
+results.append(check("W62 queue is empty when the selected country has no verified node (no JP fallback)",
+                     [r["ip"] for r in _q62.get("rows", [])] == []
+                     and _q62.get("verified_n") == 0
+                     and "US 暂无已验证节点" in _q62.get("sum", ""),
+                     str(_q62)))
+# US 验出一个，队列里就进一个（且只有它）
+_st62["verify_status"]["203.0.113.21"] = {"verified": True, "vt": _now62, "vms": 180, "vexit": "203.0.113.21"}
+_data62b = render_api(_st62, pool=[JP, US1, US2])
+_q62b = _data62b.get("queue", {})
+results.append(check("W62 queue shows only the newly verified US node once one verifies",
+                     [r["ip"] for r in _q62b.get("rows", [])] == ["203.0.113.21"]
+                     and _q62b.get("verified_n") == 1,
+                     str(_q62b)))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))
