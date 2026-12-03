@@ -168,6 +168,9 @@ class FakeSlot:
         self.up = False
         self.node = None
 
+    def is_up(self):
+        return bool(self.up and self.node is not None)
+
 
 class FakeDualTunnel:
     """Simulates DualTunnel: logs start_idle/verify/flip/stop_slot calls."""
@@ -284,7 +287,7 @@ class FakeDualTunnel:
         _why = self.exit_why.get(slot.node["ip"], "exit_tcp") if slot.node else "exit_tcp"
         return (None, _why)
 
-    def flip_to(self, slot):
+    def flip_to(self, slot, keep_old=False):
         self.log.append(("flip", slot.dev))
         if not self.is_dual or slot is None:
             return False
@@ -294,7 +297,7 @@ class FakeDualTunnel:
         self.router.set_route(slot.dev)
         self.router.activate(slot.dev)
         self.active = slot
-        if old is not None:
+        if old is not None and not keep_old:
             self.log.append(("stop_slot", old.dev))
             old.up = False
             old.node = None
@@ -635,8 +638,9 @@ e.state["likes"] = ["198.51.100.10"]
 e.state["verify_status"] = {"198.51.100.10": verified("198.51.100.10")}
 e.tun.ok_ips = {"198.51.100.10", "192.0.2.11"}
 e.tun.exit_ok_ips = {"198.51.100.10", "192.0.2.11"}
-e.exit_map["default"] = {"status": "success", "query": "192.0.2.11",
-                         "countryCode": "CA", "country": "Canada", "isp": "Test ISP"}
+# v5.25：出口检查不钉死——Env 默认的 exit_check 返回当前活动隧道的 IP（动态），
+# 换路后核对网关出口与新隧道出口是否一致才有意义；钉死成旧节点 IP 会让每次
+# 切换都被误判为“换路后出口不符”而回滚。
 _ctx = {"last_watch": 0, "last_fav": time.time(), "last_switchback_check": 0}
 gc._health_tick({}, _ctx)
 results.append(check("V17 switch-back returns to the primary US node",
@@ -918,8 +922,7 @@ e.state["verify_status"] = {
     "203.0.113.43": {"verified": True, "vt": _now60, "vms": 300, "vexit": "203.0.113.43"}}
 e.tun.ok_ips = {"203.0.113.41", "203.0.113.42", "203.0.113.43", "192.0.2.11"}
 e.tun.exit_ok_ips = {"203.0.113.41", "203.0.113.42", "203.0.113.43", "192.0.2.11"}
-e.exit_map["default"] = {"status": "success", "query": "192.0.2.11",
-                         "countryCode": "CA", "country": "Canada", "isp": "Test ISP"}
+# v5.25：出口检查不钉死（同 V17：动态返回当前活动隧道的 IP，换路后核对才有意义）。
 _ctx60 = {"last_watch": 0, "last_fav": time.time(), "last_switchback_check": 0}
 gc._health_tick({}, _ctx60)
 results.append(check("V60 switch-back uses cc=JP despite stale chain head US, picks fastest verified JP",
@@ -1005,6 +1008,101 @@ results.append(check("V63 exit-check failure banner names the reason and the bad
                      and _vs63.get("verified") is False
                      and _vs63.get("why") == "exit_tcp",
                      str(_sw63) + " | " + str(_vs63)))
+
+# ---------------- V64: v5.25 — post-swap gateway exit is E2 (Oracle) → rollback, banner names the reason, badge NOT cleared ----------------
+# 2026-12-03 晚的 15 分钟故障：翻转后流量实际走 E2 直连（161.153.83.216），面板与 gk
+# 顶上却已显示新节点。现换路后经网关（主标记）验一次实际出口：出口是 Oracle 机房 IP
+# → 翻转没生效，立刻翻回旧槽（旧隧道全程没停），不提交新当前节点；横幅写“换路后出口不符”；
+# 节点本身已证明可用（空闲槽验出口通过），按 v5.24 翻转失败的规则不摘徽标（route_flip 是本机类原因）。
+US_TGT = node("203.0.113.21", "US", "United States")
+e = Env(pool=[JP, JP2, US_TGT], dual=True); e.install()
+e.set_current(JP, layer={"kind": "primary", "cc": "JP", "idx": 0})
+e.state["cc"] = "US"
+e.state["chain"] = ["US", "JP"]
+e.state["likes"] = []
+_now64 = time.time()
+e.state["verify_status"] = {
+    "203.0.113.21": {"verified": True, "vt": _now64, "vms": 3539, "vexit": "203.0.113.21"},
+    "138.64.209.183": {"verified": True, "vt": _now64, "vms": 200, "vexit": "138.64.209.183"}}
+e.tun.ok_ips = {"203.0.113.21", "138.64.209.183"}
+e.tun.exit_ok_ips = {"203.0.113.21", "138.64.209.183"}
+# 网关实测出口是 E2 直连（Oracle），不是新隧道的出口 → 翻转未生效。
+e.exit_map["default"] = {"status": "success", "query": "161.153.83.216",
+                         "countryCode": "US", "country": "United States", "isp": "Oracle Corporation"}
+r = gc.connect_node({}, US_TGT, "", True)
+_sw64 = e.state.get("switch") or {}
+_vs64 = (e.state.get("verify_status") or {}).get("203.0.113.21") or {}
+results.append(check("V64 post-swap E2 exit rolls back, banner names the reason, badge kept",
+                     r is False
+                     and e.state["current"]["ip"] == "138.64.209.183"
+                     and "换路后出口不符" in _sw64.get("msg", "")
+                     and "当前连接保持" in _sw64.get("msg", "")
+                     and _vs64.get("verified") is True
+                     and _vs64.get("why") is None
+                     and any("换路后出口不符" in m and "已回滚原节点" in m for m in e.events),
+                     str(_sw64) + " | " + str(_vs64) + " | " + str(e.events)))
+results.append(check("V64 rollback restores the old tunnel (old slot still up, new slot stopped)",
+                     e.tun.active is e.tun.slot_a
+                     and e.tun.slot_a.up is True
+                     and e.tun.slot_a.node["ip"] == "138.64.209.183"
+                     and e.tun.slot_b.up is False,
+                     str([(s.dev, s.up, s.node["ip"] if s.node else None) for s in (e.tun.slot_a, e.tun.slot_b)])))
+
+# ---------------- V65: v5.25 — post-swap gateway exit is the OLD node's IP (flip did not take effect) → rollback ----------------
+# 主标记仍指到旧表：网关出口还是旧节点 JP 的 IP，与新隧道验出的出口不一致 → 翻转没生效，
+# 同样回滚。出口不是 Oracle 也能抓到（只比 IP 是否一致，不依赖 ISP 名字）。
+e = Env(pool=[JP, JP2, US_TGT], dual=True); e.install()
+e.set_current(JP, layer={"kind": "primary", "cc": "JP", "idx": 0})
+e.state["cc"] = "US"
+e.state["chain"] = ["US", "JP"]
+e.state["likes"] = []
+_now65 = time.time()
+e.state["verify_status"] = {
+    "203.0.113.21": {"verified": True, "vt": _now65, "vms": 3539, "vexit": "203.0.113.21"},
+    "138.64.209.183": {"verified": True, "vt": _now65, "vms": 200, "vexit": "138.64.209.183"}}
+e.tun.ok_ips = {"203.0.113.21", "138.64.209.183"}
+e.tun.exit_ok_ips = {"203.0.113.21", "138.64.209.183"}
+# 网关出口还是旧节点 JP 的 IP（翻转没生效，主标记仍指旧表）。
+e.exit_map["default"] = {"status": "success", "query": "138.64.209.183",
+                         "countryCode": "JP", "country": "Japan", "isp": "Test ISP"}
+r = gc.connect_node({}, US_TGT, "", True)
+_sw65 = e.state.get("switch") or {}
+_vs65 = (e.state.get("verify_status") or {}).get("203.0.113.21") or {}
+results.append(check("V65 post-swap exit still the old node rolls back and names the reason",
+                     r is False
+                     and e.state["current"]["ip"] == "138.64.209.183"
+                     and "换路后出口不符" in _sw65.get("msg", "")
+                     and _vs65.get("verified") is True
+                     and e.tun.active is e.tun.slot_a
+                     and e.tun.slot_b.up is False,
+                     str(_sw65) + " | " + str(_vs65)))
+
+# ---------------- V66: v5.25 — pre-warmed idle slot is reused (no rebuild) ----------------
+# 空闲槽已连着目标节点（预热）时，切换跳过建隧道、直接验出口再翻转。
+e = Env(pool=[JP, JP2, US_TGT], dual=True); e.install()
+e.set_current(JP, layer={"kind": "primary", "cc": "JP", "idx": 0})
+e.state["cc"] = "US"
+e.state["chain"] = ["US", "JP"]
+e.state["likes"] = []
+_now66 = time.time()
+e.state["verify_status"] = {
+    "203.0.113.21": {"verified": True, "vt": _now66, "vms": 3539, "vexit": "203.0.113.21"},
+    "138.64.209.183": {"verified": True, "vt": _now66, "vms": 200, "vexit": "138.64.209.183"}}
+e.tun.ok_ips = {"203.0.113.21", "138.64.209.183"}
+e.tun.exit_ok_ips = {"203.0.113.21", "138.64.209.183"}
+# 空闲槽（geotun1）已预热到目标 US 节点。
+e.tun.slot_b.up = True
+e.tun.slot_b.node = US_TGT
+r = gc.connect_node({}, US_TGT, "", True)
+results.append(check("V66 pre-warmed idle slot is reused, switch succeeds",
+                     r is True
+                     and e.state["current"]["ip"] == "203.0.113.21"
+                     and not any(ev[0] == "start_idle" and ev[2] == "203.0.113.21" for ev in e.tun.log)
+                     and any("空闲槽已预热" in m for m in e.events),
+                     str(e.state.get("current")) + " | " + str(e.tun.log) + " | " + str(e.events)))
+results.append(check("V66 pre-warmed switch commits the gateway-verified exit",
+                     e.state["current"].get("exit", {}).get("ip") == "203.0.113.21",
+                     str(e.state.get("current"))))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

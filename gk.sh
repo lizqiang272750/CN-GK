@@ -40,8 +40,20 @@ cur = st.get("current") or {}
 mode = st.get("mode") or cfg.get("mode") or "-"
 watch = st.get("watch") or cfg.get("watch") or []
 ip = cur.get("ip"); cc = cur.get("cc") or ""
+ex = cur.get("exit") or {}
+exip = ex.get("ip") or ""
+exisp = ex.get("isp") or ""
+# v5.25：顶上只认已核实的实际出口——节点 IP 不是出口 IP（家宽节点常因 NAT
+# 两者不同；翻转未生效时流量实际走 E2 直连，顶上再写节点 IP 就是误导）。
+# 实际出口与节点 IP 不同时两者都写；出口是 Oracle 机房 IP 时标 [E2 直连]。
+if exip and exip != ip:
+    disp = "%s (节点 %s)" % (exip, ip)
+else:
+    disp = ip or "未连接"
+if exip and "oracle" in exisp.lower():
+    disp += " [E2 直连]"
 print(" 出口: %s %s | 模式: %s | 守候: %s" % (
-    ip or "未连接", ("(" + cc + ")") if cc else "", mode,
+    disp, ("(" + cc + ")") if cc else "", mode,
     ",".join(watch) if watch else "无"))
 PY
 }

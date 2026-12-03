@@ -193,3 +193,15 @@ def switch_busy():
         return sw.get("status") == "connecting" and (time.time() - float(sw.get("ts", 0))) < 15
     except Exception:
         return False
+
+
+def is_oracle_exit(info):
+    """v5.25：出口是不是 E2 直连（机房 IP）——ip-api 的 isp/org 含 Oracle。
+    住宅节点正常出口的 ISP 是志愿者所在地的运营商，绝不会是 Oracle Cloud；
+    一旦是 Oracle，说明主标记（0x1）流量没进隧道表、漏到 E2 主表直连了。
+    换路后校验（gc_tunnel.try_one_dual）、健康检查漂移监测（_health_tick）、
+    面板 E2 直连警告都用它。纯函数，不读状态、不发网络。"""
+    if not isinstance(info, dict):
+        return False
+    hay = ("%s %s" % (info.get("isp") or "", info.get("org") or "")).lower()
+    return "oracle" in hay

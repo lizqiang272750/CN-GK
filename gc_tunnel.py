@@ -6,7 +6,7 @@ import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, load_json, p, save_json, set_switch
+from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, load_json, p, save_json, set_switch, is_oracle_exit
 from gc_nodes import rank_score, hist_get
 from gc_probe import _dev_mark, _dev_table, _verify_write, fav_verify, WHY_TEXT
 
@@ -258,15 +258,18 @@ class DualTunnel:
         cfg 在此不再使用（保留签名以兼容调用方与测试替身），超时用固定 8 秒。
         v5.9：失败分阶段返回原因码（见 slot_exit_check）。"""
         return slot_exit_check(slot.dev, 8)
-    def flip_to(self, slot):
-        """原子翻转主路由到 slot，再停旧活动槽。成功返回 True；失败则旧槽保持不动。"""
+    def flip_to(self, slot, keep_old=False):
+        """原子翻转主路由到 slot，再停旧活动槽。成功返回 True；失败则旧槽保持不动。
+        v5.25：keep_old=True 时只翻转路由、不停旧槽（换路后校验用）——校验通过后
+        调用方再停旧槽；校验不通过时可直接翻回旧槽（立刻回滚，旧隧道全程没断）。
+        旧槽的表路由也不清（留作温备），翻回或停槽时再清。"""
         if not self.is_dual or slot is None: return False
         old = self.active
         if old is slot: return True
         if not self.router.set_route(slot.dev): return False
         if not self.router.activate(slot.dev): return False
         self.active = slot
-        if old is not None:
+        if old is not None and not keep_old:
             old.stop()
             self.router.clear_route(old.dev)
         return True
@@ -1045,47 +1048,75 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                 TUNNEL.stop()
                 _fail_note(None, "出口验证失败", round((time.time() - t0) * 1000), stage="exit")
                 return False
+            # v5.25：单隧道也要验换路后出口——exit_check 走网关（主标记），若返回
+            # E2（Oracle）说明路由没生效、流量漏到直连，不能当作“已连接”提交。
+            # 单隧道下旧隧道已被停掉，无旧槽可回滚，停掉新隧道、走 connect_node
+            # 的回落（回切原节点 / 冷备节点）恢复上网。
+            if is_oracle_exit(info):
+                hist_update(node_key(n), False)
+                add_event("✗ %s 换路后出口仍为 E2 直连（%s），未切换" % (n["ip"], info.get("query")))
+                TUNNEL.stop()
+                _fail_note("route_flip", "换路后出口不符", round((time.time() - t0) * 1000),
+                           stage="flip", invalidate=False)
+                return False
             hist_update(node_key(n), True, ms)
             _commit_connected(n, info, ms)
             return True
         def try_one_dual(n):
             """v5 双隧道先连后断：在空闲槽上建新隧道、验出口，验过才原子翻转路由、
-            再停旧槽。任何一步失败都只停空闲槽，活动隧道全程不动，零断网。"""
+            再停旧槽。任何一步失败都只停空闲槽，活动隧道全程不动，零断网。
+            v5.25：空闲槽已预热到目标节点时直接复用（建隧道已做完），只验出口再翻转；
+            翻转后立刻经网关验实际出口（闭环校验），不符就翻回旧槽回滚。"""
             add_event("尝试连接 %s (%s, %s:%s/%s)…" % (n["ip"], n["cc"], n.get("remote_host") or n["ip"], n.get("port"), n.get("proto")))
             t0 = time.time()
-            slot, ok, reason = TUNNEL.start_idle(n)
-            ms = round((time.time() - t0) * 1000)
-            if not ok:
-                hist_update(node_key(n), False)
-                if reason == "dev":
-                    # v5.13：单个节点建隧道失败绝不能永久关闭双隧道——AUTH_FAILED 等
-                    # 节点侧拒绝也会让 tun 设备消失（进程退出即删设备），"dev" 并不能
-                    # 证明基础设施坏了。2026-11-30 17:07:44 断开切换时 70.79.233.9
-                    # 认证失败就被记成 dev，dual_available 被永久置 False，之后每轮
-                    # 验证在第一行守卫静默返回 0、切换全走单隧道，直到重启才恢复。
-                    # 只对本次切换回落单隧道重试，双隧道保持开启；设备真坏了，验证
-                    # 轮次会如实失败并打日志，不会静默停摆。
-                    print("[dual] %s 空闲槽建隧道失败（dev），本次回落单隧道，双隧道保持开启" % n["ip"], flush=True)
-                    add_event("空闲槽建隧道失败，本次回落单隧道")
-                    _fail_note("local_dev", "本机 tun 失败", ms, stage="start")
-                    if try_one_single(n):
-                        return True
-                    # 单隧道也失败：若它死在建隧道这步，很可能还是同一个 tun 问题，
-                    # 保留“本机 tun 失败”；若死在验出口，报验出口的失败。
-                    if _fail.get("stage") == "start":
+            # v5.25：预热复用——空闲槽已连着目标节点（预热）时跳过建隧道。
+            slot = None
+            _prewarmed = False
+            try:
+                _idle = TUNNEL.idle_slot()
+                if (_idle is not None and getattr(_idle, "node", None) is not None
+                        and _idle.node.get("ip") == n["ip"] and _idle.is_up()):
+                    _prewarmed = True
+            except Exception:
+                _prewarmed = False
+            if _prewarmed:
+                slot = _idle
+                ms = round((time.time() - t0) * 1000)
+                add_event("空闲槽已预热 %s，直接验出口" % n["ip"])
+            else:
+                slot, ok, reason = TUNNEL.start_idle(n)
+                ms = round((time.time() - t0) * 1000)
+                if not ok:
+                    hist_update(node_key(n), False)
+                    if reason == "dev":
+                        # v5.13：单个节点建隧道失败绝不能永久关闭双隧道——AUTH_FAILED 等
+                        # 节点侧拒绝也会让 tun 设备消失（进程退出即删设备），"dev" 并不能
+                        # 证明基础设施坏了。2026-11-30 17:07:44 断开切换时 70.79.233.9
+                        # 认证失败就被记成 dev，dual_available 被永久置 False，之后每轮
+                        # 验证在第一行守卫静默返回 0、切换全走单隧道，直到重启才恢复。
+                        # 只对本次切换回落单隧道重试，双隧道保持开启；设备真坏了，验证
+                        # 轮次会如实失败并打日志，不会静默停摆。
+                        print("[dual] %s 空闲槽建隧道失败（dev），本次回落单隧道，双隧道保持开启" % n["ip"], flush=True)
+                        add_event("空闲槽建隧道失败，本次回落单隧道")
                         _fail_note("local_dev", "本机 tun 失败", ms, stage="start")
+                        if try_one_single(n):
+                            return True
+                        # 单隧道也失败：若它死在建隧道这步，很可能还是同一个 tun 问题，
+                        # 保留“本机 tun 失败”；若死在验出口，报验出口的失败。
+                        if _fail.get("stage") == "start":
+                            _fail_note("local_dev", "本机 tun 失败", ms, stage="start")
+                        return False
+                    if reason == "busy":
+                        add_event("✗ %s 无空闲隧道（备用槽）" % n["ip"])
+                        _fail_note("local_resource", "无空闲隧道", ms, stage="start", invalidate=False)
+                        return False
+                    if reason == "node":
+                        add_event("✗ %s 节点无响应（备用槽）" % n["ip"])
+                        _fail_note("node_noresponse", "节点无响应", ms, stage="start")
+                        return False
+                    add_event("✗ %s 隧道建立失败（备用槽）" % n["ip"])
+                    _fail_note(None, "隧道建立失败", ms, stage="start")
                     return False
-                if reason == "busy":
-                    add_event("✗ %s 无空闲隧道（备用槽）" % n["ip"])
-                    _fail_note("local_resource", "无空闲隧道", ms, stage="start", invalidate=False)
-                    return False
-                if reason == "node":
-                    add_event("✗ %s 节点无响应（备用槽）" % n["ip"])
-                    _fail_note("node_noresponse", "节点无响应", ms, stage="start")
-                    return False
-                add_event("✗ %s 隧道建立失败（备用槽）" % n["ip"])
-                _fail_note(None, "隧道建立失败", ms, stage="start")
-                return False
             _st = get_state()
             _st["standby"] = {"dev": slot.dev, "ip": n["ip"], "cc": n["cc"], "status": "verifying"}
             set_state(_st)
@@ -1098,13 +1129,46 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                 _fail_note(_why, WHY_TEXT.get(_why, "原因未知") if _why else "出口验证失败",
                            round((time.time() - t0) * 1000), stage="exit")
                 return False
-            if not TUNNEL.flip_to(slot):
+            # v5.25：换路后闭环校验——verify_slot 用的是空闲槽自己的标记（0x2/0x3），
+            # 只证明新隧道本身通，不证明主标记（0x1）流量真走这条隧道。flip_to 只
+            # 查活动表里有路由，不查主标记是否真指到该表。2026-12-03 晚的 15 分钟
+            # 故障就是翻转后流量实际走 E2 直连（161.153.83.216），而面板与 gk 顶上
+            # 已显示新节点。翻转时先不断旧槽（keep_old），换路后用 exit_check
+            # （走网关 = 主标记 = 真实数据路径）验一次：出口是 E2（Oracle）或与
+            # 新隧道验出的出口不一致 → 翻转没生效，立刻翻回旧槽（旧隧道全程没停），
+            # 报换路失败，不提交新当前节点。exit_check 本身拿不到结果（ip-api 不通）
+            # 时不判失败——不确定的不回滚，健康检查 30 秒后会再验（漂移监测），
+            # 避免 ip-api 一抖就误回滚。校验通过后才停旧槽、提交。
+            _old = TUNNEL.active_slot()
+            if not TUNNEL.flip_to(slot, keep_old=True):
                 hist_update(node_key(n), False)
                 add_event("✗ %s 路由切换失败，当前连接保持" % n["ip"])
                 TUNNEL.stop_slot(slot)
                 _st = get_state(); _st["standby"] = None; set_state(_st)
                 _fail_note(None, "路由切换失败", round((time.time() - t0) * 1000), stage="flip", invalidate=False)
                 return False
+            _gw = exit_check(cfg)
+            _mismatch = False
+            if _gw and _gw.get("status") == "success":
+                if is_oracle_exit(_gw) or _gw.get("query") != info.get("query"):
+                    _mismatch = True
+            if _mismatch:
+                if _old is not None:
+                    TUNNEL.flip_to(_old)
+                else:
+                    TUNNEL.stop_slot(slot)
+                _st = get_state(); _st["standby"] = None; set_state(_st)
+                hist_update(node_key(n), False)
+                add_event("✗ %s 换路后出口不符（实际出口 %s，翻转未生效），已回滚原节点" % (
+                    n["ip"], _gw.get("query") if _gw else "未知"))
+                _fail_note("route_flip", "换路后出口不符", round((time.time() - t0) * 1000),
+                           stage="flip", invalidate=False)
+                return False
+            if _old is not None:
+                TUNNEL.stop_slot(_old)
+            # 网关实测的出口（与空闲槽验出的一致）更新鲜，用它做提交的出口。
+            if _gw and _gw.get("status") == "success":
+                info = _gw
             hist_update(node_key(n), True, ms)
             _commit_connected(n, info, ms, dev=slot.dev)
             return True
@@ -1374,6 +1438,8 @@ def _health_tick(cfg, ctx):
         # “切换中”就是这么来的。只在当前节点没变时更新出口信息。
         _st = get_state(); _cur = _st.get("current")
         _st["fail_count"] = 0
+        _drift = False
+        _was_direct = bool(_st.get("exit_direct"))
         if _cur and _cur.get("ip") == cur.get("ip"):
             old_ex = _cur.get("exit") or {}
             new_ex = {"ip": info.get("query"), "cc": info.get("countryCode"),
@@ -1385,7 +1451,40 @@ def _health_tick(cfg, ctx):
                 new_ex["speed_t"] = old_ex.get("speed_t")
             _cur["exit"] = new_ex
             _st["current"] = _cur
+            # v5.25：漂移监测——实测出口是 E2 直连（Oracle），但当前声称连着住宅节点
+            # = 主标记路由漏了、流量没进隧道。2026-12-03 晚就是这个状态静默持续了
+            # 十几分钟：健康检查只更新了出口 IP，没人触发重切。置 state['exit_direct']
+            # （面板显式警告），并按模式触发一次重切（5 分钟冷却，手动模式只警告、
+            # 不自动重切）。住宅节点正常出口绝不会是 Oracle，误报极低。
+            if is_oracle_exit(info):
+                _drift = True
+                _st["exit_direct"] = {"ip": info.get("query"),
+                                      "t": time.strftime("%H:%M:%S"),
+                                      "node": _cur.get("ip")}
+            else:
+                _st["exit_direct"] = None
         set_state(_st)
+        if _drift:
+            if not _was_direct:
+                add_event("出口漂移：当前节点 %s 实际出口为 E2 直连（%s，机房 IP），住宅节点未生效"
+                          % (cur.get("ip"), info.get("query")))
+            _mode = _st.get("mode", "manual")
+            if _mode != "manual":
+                _last = float(_st.get("last_drift_reswitch", 0) or 0)
+                if time.time() - _last >= 300:
+                    _st2 = get_state(); _st2["last_drift_reswitch"] = time.time(); set_state(_st2)
+                    add_event("出口漂移：正在重新切换（主标记路由漏到 E2 直连）")
+                    if _mode == "fixed-ip":
+                        _nodes = enrich(fetch_nodes())
+                        _tgt = next((x for x in _nodes if x["ip"] == cur.get("ip")), None)
+                        if _tgt:
+                            connect_node(cfg, _tgt)
+                        else:
+                            connect_node(cfg, None, "")
+                    elif _mode == "fixed-country":
+                        connect_node(cfg, None, _st.get("cc", ""))
+                    else:
+                        connect_node(cfg, None, "")
     else:
         # 同上：重读最新 state 再累加失败计数，避免覆盖切换写入的状态。
         # 若检查期间已切换到别的节点，本次结果作废，等下一轮再查新节点。

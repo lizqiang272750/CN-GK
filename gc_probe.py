@@ -58,9 +58,10 @@ WHY_TEXT = {
     "exit_tcp": "出口 TCP 不通",
     "exit_timeout": "出口太慢",
     "exit_service": "验出口服务故障",
+    "route_flip": "换路后出口不符",
 }
 # 不是节点的错：不累计连续失败次数，不淘汰。
-LOCAL_WHYS = {"local_dev", "local_resource", "exit_service"}
+LOCAL_WHYS = {"local_dev", "local_resource", "exit_service", "route_flip"}
 # v5.10：按原因的处置分组（方案第 3 节）。
 TRANSIENT_WHYS = {"node_noresponse", "exit_dns", "exit_tcp"}  # 暂时不行：连续 2 次才淘汰，TTL 缩到 30 分钟
 PERMANENT_WHYS = {"node_auth", "node_config"}  # 永久不行：1 次直接淘汰
@@ -156,7 +157,7 @@ def _fav_verify_write(ip, verified, ms, exit_ip, why=None):
     set_state(st)
 
 
-def _verify_tunnel(ip, n, cfg):
+def _verify_tunnel(ip, n, cfg, keep_up=False):
     """在空闲槽上对单个节点做真实隧道验证（verify_round 的公共原语）。
     调用方须已确认：双隧道可用、有活动隧道、无切换进行、已拿到 TUNNEL.lock
     （非阻塞）。返回 (verified, ms, exit_ip, why)：建隧道失败或验出口不过都记
@@ -164,7 +165,9 @@ def _verify_tunnel(ip, n, cfg):
     （finally），绝不留 OpenVPN 进程。
     v5.9：建隧道失败看 start_idle 的 reason + 空闲槽 OpenVPN 日志关键字
     （_build_why）；验出口失败看 slot_exit_check 的分段原因；当前节点健康
-    检查也在失败时，出口类失败改判为 exit_service（验出口服务故障，非节点之过）。"""
+    检查也在失败时，出口类失败改判为 exit_service（验出口服务故障，非节点之过）。
+    v5.25：keep_up=True 时验证通过后不留停该槽（预热用）——空闲槽保持连着
+    该节点，供切换时直接复用；验证失败时照常停槽（坏隧道不留）。"""
     TUNNEL, get_state = gc_common._bind("TUNNEL", "get_state")
     t0 = time.time()
     slot, ok, reason = TUNNEL.start_idle(n)
@@ -172,10 +175,12 @@ def _verify_tunnel(ip, n, cfg):
         try: TUNNEL.stop_slot(slot)
         except Exception: pass
         return (False, None, None, _build_why(slot, reason))
+    _ok = False
     try:
         info, why = TUNNEL.verify_slot(slot, cfg)
         ms = round((time.time() - t0) * 1000)
         if info and info.get("status") == "success":
+            _ok = True
             return (True, ms, info.get("query"), None)
         if why in ("exit_dns", "exit_tcp", "exit_timeout"):
             try:
@@ -186,8 +191,9 @@ def _verify_tunnel(ip, n, cfg):
     except Exception:
         return (False, None, None, "exit_tcp")
     finally:
-        try: TUNNEL.stop_slot(slot)
-        except Exception: pass
+        if not (keep_up and _ok):
+            try: TUNNEL.stop_slot(slot)
+            except Exception: pass
 
 
 def fav_verify(cfg=None):
@@ -262,6 +268,83 @@ def _wait_wake(secs):
     _VERIFY_WAKE.wait(timeout=secs)
     _VERIFY_WAKE.clear()
 
+def _prewarm_top(cfg):
+    """v5.25：空闲槽预热（闭环“执行”的一环）——验证循环空闲（本轮无过期候选）
+    时，把空闲槽连到冷备队列排第一的已验证节点并保持，不断开。切换时
+    try_one_dual 若发现空闲槽已连着目标节点，直接跳过建隧道、只验出口再
+    翻转，切换更快；旧隧道在翻转前全程不断（先连后断）。
+    预热是尽力而为：验证要用到空闲槽时 start_idle 会先停掉它；切换目标不是
+    预热节点时也一样先停掉重建；预热节点变质时切换的 verify_slot 会验出失败、
+    走正常流程。只在验证循环空闲时做一次（每 30 秒空闲周期最多一次），不与
+    验证抢槽、不加第三条隧道、不加重 E2 负担。成功时把 standby 写成“已预热”
+    （带 since，面板 10 分钟后视为过期）；失败时只记验证记录、不留槽。"""
+    TUNNEL, get_state, set_state, enrich, fetch_nodes, switch_busy = gc_common._bind(
+        "TUNNEL", "get_state", "set_state", "enrich", "fetch_nodes", "switch_busy")
+    if not getattr(TUNNEL, "is_dual", False):
+        return False
+    if getattr(TUNNEL, "active_slot", lambda: None)() is None:
+        return False
+    try:
+        if switch_busy():
+            return False
+    except Exception:
+        pass
+    st = get_state()
+    cc_cfg = (st.get("cc") or "").upper()
+    likeset = set(x for x in st.get("likes", []) if x)
+    cur_ip = (st.get("current") or {}).get("ip")
+    vstat = st.get("verify_status", {}) or {}
+
+    def _verified(ip):
+        v = vstat.get(ip) or {}
+        try:
+            return v.get("verified") is True and (time.time() - float(v.get("vt", 0) or 0)) < VERIFY_TTL_SEC
+        except Exception:
+            return False
+
+    def _vms(ip):
+        vm = (vstat.get(ip) or {}).get("vms")
+        return float(vm) if isinstance(vm, (int, float)) else float("inf")
+
+    try:
+        nodes = enrich(fetch_nodes())
+    except Exception:
+        return False
+    # 队首：选定国已验证节点，按队列同一顺序（点赞优先、验证延时从低到高、评分平局）。
+    cands = [n for n in nodes if _verified(n["ip"]) and n["ip"] != cur_ip
+             and (not cc_cfg or (n.get("cc") or "").upper() == cc_cfg)]
+    if not cands:
+        return False
+    cands.sort(key=lambda n: (0 if n["ip"] in likeset else 1, _vms(n["ip"]),
+                              -float(n.get("rank", 0) or 0)))
+    top = cands[0]
+    # 空闲槽已连着队首：不用重建（已预热）。
+    try:
+        idle = TUNNEL.idle_slot()
+        if (idle is not None and getattr(idle, "node", None) is not None
+                and idle.node.get("ip") == top["ip"] and idle.is_up()):
+            return True
+    except Exception:
+        pass
+    if not TUNNEL.lock.acquire(blocking=False):
+        return False
+    try:
+        verified, ms, exit_ip, why = _verify_tunnel(top["ip"], top, cfg, keep_up=True)
+        _verify_write(top["ip"], verified, ms, exit_ip, why)
+        if verified:
+            _st = get_state()
+            _idle = TUNNEL.idle_slot()
+            _st["standby"] = {"dev": _idle.dev if _idle is not None else "",
+                              "ip": top["ip"], "cc": top["cc"], "status": "已预热",
+                              "since": time.time()}
+            set_state(_st)
+            print("[prewarm] 空闲槽已预热 %s（%s）" % (top["ip"], top["cc"]), flush=True)
+            return True
+        return False
+    finally:
+        TUNNEL.lock.release()
+
+
 def verify_loop(cfg=None):
     """v5.21：验证常驻循环——备用隧道不停工。
     上一轮验完歇 VERIFY_GAP_SEC（10 秒）就排下一轮，有过期候选就一直验下去；
@@ -282,6 +365,14 @@ def verify_loop(cfg=None):
             except Exception:
                 pass
             n = verify_round(cfg)
+            if not n:
+                # v5.25：本轮无过期候选（空闲）时预热空闲槽到队首已验证节点——
+                # 切换时可直接复用，旧隧道不断。预热本身守门（双隧道/有活动隧道/
+                # 无切换/锁空闲），不满足就直接跳过，不阻塞循环。
+                try:
+                    _prewarm_top(cfg)
+                except Exception as ex:
+                    print("[prewarm] error:", ex, flush=True)
             _wait_wake(VERIFY_GAP_SEC if n else VERIFY_EMPTY_GAP_SEC)
         except Exception as ex:
             print("[verify] loop error:", ex, flush=True)

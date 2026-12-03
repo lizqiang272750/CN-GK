@@ -22,9 +22,9 @@ import gc_nodes
 import gc_probe
 import gc_tunnel
 import gc_panel
-from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy
+from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit
 from gc_nodes import _fetch_one, fetch_nodes, evict_node, parse_remote, node_key, hist_get, enrich, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
-from gc_probe import probe_node, _dev_table, _dev_mark, fav_verify, verify_round, verify_loop, wake_verify, get_probe, probe_sweep, probe_loop
+from gc_probe import probe_node, _dev_table, _dev_mark, fav_verify, verify_round, verify_loop, wake_verify, _prewarm_top, get_probe, probe_sweep, probe_loop
 from gc_tunnel import Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, slot_exit_check, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, auto_chain
 from gc_panel import esc, flag
 
@@ -293,6 +293,12 @@ document.querySelectorAll("[data-count]").forEach(function(el){
         if(c.disc){disc.style.display="";disc.innerHTML="上次断开 <b>"+esc(c.disc.t)+"</b> · "+esc(c.disc.ip)+" · "+esc(c.disc.text);}
         else{disc.style.display="none";}
       }
+      // v5.25：E2 直连警告（出口漂移时显式提示，不再把住宅节点当出口显示）。
+      var ew=document.getElementById("m-exitwarn");
+      if(ew){
+        if(c.exit_direct){ew.style.display="";ew.textContent="⚠ "+(c.exit_warn||"当前为 E2 直连（机房 IP）");}
+        else{ew.style.display="none";}
+      }
     }
     if(d.queue){
       setText("q-sum",d.queue.sum);
@@ -347,6 +353,9 @@ def _api_state():
     _vstat = st.get("verify_status", {})
     _likeset = set(x for x in st.get("likes", []) if x)
     _cc_cfg = (st.get("cc") or "").upper()
+    # v5.25：出口漂移（E2 直连）——实测出口是 Oracle 机房 IP，但当前声称连着住宅节点。
+    # 面板顶上只认已核实的出口：横幅“切换成功”自愈、当前卡片警告都以它为准。
+    _exit_direct = bool(cur) and is_oracle_exit((cur or {}).get("exit") or {})
     try:
         nodes = enrich(fetch_nodes())
     except Exception:
@@ -399,6 +408,12 @@ def _api_state():
         if not _since or time.time() - _since <= 120:
             _verifying = _sb
     _verifying_ip = _verifying.get("ip") if _verifying else None
+    # v5.25：预热过期——“已预热”超过 10 分钟未用，按过期算（空闲），不显示旧节点。
+    if isinstance(_sb, dict) and _sb.get("status") == "已预热":
+        try: _psince = float(_sb.get("since") or 0)
+        except Exception: _psince = 0
+        if _psince and time.time() - _psince > 600:
+            _sb = None
     if _dual.get("available"):
         _act = (cur or {}).get("dev") or _dual.get("active_dev") or TUN_DEV_A
         _sbd = _dual.get("standby_dev") or (TUN_DEV_B if _act == TUN_DEV_A else TUN_DEV_A)
@@ -515,7 +530,9 @@ def _api_state():
         _target = sw.get("target", "")
         if _status == "connecting":
             _age = time.time() - float(sw.get("ts", 0) or 0)
-            if cur and _target and cur.get("ip") == _target:
+            # v5.25：自愈只认“节点已是目标且出口已核实是住宅出口”——出口还是 E2 直连时
+            # 切换其实没生效，不能报“切换成功”，继续显示“切换中”（120 秒后报超时）。
+            if cur and _target and cur.get("ip") == _target and not _exit_direct:
                 _status = "success"
                 _msg = "已连接 %s（%s），切换成功" % (cur["ip"], cur.get("cc", ""))
             elif _age > 120:
@@ -533,7 +550,7 @@ def _api_state():
             ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—")
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.24</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.25</b>" % (
         tun_s, _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -580,6 +597,10 @@ def _api_state():
             "tun": _act, "standby": _sb_txt,
             "disc": _disc_out,
             "liked": bool(cur.get("ip") in _likeset),
+            # v5.25：E2 直连警告（出口漂移时面板显式提示，不再把住宅节点当出口显示）。
+            "exit_direct": _exit_direct,
+            "exit_warn": ("无可用住宅节点，当前为 E2 直连（机房 IP）" if _verified_n == 0
+                          else "当前为 E2 直连（机房 IP），住宅节点未生效") if _exit_direct else "",
         } if cur else None),
         "queue": {"verified_n": _verified_n, "total_n": len(_cc_nodes),
                   "fallback_cc": _q_fallback, "sum": qsum, "rows": _qrows,
@@ -656,6 +677,8 @@ class Panel(BaseHTTPRequestHandler):
         # 勾上时提交两个值，取后一个；直接打开页面无参数时默认开启）。
         meas_only = (q.get("meas") or ["1"])[-1] == "1"
         st = get_state(); cur = st.get("current")
+        # v5.25：出口漂移（E2 直连）——实测出口是 Oracle 机房 IP，但当前声称连着住宅节点。
+        _exit_direct = bool(cur) and is_oracle_exit((cur or {}).get("exit") or {})
         # v5.12：收藏改点赞——已验证判断不再按收藏分 TTL，按“本国/他国”分：
         # 本国（用户设定的国家，state['cc']）30 分钟，他国 2 小时。
         # fav_status 是 v5.6 的旧位置，留作兼容读（两处取时间较新的一条为准）。
@@ -758,7 +781,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.24</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.25</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -790,6 +813,12 @@ class Panel(BaseHTTPRequestHandler):
             else:
                 _sb = None  # 过期的验证状态当作不存在，按空闲显示（否则 elif _sb 会原样渲染旧状态）
         _verifying_ip = _verifying.get("ip") if _verifying else None
+        # v5.25：预热过期——“已预热”超过 10 分钟未用，按过期算（空闲），不显示旧节点。
+        if isinstance(_sb, dict) and _sb.get("status") == "已预热":
+            try: _psince = float(_sb.get("since") or 0)
+            except Exception: _psince = 0
+            if _psince and time.time() - _psince > 600:
+                _sb = None
         if _dual.get("available"):
             _act = (cur or {}).get("dev") or _dual.get("active_dev") or TUN_DEV_A
             _sbd = _dual.get("standby_dev") or (TUN_DEV_B if _act == TUN_DEV_A else TUN_DEV_A)
@@ -846,7 +875,19 @@ class Panel(BaseHTTPRequestHandler):
                     esc(_disc.get("t", "")), esc(_disc.get("ip", "")), esc(_disc_text))
             else:
                 _disc_html = "<div class=disc id=m-disc style='display:none'></div>"
-            status = status.replace("<div class=actions>", _disc_html + "<div class=actions>", 1)
+            # v5.25：E2 直连警告（换路后出口漂移时显式提示，不再把住宅节点当出口显示）。
+            # v5.14 同理：始终渲染（没有时隐藏），实时轮询才能在漂移后把它填出来。
+            # 队列为空时写“无可用住宅节点，当前为 E2 直连（机房 IP）”，有已验证节点时
+            # 写“当前为 E2 直连（机房 IP），住宅节点未生效”。
+            if _exit_direct:
+                _vn = sum(1 for n in nodes if _verified(n["ip"])
+                          and (not _cc_cfg or (n.get("cc") or "").upper() == _cc_cfg))
+                _warn_txt = ("无可用住宅节点，当前为 E2 直连（机房 IP）" if _vn == 0
+                             else "当前为 E2 直连（机房 IP），住宅节点未生效")
+                _exitwarn_html = "<div class=disc id=m-exitwarn>⚠ %s</div>" % esc(_warn_txt)
+            else:
+                _exitwarn_html = "<div class=disc id=m-exitwarn style='display:none'></div>"
+            status = status.replace("<div class=actions>", _disc_html + _exitwarn_html + "<div class=actions>", 1)
         else:
             status = """<div class='hud ring'><div class=inner><span class=c3></span><span class=c4></span>
             <h2>当前出口节点 <span class=tag>OFFLINE</span></h2>
@@ -915,7 +956,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.24</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.25</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1082,7 +1123,8 @@ class Panel(BaseHTTPRequestHandler):
             _target = sw.get("target", "")
             if _status == "connecting":
                 _age = time.time() - float(sw.get("ts", 0) or 0)
-                if cur and _target and cur.get("ip") == _target:
+                # v5.25：同 _api_state——自愈只认“节点已是目标且出口已核实是住宅出口”。
+                if cur and _target and cur.get("ip") == _target and not _exit_direct:
                     _status = "success"
                     _msg = "已连接 %s（%s），切换成功" % (cur["ip"], cur.get("cc", ""))
                 elif _age > 120:

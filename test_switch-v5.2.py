@@ -511,6 +511,9 @@ class FakeSlot:
         self.up = False
         self.node = None
 
+    def is_up(self):
+        return bool(self.up and self.node is not None)
+
 class FakeDualTunnel:
     """模拟 DualTunnel：log 按顺序记录所有操作（start_idle/verify/flip/stop_slot/
     stop/start），用 ok_ips / exit_ok_ips / dev_fail_ips 控制成败。"""
@@ -606,7 +609,7 @@ class FakeDualTunnel:
                     "countryCode": "JP", "country": "Japan", "isp": "Test ISP"}, None)
         _why = self.exit_why.get(slot.node["ip"], "exit_tcp") if slot.node else "exit_tcp"
         return (None, _why)
-    def flip_to(self, slot):
+    def flip_to(self, slot, keep_old=False):
         self.log.append(("flip", slot.dev))
         if not self.is_dual or slot is None: return False
         old = self.active
@@ -614,7 +617,7 @@ class FakeDualTunnel:
         self.router.set_route(slot.dev)
         self.router.activate(slot.dev)
         self.active = slot
-        if old is not None:
+        if old is not None and not keep_old:
             self.log.append(("stop_slot", old.dev))
             old.up = False; old.node = None
             self.router.clear_route(old.dev)

@@ -117,6 +117,9 @@ class FakeSlot:
         # v5.9：假槽也有日志名，_build_why 读日志关键字用（W19 写假日志）。
         self.log_name = "openvpn.log" if dev == "geotun0" else "openvpn2.log"
 
+    def is_up(self):
+        return bool(self.up and self.node is not None)
+
 
 class FakeDualTunnel:
     """Simulates DualTunnel for verify_round: start_idle/verify/stop_slot."""
@@ -187,8 +190,9 @@ class FakeDualTunnel:
         _why = self.exit_why.get(slot.node["ip"], "exit_tcp") if slot.node else "exit_tcp"
         return (None, _why)
 
-    def flip_to(self, slot):
+    def flip_to(self, slot, keep_old=False):
         # v5.10：connect_node 先连后断用。照 test_verified_switch.py 的同名桩。
+        # v5.25：keep_old=True 时只翻转路由、不停旧槽（换路后校验用）。
         self.log.append(("flip", slot.dev))
         if not self.is_dual or slot is None:
             return False
@@ -197,7 +201,7 @@ class FakeDualTunnel:
             return True
         self.router.setup()
         self.active = slot
-        if old is not None:
+        if old is not None and not keep_old:
             self.log.append(("stop_slot", old.dev))
             old.up = False
             old.node = None
@@ -1321,7 +1325,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.24" in _data53.get("ticker", "")
+                     and "v5.25" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -1493,6 +1497,117 @@ results.append(check("W62 queue shows only the newly verified US node once one v
                      [r["ip"] for r in _q62b.get("rows", [])] == ["203.0.113.21"]
                      and _q62b.get("verified_n") == 1,
                      str(_q62b)))
+
+# ---------------- W63: v5.25 — pre-warm: idle slot connects to the top verified node and stays up ----------------
+JP2 = node("203.0.113.10", "JP", "Japan", rank=800)
+e = Env(pool=[JP, JP2], dual=True); e.install()
+e.set_current(JP)
+e.state["cc"] = "JP"
+_now63 = time.time()
+e.state["verify_status"] = {"203.0.113.10": {"verified": True, "vt": _now63, "vms": 150, "vexit": "203.0.113.10"}}
+e.tun.ok_ips = {"203.0.113.10"}
+e.tun.exit_ok_ips = {"203.0.113.10"}
+r63 = gc._prewarm_top({})
+_sb63 = e.state.get("standby") or {}
+results.append(check("W63 pre-warm connects the idle slot to the top verified node and keeps it up",
+                     r63 is True
+                     and e.tun.slot_b.up is True
+                     and e.tun.slot_b.node["ip"] == "203.0.113.10"
+                     and _sb63.get("status") == "已预热"
+                     and _sb63.get("ip") == "203.0.113.10"
+                     and e.tun.active is e.tun.slot_a,
+                     str(_sb63) + " | " + str(e.tun.log)))
+results.append(check("W63 second pre-warm reuses the already-warmed slot (no rebuild)",
+                     gc._prewarm_top({}) is True
+                     and [ev for ev in e.tun.log if ev[0] == "start_idle"].__len__() == 1,
+                     str(e.tun.log)))
+# 队列为空（无已验证节点）时不预热。
+e2 = Env(pool=[JP], dual=True); e2.install()
+e2.set_current(JP)
+e2.state["cc"] = "JP"
+e2.state["verify_status"] = {}
+results.append(check("W63 no pre-warm when the queue is empty",
+                     gc._prewarm_top({}) is False and e2.tun.slot_b.up is False,
+                     str(e2.tun.log)))
+
+# ---------------- W64: v5.25 — panel shows E2-direct warning; banner does not self-heal to success on a drifted exit ----------------
+# 当前节点是 JP 住宅节点，但实测出口是 Oracle 机房 IP（161.153.83.216）= 流量漏到 E2 直连。
+# 队列为空（无已验证节点）→ 警告写“无可用住宅节点，当前为 E2 直连（机房 IP）”。
+_cur64 = _cur("138.64.209.183", "JP", "Japan")
+_cur64["exit"] = {"ip": "161.153.83.216", "cc": "US", "country": "United States",
+                  "isp": "Oracle Corporation", "checked": "12:00:00"}
+_st64 = {"mode": "auto", "cc": "JP", "chain": ["JP", "US"], "current": _cur64,
+         "favorites": [], "fav_status": {},
+         "verify_status": {},
+         "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": [],
+         "dual": {"available": True, "active_dev": "geotun0", "standby_dev": "geotun1"},
+         "switch": {"status": "connecting", "target": "138.64.209.183", "cc": "JP",
+                    "msg": "正在切换到 138.64.209.183（JP）…", "t": "12:00:00", "ts": time.time()}}
+_data64 = render_api(_st64, pool=[JP])
+results.append(check("W64 /api/state flags E2-direct exit and names it (empty queue wording)",
+                     _data64.get("current", {}).get("exit_direct") is True
+                     and "无可用住宅节点，当前为 E2 直连（机房 IP）" in _data64.get("current", {}).get("exit_warn", ""),
+                     str(_data64.get("current"))))
+# 队列里有已验证节点时，警告换一种说法（有后路，正在重切）。
+_st64c = dict(_st64, verify_status={"138.64.209.183": {"verified": True, "vt": time.time(), "vms": 200, "vexit": "138.64.209.183"}})
+_data64c = render_api(_st64c, pool=[JP])
+results.append(check("W64 E2-direct with verified nodes in queue uses the other wording",
+                     _data64c.get("current", {}).get("exit_direct") is True
+                     and "当前为 E2 直连（机房 IP），住宅节点未生效" in _data64c.get("current", {}).get("exit_warn", ""),
+                     str(_data64c.get("current"))))
+results.append(check("W64 banner does NOT self-heal to success while the exit is E2-direct",
+                     (_data64.get("switch") or {}).get("status") == "connecting",
+                     str(_data64.get("switch"))))
+_html64 = render_panel(_st64, pool=[JP])
+results.append(check("W64 panel current card shows the E2-direct warning",
+                     'id=m-exitwarn' in _html64 and "E2 直连" in _html64,
+                     _html64[_html64.find("m-exitwarn") - 100:_html64.find("m-exitwarn") + 200]))
+# 出口正常（住宅 ISP）时：不警告，横幅自愈回“切换成功”。
+_cur64b = _cur("138.64.209.183", "JP", "Japan")
+_st64b = dict(_st64, current=_cur64b)
+_data64b = render_api(_st64b, pool=[JP])
+results.append(check("W64 residential exit: no warning, banner self-heals to success",
+                     _data64b.get("current", {}).get("exit_direct") is False
+                     and (_data64b.get("switch") or {}).get("status") == "success",
+                     str(_data64b.get("current")) + " | " + str(_data64b.get("switch"))))
+_html64b = render_panel(_st64b, pool=[JP])
+results.append(check("W64 residential exit: warning div hidden in the panel",
+                     'id=m-exitwarn style=\'display:none\'' in _html64b or 'id=m-exitwarn style="display:none"' in _html64b,
+                     _html64b[_html64b.find("m-exitwarn") - 100:_html64b.find("m-exitwarn") + 100]))
+
+# ---------------- W65: v5.25 — health tick drift: Oracle exit while a residential node is claimed ----------------
+# 手动模式：只警告、不自动重切（等用户处理），当前节点不动。
+e = Env(pool=[JP], dual=True); e.install()
+e.set_current(JP)
+e.state["mode"] = "manual"
+e.exit_map["default"] = {"status": "success", "query": "161.153.83.216",
+                         "countryCode": "US", "country": "United States", "isp": "Oracle Corporation"}
+_ctx65 = {"last_watch": time.time(), "last_fav": time.time(), "last_verify": time.time(), "last_switchback_check": time.time()}
+gc._health_tick({}, _ctx65)
+_ed65 = e.state.get("exit_direct") or {}
+results.append(check("W65 drift detected: exit_direct flag set, event recorded, no auto re-switch in manual mode",
+                     _ed65.get("ip") == "161.153.83.216"
+                     and _ed65.get("node") == "138.64.209.183"
+                     and any("出口漂移" in m for m in e.events)
+                     and e.state.get("current", {}).get("ip") == "138.64.209.183"
+                     and not e.state.get("last_drift_reswitch"),
+                     str(_ed65) + " | " + str(e.events)))
+# 智能自动：漂移触发一次重切（5 分钟冷却内只试一次），重切被记录。
+e.state["mode"] = "auto"
+e.tun.ok_ips = {"138.64.209.183"}
+e.tun.exit_ok_ips = {"138.64.209.183"}
+gc._health_tick({}, _ctx65)
+results.append(check("W65 auto mode: drift triggers one re-switch attempt (recorded, cooldown-guarded)",
+                     bool(e.state.get("last_drift_reswitch"))
+                     and any("正在重新切换" in m for m in e.events),
+                     str(e.state.get("last_drift_reswitch")) + " | " + str(e.events)))
+# 出口恢复住宅 ISP 后，漂移标记清除。
+e.exit_map["default"] = {"status": "success", "query": "138.64.209.183",
+                         "countryCode": "JP", "country": "Japan", "isp": "Test ISP"}
+gc._health_tick({}, _ctx65)
+results.append(check("W65 drift flag clears once the exit is residential again",
+                     not e.state.get("exit_direct"),
+                     str(e.state.get("exit_direct"))))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))
