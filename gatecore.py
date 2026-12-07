@@ -334,7 +334,8 @@ document.querySelectorAll("[data-count]").forEach(function(el){
     }
   }
   function poll(){
-    if(document.hidden)return;
+    // v5.26：后台也继续拉——页面切到后台时不断轮询，连接保持热的，回来不用等隧道重建。
+    // 桌面浏览器会把后台定时器节流到约 1 分钟一次（不断即可）；iOS 会直接挂起后台标签页，改了也拉不到，那边仍会慢。
     fetch(BASE+"/api/state",{credentials:"same-origin"}).then(function(r){return r.json();}).then(update).catch(function(){});
   }
   setInterval(poll,3000);
@@ -550,7 +551,7 @@ def _api_state():
             ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—")
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.25</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.26</b>" % (
         tun_s, _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -781,7 +782,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.25</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.26</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -956,7 +957,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.25</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.26</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)

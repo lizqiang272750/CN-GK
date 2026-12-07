@@ -1325,7 +1325,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.25" in _data53.get("ticker", "")
+                     and "v5.26" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -1608,6 +1608,14 @@ gc._health_tick({}, _ctx65)
 results.append(check("W65 drift flag clears once the exit is residential again",
                      not e.state.get("exit_direct"),
                      str(e.state.get("exit_direct"))))
+
+# ---------------- W66: v5.26 — panel keeps polling when the tab is in the background ----------------
+# 闲置十几分钟后点刷新要等 ~20 秒：poll() 里有 if(document.hidden)return，后台一停拉，
+# 代理隧道就冷了，回来要重建。去掉这句，后台也继续拉（桌面浏览器节流到约 1 分钟一次，不断即可）。
+results.append(check("W66 panel poll() has no document.hidden guard (background polling stays on)",
+                     "if(document.hidden)return;" not in gc.SCRIPTS
+                     and "setInterval(poll,3000)" in gc.SCRIPTS,
+                     "document.hidden" in gc.SCRIPTS))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))
