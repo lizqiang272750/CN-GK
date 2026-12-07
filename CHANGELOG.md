@@ -2,6 +2,17 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## 2026-12-07 — Hysteria2 第三入口（基础设施，不改 gatecore 代码）
+
+**给 gatecore 加第三个入口：Hysteria2 端口跳跃 + Salamander 混淆，走 gatecore 网关出 VPN Gate**：运营商常按五元组流表对单端口 UDP 大流限速，跳跃把一条大流拆成多条小流；QUIC 连接迁移换端口不断线。入口只改善抗限速，不改变出口 IP（还是 gatecore / VPN Gate 的住宅出口）。日常用 v2rayN 的 gatecore-hy2 节点（sing_box 内核）。
+
+- **部署**：Hysteria2 v2.14.0，E2 上监听 UDP 36000-36999（内置端口跳跃），Salamander 混淆，masquerade 到 www.bing.com；出站走 gatecore 本地网关 127.0.0.1:18500（SOCKS5，需认证），gatecore 代码不改、不重启。甲骨文安全列表已放行 UDP 36000-36999。
+- **根因：实例自带 nft 防火墙拦了 UDP**：一开始官方客户端和 v2rayN 都连不上（timeout），密码和配置都对，tcpdump 证明包已到 E2。根因是 E2 实例自带的 nftables INPUT 链只放行 TCP 80/8443/443/22 + 已建立连接 + ICMP + 回环，末尾全部拒绝，没有放行 UDP 36000-36999；端口跳跃的重定向规则（36001-36999 → 36000）是对的，但包随后被 INPUT 链丢掉。本机回环测试能通是因为 lo 明确放行，掩盖了问题。修复：`sudo nft insert rule ip filter INPUT udp dport 36000-36999 accept`（必须 insert 放链首，add 会加到拒绝规则后面、永不生效）。
+- **固化**：`hy2-persist-fw.sh` 给 hysteria-server.service 加幂等 ExecStartPre，每次服务启动时检查并补放行规则，失败不阻止服务启动；服务重启后 active、规则正好 1 条，E2 重启也不丢。
+- **验证**：官方 Windows 客户端连上、SOCKS5 127.0.0.1:10809，curl 出口 172.118.69.174（VPN Gate 美国住宅）；v2rayN gatecore-hy2 节点测速通过。
+- **两个 v2rayN 坑**：① v2rayN 导入标准 hysteria2 链接（obfs=salamander&obfs-password=...）时不把混淆密码写进 Finalmask，导完是空的，Xray 发的是不带混淆的 QUIC、服务器静默丢包，测速 -1 且服务器日志里一条握手都没有；得手动往 Finalmask 里贴 `{"udp":[{"type":"salamander","settings":{"password":"..."}}]}`。② 光贴 JSON 还不够：Xray 内核（26.11.9）不认 Finalmask 里的混淆配置，贴了也还是 -1，必须把节点的 Core 类型换成 sing_box 才通。两步缺一不可。
+- **注意**：服务端重启会切断已连的客户端；旧客户端断开后不重连、还一直占着 SOCKS5 端口 10809，新客户端会报端口占用启动失败——先关掉旧客户端窗口再重开。
+
 ## v5.26 — 2026-12-07
 
 **面板后台也继续轮询：闲置十几分钟后点刷新不再等 20 秒**：李自强 2026-12-07 问，隔十几分钟点面板刷新要等 20 秒左右才出来。根因是下发页面的 `poll()` 里有 `if(document.hidden)return`——页面一切到后台就停拉 `/api/state`，代理隧道（浏览器 → v2rayN → 日本住宅节点 → E2）闲置几分钟就断了，回来要点刷新就得重建隧道，志愿者节点慢、晚上国际带宽拥堵时更慢；E2 那 1/8 核整页渲染 1200 个节点再叠加几秒。面板服务器本身是多线程、状态接口很轻，服务器不是主因。
