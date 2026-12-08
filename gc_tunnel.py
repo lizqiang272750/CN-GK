@@ -391,7 +391,20 @@ def _is_ip(h):
     except Exception: return False
 
 
+# v5.27：网关 relay 空闲超时（秒）与最大并发连接数。relay 原先用无超时阻塞
+# socket，空闲连接的线程永不退出，攒多了 E2 就卡死（2026-12-08 Hy2 全超时）。
+# 120 秒无数据即断，挂住的线程能自己退出；并发超 128 直接拒，不让线程爆炸。
+# v5.28：上限从 64 提到 128——64 在测速 burst 下会被打满拒接（2026-12-08
+# Connection refused (5)），128 给并行留余量，E2 仍在承受范围内。
+RELAY_IDLE_TIMEOUT_SEC = 120
+GATEWAY_MAX_CONN = 128
+_GATEWAY_SEMAPHORE = threading.Semaphore(GATEWAY_MAX_CONN)
+
+
 def relay(a, b):
+    for s in (a, b):
+        try: s.settimeout(RELAY_IDLE_TIMEOUT_SEC)
+        except Exception: pass
     def pump(src, dst):
         try:
             while True:
@@ -546,6 +559,10 @@ def gateway_loop(cfg):
         print("[gateway] 127.0.0.1:%d （出站绑定 %s，单隧道）" % (cfg["gateway_port"], TUN_DEV), flush=True)
     while True:
         conn, _ = srv.accept()
+        if not _GATEWAY_SEMAPHORE.acquire(blocking=False):
+            try: conn.close()
+            except Exception: pass
+            continue
         def dispatch(c=conn):
             try:
                 c.settimeout(20)
@@ -558,6 +575,8 @@ def gateway_loop(cfg):
             except Exception:
                 try: c.close()
                 except Exception: pass
+            finally:
+                _GATEWAY_SEMAPHORE.release()
         threading.Thread(target=dispatch, daemon=True).start()
 
 

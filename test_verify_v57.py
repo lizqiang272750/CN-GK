@@ -1325,7 +1325,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.26" in _data53.get("ticker", "")
+                     and "v5.28" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -1616,6 +1616,29 @@ results.append(check("W66 panel poll() has no document.hidden guard (background 
                      "if(document.hidden)return;" not in gc.SCRIPTS
                      and "setInterval(poll,3000)" in gc.SCRIPTS,
                      "document.hidden" in gc.SCRIPTS))
+
+# ---------------- W67: v5.27 — relay sets a 120s idle timeout on both sockets ----------------
+# relay 原先用无超时阻塞 socket，空闲连接的线程永不退出，攒多了 E2 就卡死
+# （2026-12-08 Hy2 到网关全超时）。120 秒无数据即断，挂住的线程能自己退出。
+import gc_tunnel as _tun67
+import inspect as _insp67
+_src67 = _insp67.getsource(_tun67.relay)
+results.append(check("W67 relay sets 120s idle timeout on both sockets",
+                     _tun67.RELAY_IDLE_TIMEOUT_SEC == 120
+                     and "s.settimeout(RELAY_IDLE_TIMEOUT_SEC)" in _src67,
+                     str(_tun67.RELAY_IDLE_TIMEOUT_SEC)))
+
+# ---------------- W68: v5.27 — gateway caps concurrent connections at 128 ----------------
+# 并发超限直接拒接，不开新线程，不让线程爆炸（E2 只有 1/8 核、1G 内存）。
+# v5.28：上限从 64 提到 128——64 在测速 burst 下会被打满拒接。
+import gc_tunnel as _tun68
+import inspect as _insp68
+_src68 = _insp68.getsource(_tun68.gateway_loop)
+results.append(check("W68 gateway caps concurrent connections at 128",
+                     _tun68.GATEWAY_MAX_CONN == 128
+                     and "_GATEWAY_SEMAPHORE.acquire(blocking=False)" in _src68
+                     and "_GATEWAY_SEMAPHORE.release()" in _src68,
+                     str(_tun68.GATEWAY_MAX_CONN)))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))
