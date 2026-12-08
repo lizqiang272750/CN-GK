@@ -2,6 +2,17 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## 2026-12-08 — Argo XHTTP 双栈入口（基础设施，不改 gatecore 代码）
+
+**Argo 入口加 XHTTP：修 Muse 闲置掉线**：2026-12-08 下午，Muse 经电信 gatecore-argo（cf.xreak.top）闲置后掉线（“仍在发送中”/“连接错误”），其他网站正常；7 号直连节点（argo.aq0303.cc.cd）闲置后不掉。收窄后的诊断：根子在“cf.xreak.top 前置 → gatecore 隧道”这一段把闲置的 WebSocket 长连接掐掉——E2 的 Argo 入站是 xray VLESS+WS、没有保活配置；Xray 26.11.9 也警告 WebSocket 已弃用、建议迁 XHTTP H2/H3。XHTTP 双栈：WS 留着当备，XHTTP 当主。
+
+- **新脚本**：`extras/argo/add-vless-xhttp.py`（照 `add-vless-ws.py` 的结构和幂等模式）：找现有 `vless-ws-in` 入站复用其 UUID，找不到或 UUID 无效时报错退出；新增 `vless-xhttp-in`，只听 `127.0.0.1:31302`，路径 `/xh`、mode `auto`；状态写 `/usr/local/etc/xray/argo-xhttp.json`（0600）。本地用模拟配置实测：首次新增入站并复用 WS UUID、WS 入站保留；第二次幂等、无重复入站。
+- **E2 部署（2026-12-08 19:47）**：下载 GitHub raw 脚本、备份配置、运行脚本（`changed: true`）、冷测配置通过（`Configuration OK`）、重启 xray 后 `active`，`127.0.0.1:31301` 与 `127.0.0.1:31302` 同一 xray 进程（pid 49937）监听。
+- **Cloudflare 控制台（隧道 123）**：加公共主机名规则 `argo.aq0303.cc.cd/xh → http://localhost:31302`，排在无路径规则（`→ http://localhost:31301`）上面——路由从上到下匹配、第一条命中的处理请求，`/xh` 不在上面会被无路径那条截走。
+- **客户端**：v2rayN 第 8 个节点 `gatecore-argo-xhttp`（cf.xreak.top:443，xhttp，tls），测速 343 ms，全链路通。
+- **WS 不动**：原 WS 入站和 7 个 WS 节点保留，XHTTP 不好用直接切回；彻底回滚：恢复迁移前备份的 xray 配置并重启 xray，删控制台 `/xh` 规则。
+- **待验证**：用 XHTTP 上 Muse、闲置后是否还断——这是这次迁移要验证的正事。Fix A（cloudflared QUIC → HTTP/2）还没动。
+
 ## v5.30 — 2026-12-08
 
 **轮探稳定分 + 验证后实测速度：冷备队列按速度排，挑的是又稳又快的节点**：李自强问轮探能不能知道节点质量——轮探只握手、不传数据，只能知道通不通和握手延迟，测不出速度；稳定更是一次测不出来的，要靠时间积累。两个一起做：
