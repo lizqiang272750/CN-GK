@@ -1798,6 +1798,46 @@ results.append(check("W71 speed test recorded in verify_status; None/failure pre
                      and _n71c == 1 and _vs71c.get("verified") is False and _vs71c.get("mbps") == 25.5,
                      "a=%s b=%s c=%s" % (_vs71a, _vs71b, _vs71c)))
 
+# ---------------- W72: v5.30 — pre-warm picks the fastest verified node (same order as the panel queue) ----------------
+# 队首按面板队列同一顺序：点赞优先、速度从高到低、验证延时从低到高。
+# A 验证快（vms 100）但速度慢（5 Mbps），B 验证慢（vms 500）但速度快（50 Mbps）——
+# 旧顺序会预热 A，新顺序应预热 B（面板队首也是 B）。
+_JP_A72 = node("203.0.113.10", "JP", "Japan", rank=500)
+_JP_B72 = node("203.0.113.11", "JP", "Japan", rank=500)
+_e72 = Env(pool=[JP, _JP_A72, _JP_B72], dual=True); _e72.install(); _e72.set_current(JP)
+_e72.state["cc"] = "JP"
+_now72 = time.time()
+_e72.state["verify_status"] = {
+    "203.0.113.10": {"verified": True, "vt": _now72, "vms": 100, "vexit": "203.0.113.10", "mbps": 5.0},
+    "203.0.113.11": {"verified": True, "vt": _now72, "vms": 500, "vexit": "203.0.113.11", "mbps": 50.0},
+}
+_e72.tun.ok_ips = {"203.0.113.10", "203.0.113.11"}
+_e72.tun.exit_ok_ips = {"203.0.113.10", "203.0.113.11"}
+_r72 = gc._prewarm_top({})
+_sb72 = _e72.state.get("standby") or {}
+results.append(check("W72 pre-warm picks fastest verified node (speed order, same as panel queue)",
+                     _r72 is True
+                     and _e72.tun.slot_b.up is True
+                     and _e72.tun.slot_b.node["ip"] == "203.0.113.11"
+                     and _sb72.get("status") == "已预热"
+                     and _sb72.get("ip") == "203.0.113.11",
+                     str(_sb72) + " | " + str(_e72.tun.log)))
+
+# ---------------- W73: v5.30 — main node table shows speed + stability ----------------
+# 已验证节点行显示“速度 X Mbps”和“稳定 X%”；只轮探通过、没验过的节点行显示“轮探通 X ms”和“稳定 X%”。
+_now73 = time.time()
+_st73 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"], "current": _cur("203.0.113.21", "US", "United States"),
+         "favorites": [], "fav_status": {},
+         "verify_status": {"203.0.113.21": {"verified": True, "vt": _now73, "vms": 120, "vexit": "203.0.113.21", "mbps": 25.5}},
+         "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
+write_json("probe.json", {"203.0.113.21": {"ok": True, "ms": 42, "t": int(_now73), "up": 0.95, "msa": 40.0},
+                         "203.0.113.22": {"ok": True, "ms": 55, "t": int(_now73), "up": 0.6, "msa": 50.0}})
+_html73 = render_panel(_st73, pool=[US1, US2, JP], path="/x/?meas=0")
+results.append(check("W73 main node table shows speed + stability (verified) and stability (probe-passed)",
+                     "速度 25.5 Mbps" in _html73 and "稳定 95%" in _html73
+                     and "轮探通 55 ms" in _html73 and "稳定 60%" in _html73,
+                     _html73[:4000]))
+
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))
 sys.exit(0 if all(results) else 1)

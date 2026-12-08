@@ -1096,6 +1096,12 @@ class Panel(BaseHTTPRequestHandler):
                 _vrest = ""
                 if pe and pe.get("ok") is True:
                     _vrest += " <span class=mut>轮探 %s ms</span>" % pe.get("ms")
+                # v5.30：已验证节点显示实测速度与轮探稳定分（与冷备队列同一口径）。
+                _mb = _vrec(n["ip"]).get("mbps")
+                if isinstance(_mb, (int, float)):
+                    _vrest += " <span class=mut>速度 %s Mbps</span>" % _mb
+                if pe and isinstance(pe.get("up"), (int, float)):
+                    _vrest += " <span class=mut>稳定 %s%%</span>" % int(round(pe.get("up") * 100))
                 if tot: _vrest += " / %s" % rate
             elif _verify_failed(n["ip"]):
                 _vb = "<span class='badge bad'>隧道验证失败</span>"
@@ -1111,6 +1117,8 @@ class Panel(BaseHTTPRequestHandler):
                     _vrest = "%s / %s" % (ms, rate)
                 elif pe and pe.get("ok") is True:
                     _vrest = "<span class=badge>轮探通 %s ms</span>" % pe.get("ms")
+                    if isinstance(pe.get("up"), (int, float)):
+                        _vrest += " <span class=mut>稳定 %s%%</span>" % int(round(pe.get("up") * 100))
                 elif pe and pe.get("ok") is False:
                     _vrest = "<span class=mut>不可达</span>"
                 else:

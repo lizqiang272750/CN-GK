@@ -322,16 +322,22 @@ def _prewarm_top(cfg):
         vm = (vstat.get(ip) or {}).get("vms")
         return float(vm) if isinstance(vm, (int, float)) else float("inf")
 
+    def _mbps(ip):
+        # v5.30：实测速度（mbps，验证通过后下载测出来的）；没测过速度的排最后，
+        # 与面板冷备队列同一顺序（点赞优先、速度从高到低、验证延时从低到高）。
+        mb = (vstat.get(ip) or {}).get("mbps")
+        return float(mb) if isinstance(mb, (int, float)) else -1.0
+
     try:
         nodes = enrich(fetch_nodes())
     except Exception:
         return False
-    # 队首：选定国已验证节点，按队列同一顺序（点赞优先、验证延时从低到高、评分平局）。
+    # 队首：选定国已验证节点，按队列同一顺序（点赞优先、速度从高到低、验证延时从低到高、评分平局）。
     cands = [n for n in nodes if _verified(n["ip"]) and n["ip"] != cur_ip
              and (not cc_cfg or (n.get("cc") or "").upper() == cc_cfg)]
     if not cands:
         return False
-    cands.sort(key=lambda n: (0 if n["ip"] in likeset else 1, _vms(n["ip"]),
+    cands.sort(key=lambda n: (0 if n["ip"] in likeset else 1, -_mbps(n["ip"]), _vms(n["ip"]),
                               -float(n.get("rank", 0) or 0)))
     top = cands[0]
     # 空闲槽已连着队首：不用重建（已预热）。
