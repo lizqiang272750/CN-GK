@@ -110,9 +110,10 @@ results.append(check("P2 oldest-probed node swept second (t refreshed)",
                      after.get("10.0.0.2", {}).get("t", 0) > 5000, after.get("10.0.0.2")))
 results.append(check("P2 recently-probed node NOT swept (t untouched)",
                      after.get("10.0.0.6", {}).get("t") == 5000, after.get("10.0.0.6")))
-results.append(check("P3 probe entry records ok/ms/t",
-                     after.get("10.0.0.1") == {"ok": True, "ms": 11, "t": after["10.0.0.1"]["t"]}
-                     and after["10.0.0.1"]["ok"] is True and after["10.0.0.1"]["ms"] == 11,
+results.append(check("P3 probe entry records ok/ms/t (+v5.30 up/msa)",
+                     after.get("10.0.0.1", {}).get("ok") is True and after["10.0.0.1"]["ms"] == 11
+                     and isinstance(after["10.0.0.1"].get("t"), int)
+                     and after["10.0.0.1"].get("up") == 1.0 and after["10.0.0.1"].get("msa") == 11.0,
                      after.get("10.0.0.1")))
 results.append(check("P3 failed probe recorded as ok False",
                      after.get("10.0.0.2", {}).get("ok") is False, after.get("10.0.0.2")))

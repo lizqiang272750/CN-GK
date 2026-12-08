@@ -6,7 +6,7 @@ import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, load_json, p, save_json, set_switch, is_oracle_exit
+from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, load_json, p, save_json, set_switch, is_oracle_exit
 from gc_nodes import rank_score, hist_get
 from gc_probe import _dev_mark, _dev_table, _verify_write, fav_verify, WHY_TEXT
 
@@ -258,6 +258,11 @@ class DualTunnel:
         cfg 在此不再使用（保留签名以兼容调用方与测试替身），超时用固定 8 秒。
         v5.9：失败分阶段返回原因码（见 slot_exit_check）。"""
         return slot_exit_check(slot.dev, 8)
+    def speed_test(self, slot, size=SPEED_TEST_SIZE, timeout=SPEED_TEST_TIMEOUT_SEC):
+        """在该槽隧道上测速（验证通过后调用，隧道还连着时测）。返回 Mbps 或 None。
+        v5.30：新增。_verify_tunnel 经 getattr 调它——没有该方法的 TUNNEL
+        （旧版/测试替身）直接跳过测速，mbps 为 None。"""
+        return slot_speed_test(slot.dev, size=size, timeout=timeout)
     def flip_to(self, slot, keep_old=False):
         """原子翻转主路由到 slot，再停旧活动槽。成功返回 True；失败则旧槽保持不动。
         v5.25：keep_old=True 时只翻转路由、不停旧槽（换路后校验用）——校验通过后
@@ -654,6 +659,52 @@ def slot_exit_check(dev, timeout=8):
         return (None, "exit_timeout")
     except Exception:
         return (None, stage)
+
+
+def slot_speed_test(dev, size=SPEED_TEST_SIZE, timeout=SPEED_TEST_TIMEOUT_SEC):
+    """经指定 tun 设备测速（验证通过后用）：在该槽隧道上下载固定大小文件并
+    计时，返回 Mbps（保留 1 位小数）或 None（失败/下得太少时）。
+    走与 slot_exit_check 相同的 fwmark 机制（DNS 与 TCP 都打该槽的验证标记），
+    流量只走该槽隧道，不走网关、不扰动主路由。测速失败不影响验证结果——
+    节点仍算已验证，只是不记速度；下满 100KB 才算有效（与 measure_exit
+    同口径，太少的数据量测不准）。
+    v5.30：新增。"""
+    host = SPEED_TEST_URL_HOST
+    mark = _dev_mark(dev)
+    try:
+        ip = dns_query_a(host, server="1.1.1.1", timeout=4.0, mark=mark)
+        if not ip:
+            ip = dns_query_a(host, server="8.8.8.8", timeout=4.0, mark=mark)
+    except Exception:
+        return None
+    if not ip: return None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.settimeout(timeout)
+        _set_egress(s, mark)
+        s.connect((ip, 443))
+        s = ssl.create_default_context().wrap_socket(s, server_hostname=host)
+        s.settimeout(timeout)
+        s.sendall(("GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: gatecore/1.0\r\n\r\n"
+                   % (SPEED_TEST_URL_PATH % size, host)).encode())
+        total = 0; buf = b""; body = False
+        t1 = time.time(); deadline = t1 + timeout
+        while time.time() < deadline and total < size:
+            chunk = s.recv(65536)
+            if not chunk: break
+            if not body:
+                buf += chunk
+                if b"\r\n\r\n" in buf:
+                    body = True
+                    total += len(buf.split(b"\r\n\r\n", 1)[1])
+                continue
+            total += len(chunk)
+        s.close()
+        dt = time.time() - t1
+        if total >= 100000 and dt > 0:
+            return round(total * 8 / dt / 1e6, 1)
+        return None
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------- exit measurement（实测速度 / 网页延时）

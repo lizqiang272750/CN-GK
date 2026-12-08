@@ -5,7 +5,7 @@ import base64, csv, hashlib, io, ipaddress, json, math, os, random, re
 import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, PROBE_CC_INTERVAL_SEC, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json
+from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, PROBE_CC_INTERVAL_SEC, PROBE_UP_ALPHA, PROBE_MSA_ALPHA, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json
 
 # ---------------------------------------------------------------- probing
 def probe_node(n, timeout=3.0):
@@ -102,10 +102,12 @@ def _build_why(slot, reason):
         return "local_dev" if reason == "dev" else "node_noresponse"
 
 
-def _verify_write(ip, verified, ms, exit_ip, why=None):
+def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None):
     """写通用验证记录 state['verify_status'][ip]（全部节点，不只收藏）：
     {verified: bool, vt: 时间戳, vms: 毫秒, vexit: 出口 IP, why: 原因码,
-    why_text: 中文原因, fails: 连续失败次数, last_ok: 上次成功时间}。
+    why_text: 中文原因, fails: 连续失败次数, last_ok: 上次成功时间,
+    mbps: 实测速度（v5.30，验证通过后下载测出来的；测速失败或本次没测时
+    沿用上次的，不拿 None 覆盖）。}
     面板主节点表据此标“✓ 已验证可切换”/“隧道验证失败 · 原因”。失败也写，
     过期前不重复验。v5.9：本机/服务类原因不是节点的错，不累计失败次数。"""
     get_state, set_state = gc_common._bind("get_state", "set_state")
@@ -114,13 +116,16 @@ def _verify_write(ip, verified, ms, exit_ip, why=None):
     prev = vs.get(ip) or {}
     if verified:
         _fails = 0; _last_ok = time.time()
+        _mbps = mbps if mbps is not None else prev.get("mbps")
     elif why in LOCAL_WHYS:
         _fails = prev.get("fails", 0) or 0; _last_ok = prev.get("last_ok")
+        _mbps = prev.get("mbps")
     else:
         _fails = (prev.get("fails", 0) or 0) + 1; _last_ok = prev.get("last_ok")
+        _mbps = prev.get("mbps")
     vs[ip] = {"verified": bool(verified), "vt": time.time(), "vms": ms, "vexit": exit_ip,
               "why": why, "why_text": WHY_TEXT.get(why, "原因未知") if why else None,
-              "fails": _fails, "last_ok": _last_ok}
+              "fails": _fails, "last_ok": _last_ok, "mbps": _mbps}
     st["verify_status"] = vs
     set_state(st)
 
@@ -160,36 +165,47 @@ def _fav_verify_write(ip, verified, ms, exit_ip, why=None):
 def _verify_tunnel(ip, n, cfg, keep_up=False):
     """在空闲槽上对单个节点做真实隧道验证（verify_round 的公共原语）。
     调用方须已确认：双隧道可用、有活动隧道、无切换进行、已拿到 TUNNEL.lock
-    （非阻塞）。返回 (verified, ms, exit_ip, why)：建隧道失败或验出口不过都记
-    verified=False，不抛异常；why 是失败原因码（成功时 None）；验完必停该槽
-    （finally），绝不留 OpenVPN 进程。
+    （非阻塞）。返回 (verified, ms, exit_ip, why, mbps)：建隧道失败或验出口
+    不过都记 verified=False，不抛异常；why 是失败原因码（成功时 None）；
+    mbps 是验证通过后在该隧道上下载测出来的速度（v5.30，测速失败为 None，
+    节点仍算已验证）；验完必停该槽（finally），绝不留 OpenVPN 进程。
     v5.9：建隧道失败看 start_idle 的 reason + 空闲槽 OpenVPN 日志关键字
     （_build_why）；验出口失败看 slot_exit_check 的分段原因；当前节点健康
     检查也在失败时，出口类失败改判为 exit_service（验出口服务故障，非节点之过）。
     v5.25：keep_up=True 时验证通过后不留停该槽（预热用）——空闲槽保持连着
-    该节点，供切换时直接复用；验证失败时照常停槽（坏隧道不留）。"""
+    该节点，供切换时直接复用；验证失败时照常停槽（坏隧道不留）。
+    v5.30：验证通过后、停槽之前，在空闲槽上测速（TUNNEL.speed_test，测速
+    走与验出口相同的 fwmark，流量只走该槽隧道）。TUNNEL 没有 speed_test
+    方法时（旧版/测试替身）跳过测速，mbps 为 None。"""
     TUNNEL, get_state = gc_common._bind("TUNNEL", "get_state")
     t0 = time.time()
     slot, ok, reason = TUNNEL.start_idle(n)
     if not ok:
         try: TUNNEL.stop_slot(slot)
         except Exception: pass
-        return (False, None, None, _build_why(slot, reason))
+        return (False, None, None, _build_why(slot, reason), None)
     _ok = False
     try:
         info, why = TUNNEL.verify_slot(slot, cfg)
         ms = round((time.time() - t0) * 1000)
         if info and info.get("status") == "success":
             _ok = True
-            return (True, ms, info.get("query"), None)
+            _mbps = None
+            _speed_fn = getattr(TUNNEL, "speed_test", None)
+            if _speed_fn is not None:
+                try:
+                    _mbps = _speed_fn(slot)
+                except Exception:
+                    _mbps = None
+            return (True, ms, info.get("query"), None, _mbps)
         if why in ("exit_dns", "exit_tcp", "exit_timeout"):
             try:
                 if (get_state() or {}).get("fail_count", 0) > 0:
                     why = "exit_service"
             except Exception: pass
-        return (False, ms, None, why or "exit_tcp")
+        return (False, ms, None, why or "exit_tcp", None)
     except Exception:
-        return (False, None, None, "exit_tcp")
+        return (False, None, None, "exit_tcp", None)
     finally:
         if not (keep_up and _ok):
             try: TUNNEL.stop_slot(slot)
@@ -329,8 +345,8 @@ def _prewarm_top(cfg):
     if not TUNNEL.lock.acquire(blocking=False):
         return False
     try:
-        verified, ms, exit_ip, why = _verify_tunnel(top["ip"], top, cfg, keep_up=True)
-        _verify_write(top["ip"], verified, ms, exit_ip, why)
+        verified, ms, exit_ip, why, mbps = _verify_tunnel(top["ip"], top, cfg, keep_up=True)
+        _verify_write(top["ip"], verified, ms, exit_ip, why, mbps)
         if verified:
             _st = get_state()
             _idle = TUNNEL.idle_slot()
@@ -505,6 +521,16 @@ def verify_round(cfg=None, limit=None):
         except Exception:
             return 0
 
+    def _stability(ip):
+        # v5.30：轮探稳定分（probe.json 的 up，0~1）。没记过的（v5.30 之前
+        # 的旧记录）算 0.5 中性，不因为没数据就排最后。
+        _e = (probe or {}).get(ip) or {}
+        try:
+            _u = _e.get("up")
+            return float(_u) if _u is not None else 0.5
+        except Exception:
+            return 0.5
+
     # v5.12：候选 = 所有轮探通过且过期的节点，按“本国先 → 点赞先 →
     # 复验先（v5.18：已验证超 10 分钟）→ 无原因/存疑先（v5.11）→ 评分高先”排序。
     # 本国 30 分钟 TTL（队列要新鲜），他国 2 小时 TTL；已验证的复验 TTL 是 10 分钟。
@@ -550,6 +576,7 @@ def verify_round(cfg=None, limit=None):
                                         0 if n["ip"] in likes else 1,
                                         -_recheck(n["ip"]),
                                         -_no_why(n["ip"]),
+                                        -_stability(n["ip"]),
                                         -float(n.get("rank", 0) or 0)))
                 cands = _fb
                 _fallback_cc = (_fb[0].get("cc") or "").upper()
@@ -560,6 +587,7 @@ def verify_round(cfg=None, limit=None):
                                   0 if n["ip"] in likes else 1,
                                   -_recheck(n["ip"]),
                                   -_no_why(n["ip"]),
+                                  -_stability(n["ip"]),
                                   -float(n.get("rank", 0) or 0)))
     targets = [(n["ip"], n) for n in cands]
     if not targets:
@@ -621,7 +649,7 @@ def verify_round(cfg=None, limit=None):
             print("[verify] 本轮中断：隧道锁被切换占用", flush=True); break  # 有切换在进行，停下本轮
         _mark_verifying(target_ip, n.get("cc", ""))
         try:
-            verified, ms, exit_ip, why = _verify_tunnel(target_ip, n, cfg)
+            verified, ms, exit_ip, why, mbps = _verify_tunnel(target_ip, n, cfg)
         finally:
             TUNNEL.lock.release()
         attempted += 1
@@ -630,7 +658,7 @@ def verify_round(cfg=None, limit=None):
             if target_ip != cur_ip:
                 failed_ips.append((target_ip, why))
         # v5.12：全部写 verify_status（fav_status 只留作兼容读，不再写）。
-        _verify_write(target_ip, verified, ms, exit_ip, why)
+        _verify_write(target_ip, verified, ms, exit_ip, why, mbps)
         _mark_last(target_ip, verified)
         done += 1
     # v5.8：验证不通过的节点出池（数量不重要，必须是真实能连的）。熔断：一轮里
@@ -774,7 +802,26 @@ def probe_sweep(batch=PROBE_BATCH):
         r = results.get(n["ip"])
         if r is None: continue
         ok, ms, note = r
-        pr[n["ip"]] = {"ok": ok, "ms": ms, "t": now}
+        # v5.30：稳定分——up（通的比例 0~1）与 msa（延迟滑动平均）随每次探查更新。
+        # ok=None（tls 节点探不了）不更新 up（没信息）；ms 为 None 时不更新 msa。
+        # 新节点：通了 up 从 1.0 起、不通从 0.0 起；老节点每次往新结果靠一点。
+        _old = pr.get(n["ip"]) or {}
+        if ok is True:
+            _up = (float(_old.get("up")) if _old.get("up") is not None else 1.0) * (1 - PROBE_UP_ALPHA) + PROBE_UP_ALPHA
+        elif ok is False:
+            _up = (float(_old.get("up")) if _old.get("up") is not None else 0.0) * (1 - PROBE_UP_ALPHA)
+        else:
+            _up = _old.get("up")
+        if ms is not None:
+            try:
+                _msa = (float(_old.get("msa")) if _old.get("msa") is not None else float(ms)) * (1 - PROBE_MSA_ALPHA) + float(ms) * PROBE_MSA_ALPHA
+            except Exception:
+                _msa = _old.get("msa")
+        else:
+            _msa = _old.get("msa")
+        pr[n["ip"]] = {"ok": ok, "ms": ms, "t": now,
+                       "up": round(_up, 3) if _up is not None else None,
+                       "msa": round(_msa, 1) if _msa is not None else None}
     save_json(p("probe.json"), pr)
     return len(cands)
 

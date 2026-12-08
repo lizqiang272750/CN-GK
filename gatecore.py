@@ -268,6 +268,8 @@ document.querySelectorAll("[data-count]").forEach(function(el){
       live="<span class='badge verified'>✓ 已验证可切换</span>";
       if(r.probe_ms!=null)live+=" <span class=mut>轮探 "+r.probe_ms+" ms</span>";
       if(r.vms!=null)live+=" <span class=mut>验证 "+r.vms+" ms</span>";
+      if(r.mbps!=null)live+=" <span class=mut>速度 "+r.mbps+" Mbps</span>";
+      if(r.stability!=null)live+=" <span class=mut>稳定 "+Math.round(r.stability*100)+"%</span>";
       bts=swf;
     }
     return "<div class='qrow"+(r.is_cur?" cur":"")+"'><div><div class=qip>"+esc(r.ip)+"<small>"+sub+"</small></div></div><div class=qstat>"+dot+live+"<div class=qbtns>"+bts+"</div></div></div>";
@@ -457,10 +459,16 @@ def _api_state():
         # v5.22：验证延时（vms，真实建隧道+验出口的毫秒数）；没测过（当前节点等）排最后。
         _vm = _vrec(ip).get("vms")
         return float(_vm) if isinstance(_vm, (int, float)) else float("inf")
+    def _qmbps(ip):
+        # v5.30：实测速度（mbps，验证通过后下载测出来的）；没测过速度的排最后。
+        _mb = _vrec(ip).get("mbps")
+        return float(_mb) if isinstance(_mb, (int, float)) else -1.0
     def _qkey(n):
         # v5.22：队列按实测质量排——点赞优先，其余按验证延时从低到高，越快越靠前，
         # 排第一的就是最好的；评分只作平局。
-        return (0 if n["ip"] in _likeset else 1, _qvms(n["ip"]), -float(n.get("rank", 0) or 0))
+        # v5.30：速度排在验证延时前面——点赞优先，其余按速度从高到低，越快越靠前，
+        # 再按验证延时从低到高；评分只作平局。
+        return (0 if n["ip"] in _likeset else 1, -_qmbps(n["ip"]), _qvms(n["ip"]), -float(n.get("rank", 0) or 0))
     _q_fallback = None  # v5.23：队列不再回落他国显示，恒为 None（字段保留兼容）。
     if _cc_cfg:
         queue_nodes = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
@@ -483,7 +491,9 @@ def _api_state():
                        "liked": ip in _likeset, "verifying": bool(_verifying_ip and ip == _verifying_ip),
                        "is_cur": is_cur,
                        "probe_ms": _pe.get("ms") if _pe and _pe.get("ok") is True else None,
-                       "vms": _vrec(ip).get("vms")})
+                       "vms": _vrec(ip).get("vms"),
+                       "mbps": _vrec(ip).get("mbps"),
+                       "stability": _pe.get("up") if _pe else None})
     _cc_nodes = [n for n in nodes if (not _cc_cfg or (n.get("cc") or "").upper() == _cc_cfg)]
     _verified_n = sum(1 for n in _cc_nodes if _verified(n["ip"]))
     if _verified_n:
@@ -551,7 +561,7 @@ def _api_state():
             ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—")
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.29</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.30</b>" % (
         tun_s, _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -782,7 +792,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.29</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.30</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -957,7 +967,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.29</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.30</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -978,8 +988,13 @@ class Panel(BaseHTTPRequestHandler):
         def _qvms(ip):
             _vm = _vrec(ip).get("vms")
             return float(_vm) if isinstance(_vm, (int, float)) else float("inf")
+        def _qmbps(ip):
+            # v5.30：实测速度（mbps，验证通过后下载测出来的）；没测过速度的排最后。
+            _mb = _vrec(ip).get("mbps")
+            return float(_mb) if isinstance(_mb, (int, float)) else -1.0
         def _qkey(n):
-            return (0 if n["ip"] in _likeset else 1, _qvms(n["ip"]), -float(n.get("rank", 0) or 0))
+            # v5.30：点赞优先，其余按速度从高到低，越快越靠前，再按验证延时从低到高；评分只作平局。
+            return (0 if n["ip"] in _likeset else 1, -_qmbps(n["ip"]), _qvms(n["ip"]), -float(n.get("rank", 0) or 0))
         _q_fallback = None  # v5.23：队列不再回落他国显示，恒为 None。
         if _cc_cfg:
             queue_nodes = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
@@ -1018,6 +1033,11 @@ class Panel(BaseHTTPRequestHandler):
                     _vm2 = _vrec(ip).get("vms")
                     if isinstance(_vm2, (int, float)):
                         live += " <span class=mut>验证 %s ms</span>" % int(_vm2)
+                    _mb2 = _vrec(ip).get("mbps")
+                    if isinstance(_mb2, (int, float)):
+                        live += " <span class=mut>速度 %s Mbps</span>" % _mb2
+                    if _pe and isinstance(_pe.get("up"), (int, float)):
+                        live += " <span class=mut>稳定 %s%%</span>" % int(round(_pe.get("up") * 100))
                     btns = _sw
                     dot_html = "<span class=pdot style='background:#00ffa3'></span>"
                 qrows.append("<div class='qrow%s'><div><div class=qip>%s<small>%s</small></div></div><div class=qstat>%s%s<div class=qbtns>%s</div></div></div>" % (
@@ -1031,7 +1051,7 @@ class Panel(BaseHTTPRequestHandler):
             <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
             <div class=mut style='margin-bottom:10px' id=q-sum>%s</div>
             <div id=q-rows>%s</div>
-            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其余按验证延时从低到高排，越快越靠前；验证延时是上次真实建隧道+验出口用的毫秒数，10 分钟复验时刷新）；切国家后队列立刻清空、只显示新国家，验出一个进一个。智能自动 / 固定国家模式下，主节点断开时先按此队列顺延，队列为空或都不可用时回落他国已验证节点、再回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。</div></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
+            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其余按速度从高到低排，越快越靠前，再按验证延时从低到高；速度是验证通过后在隧道上下载测出来的，10 分钟复验时刷新；稳定是轮探历史通的比例，越高越不容易掉线）；切国家后队列立刻清空、只显示新国家，验出一个进一个。智能自动 / 固定国家模式下，主节点断开时先按此队列顺延，队列为空或都不可用时回落他国已验证节点、再回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。</div></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
         else:
             _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>

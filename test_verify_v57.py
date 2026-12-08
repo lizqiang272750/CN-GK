@@ -134,6 +134,7 @@ class FakeDualTunnel:
         self.exit_ok_ips = set()
         self.dev_fail_ips = set()
         self.exit_why = {}  # v5.9：ip → 验出口失败原因码（默认 exit_tcp）
+        self.speed_mbps = {}  # v5.30：ip → 测速返回值；没预设的返回 None（测速失败）
         self.log = []
         self.standby_seen = []  # v5.8：每次验出口时快照 state['standby']，验 W11 用
 
@@ -189,6 +190,11 @@ class FakeDualTunnel:
                     "countryCode": "US", "country": "United States", "isp": "Test ISP"}, None)
         _why = self.exit_why.get(slot.node["ip"], "exit_tcp") if slot.node else "exit_tcp"
         return (None, _why)
+
+    def speed_test(self, slot, size=2097152, timeout=8):
+        # v5.30：测速桩——按 ip 返回预设速度；没预设的返回 None（测速失败）。
+        _ip = slot.node["ip"] if slot and slot.node else None
+        return self.speed_mbps.get(_ip) if _ip else None
 
     def flip_to(self, slot, keep_old=False):
         # v5.10：connect_node 先连后断用。照 test_verified_switch.py 的同名桩。
@@ -1325,7 +1331,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.29" in _data53.get("ticker", "")
+                     and "v5.30" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -1696,6 +1702,101 @@ results.append(check("W69 probe_sweep prioritizes selected country, 10-min re-pr
                      and _r69_2 == 3 and _set69_2 == ["138.64.209.184", "138.64.209.185", "211.0.0.1"]
                      and _r69_3 == 3 and _set69_3 == ["203.0.113.21", "203.0.113.22", "211.0.0.2"],
                      "r1=%s %s r2=%s %s r3=%s %s" % (_r69_1, _set69_1, _r69_2, _set69_2, _r69_3, _set69_3)))
+
+# ---------------- W70: v5.30 — probe_sweep records stability EWMA (up/msa) ----------------
+# 轮探稳定分：新节点通了 up 从 1.0 起、不通从 0.0 起；每次探查往新结果靠一点；
+# ok=None（tls 节点探不了）不更新 up；ms 为 None 时不更新 msa。
+# 验证排序：两个同分节点，稳定的先验（limit=1 只验第一个）。
+import gc_common as _gc70
+_POOL70 = [node("203.0.113.21", "US", "United States", rank=500),
+           node("203.0.113.22", "US", "United States", rank=500),
+           node("138.64.209.183", "JP", "Japan", rank=500)]
+write_json("nodes.json", _POOL70)
+write_json("probe.json", {})
+write_json("state.json", {"cc": "", "mode": "manual"})
+_orig_enrich70 = gc.enrich
+_orig_probe70 = gc.probe_node
+_orig_get_state70 = gc.get_state
+_orig_set_state70 = gc.set_state
+gc.enrich = lambda nodes: list(nodes)
+gc.get_state = _gc70.get_state
+gc.set_state = _gc70.set_state
+_probe70_map = {}
+def _probe70(n, timeout=2.5):
+    return _probe70_map.get(n["ip"], (True, 10, ""))
+gc.probe_node = _probe70
+# 第 1 轮：US1 通 100ms、US2 通 200ms、JP 不通。
+_probe70_map.update({"203.0.113.21": (True, 100, "tcp"),
+                     "203.0.113.22": (True, 200, "tcp"),
+                     "138.64.209.183": (False, None, "tcp:Timeout")})
+gc.probe_sweep(batch=10)
+_pr70_1 = gc.get_probe()
+# 第 2 轮：US1 不通、US2 通 300ms、JP 探不了（tls）。
+_probe70_map.update({"203.0.113.21": (False, None, "tcp:Timeout"),
+                     "203.0.113.22": (True, 300, "tcp"),
+                     "138.64.209.183": (None, None, "tls")})
+gc.probe_sweep(batch=10)
+_pr70_2 = gc.get_probe()
+# 第 3 轮：US1 又通了 50ms。
+_probe70_map.update({"203.0.113.21": (True, 50, "tcp")})
+gc.probe_sweep(batch=10)
+_pr70_3 = gc.get_probe()
+gc.enrich = _orig_enrich70
+gc.probe_node = _orig_probe70
+gc.get_state = _orig_get_state70
+gc.set_state = _orig_set_state70
+def _up70(pr, ip):
+    return (pr.get(ip) or {}).get("up")
+def _msa70(pr, ip):
+    return (pr.get(ip) or {}).get("msa")
+results.append(check("W70 probe_sweep records stability EWMA up/msa; tls ok=None keeps up",
+                     _up70(_pr70_1, "203.0.113.21") == 1.0 and _msa70(_pr70_1, "203.0.113.21") == 100.0
+                     and _up70(_pr70_1, "203.0.113.22") == 1.0 and _msa70(_pr70_1, "203.0.113.22") == 200.0
+                     and _up70(_pr70_1, "138.64.209.183") == 0.0 and _msa70(_pr70_1, "138.64.209.183") is None
+                     and abs(_up70(_pr70_2, "203.0.113.21") - 0.85) < 0.001 and _msa70(_pr70_2, "203.0.113.21") == 100.0
+                     and abs(_msa70(_pr70_2, "203.0.113.22") - 230.0) < 0.001
+                     and _up70(_pr70_2, "138.64.209.183") == 0.0
+                     and abs(_up70(_pr70_3, "203.0.113.21") - 0.8725) < 0.001 and abs(_msa70(_pr70_3, "203.0.113.21") - 85.0) < 0.001,
+                     "r1=%s r2=%s r3=%s" % (_pr70_1, _pr70_2, _pr70_3)))
+# 验证排序：同分（rank 都是 500）、同国、无点赞，up 高的先验。limit=1 只验第一个。
+_e70 = Env(pool=_POOL70, dual=True); _e70.install(); _e70.set_current(JP)
+_now70 = int(time.time())
+write_json("probe.json", {"203.0.113.21": {"ok": True, "ms": 10, "t": _now70, "up": 0.9, "msa": 10},
+                         "203.0.113.22": {"ok": True, "ms": 10, "t": _now70, "up": 0.3, "msa": 10}})
+_e70.tun.ok_ips = {"203.0.113.21", "203.0.113.22"}
+_e70.tun.exit_ok_ips = {"203.0.113.21", "203.0.113.22"}
+_n70 = gc.verify_round({}, limit=1)
+_vs70 = _e70.state["verify_status"]
+results.append(check("W70 verify_round prefers stable node (same rank, higher up verified first)",
+                     _n70 == 1 and _vs70.get("203.0.113.21", {}).get("verified") is True
+                     and "203.0.113.22" not in _vs70,
+                     "n=%s vs=%s" % (_n70, _vs70)))
+
+# ---------------- W71: v5.30 — speed test after verification, recorded in verify_status ----------------
+# 验证通过后在空闲槽上测速，速度写进 verify_status 的 mbps；测速失败（返回 None）
+# 仍算已验证、且不覆盖上次的速度；验证失败也不清掉旧速度。
+_e71 = Env(pool=[US1, JP], dual=True); _e71.install(); _e71.set_current(JP)
+_probe_ok("203.0.113.21")
+_e71.tun.ok_ips = {"203.0.113.21"}
+_e71.tun.exit_ok_ips = {"203.0.113.21"}
+_e71.tun.speed_mbps = {"203.0.113.21": 25.5}
+_n71a = gc.verify_round({})
+_vs71a = _e71.state["verify_status"].get("203.0.113.21", {})
+# 复验：把记录拨旧（过期），测速这次返回 None，速度应沿用 25.5。
+_e71.tun.speed_mbps = {}
+_e71.state["verify_status"]["203.0.113.21"]["vt"] = time.time() - 8000
+_n71b = gc.verify_round({})
+_vs71b = _e71.state["verify_status"].get("203.0.113.21", {})
+# 再复验：这次验证失败（出口不通），速度仍沿用 25.5。
+_e71.tun.exit_ok_ips = set()
+_e71.state["verify_status"]["203.0.113.21"]["vt"] = time.time() - 8000
+_n71c = gc.verify_round({})
+_vs71c = _e71.state["verify_status"].get("203.0.113.21", {})
+results.append(check("W71 speed test recorded in verify_status; None/failure preserves old mbps",
+                     _n71a == 1 and _vs71a.get("verified") is True and _vs71a.get("mbps") == 25.5
+                     and _n71b == 1 and _vs71b.get("verified") is True and _vs71b.get("mbps") == 25.5
+                     and _n71c == 1 and _vs71c.get("verified") is False and _vs71c.get("mbps") == 25.5,
+                     "a=%s b=%s c=%s" % (_vs71a, _vs71b, _vs71c)))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))
