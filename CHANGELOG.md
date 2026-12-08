@@ -2,6 +2,16 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## v5.31 — 2026-12-08
+
+**tracemalloc 诊断：先量清内存到底漏在哪，再决定怎么修**：2026-12-08 晚上，gatecore RSS 约 6 小时从 ~100MB 涨到 ~2.4GB，内存+swap 耗尽、面板 504、8 个节点全测 -1，重启才恢复；只读审计排除了 v5.27–v5.30 的无上限泄漏，也排除了泄漏的 OpenVPN 子进程（E2 实测 1 个）、泄漏的线程（7 个）、泄漏的文件描述符（8 个），最可能是 CPython/glibc 堆保留（高频大块临时分配，释放了也不还给系统），但还没实证。这一版只加诊断、不改任何业务逻辑、不加 malloc_trim、不加节点池缓存——先量，再修。
+
+- **serve 启动时开 tracemalloc（25 帧）**：`main()` 的 serve 分支一开始就调 `_tracemalloc_start()`；25 帧够定位、开销可控；全程 try/except 包着，tracemalloc 开失败也绝不影响启动，启动日志会写一行 `[tracemalloc] on/off`。
+- **SIGUSR1 写快照**：收到 `SIGUSR1` 就写一份快照到状态目录的 `tracemalloc.txt`（`p("tracemalloc.txt")`，E2 上是 `/opt/gatecore/tracemalloc.txt`），handler 全程 try/except、永不抛异常。快照含：时间戳、当前 RSS（`/proc/self/status` 的 VmRSS）、tracemalloc 当前占用与峰值、按行号排的 top 25 分配。tracemalloc 没开时也写文件（注明 not tracing）。
+- **用法**：`ps -o pid= -p $(pgrep -f 'gatecore.py serve')` 找 pid，`sudo kill -USR1 <pid>` 触发一次快照，`sudo cat /opt/gatecore/tracemalloc.txt` 看结果；RSS 涨起来的时候多打几次，对比着看。
+- **读法**：tracemalloc live 总量小（~100MB 级）、RSS 大（几百 MB 且在涨）= 堆保留——内存释放了没还给系统，修法是定期 malloc_trim + 降分配 churn；live 总量大且跟着 RSS 一起涨 = 有对象被留住，top 行直接点名是哪段代码，修法是修那段代码。
+- **测试**：新增 W74（tracemalloc 能启动、SIGUSR1 写快照含 RSS 与 top 25、没开时 handler 也不抛异常且照写文件）；W53 版本号断言跟到 v5.31。全部套件通过；下发页面的 JS 已抽出用 node --check 验过。
+
 ## 2026-12-08 — Argo XHTTP 双栈入口（基础设施，不改 gatecore 代码）
 
 **Argo 入口加 XHTTP：修 Muse 闲置掉线**：2026-12-08 下午，Muse 经电信 gatecore-argo（cf.xreak.top）闲置后掉线（“仍在发送中”/“连接错误”），其他网站正常；7 号直连节点（argo.aq0303.cc.cd）闲置后不掉。收窄后的诊断：根子在“cf.xreak.top 前置 → gatecore 隧道”这一段把闲置的 WebSocket 长连接掐掉——E2 的 Argo 入站是 xray VLESS+WS、没有保活配置；Xray 26.11.9 也警告 WebSocket 已弃用、建议迁 XHTTP H2/H3。XHTTP 双栈：WS 留着当备，XHTTP 当主。

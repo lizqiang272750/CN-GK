@@ -1331,7 +1331,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.30" in _data53.get("ticker", "")
+                     and "v5.31" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -1837,6 +1837,49 @@ results.append(check("W73 main node table shows speed + stability (verified) and
                      "速度 25.5 Mbps" in _html73 and "稳定 95%" in _html73
                      and "轮探通 55 ms" in _html73 and "稳定 60%" in _html73,
                      _html73[:4000]))
+
+# ---------------- W74: v5.31 — tracemalloc diagnostic (SIGUSR1 snapshot) ----------------
+# serve 启动时开 tracemalloc（25 帧）并注册 SIGUSR1；收到信号写快照到
+# DATA/tracemalloc.txt，含时间戳、RSS、tracemalloc 当前/峰值、top 25（按行号）。
+# 快照与 handler 永不抛异常；tracemalloc 没开时也写文件（注明 not tracing）。
+import signal as _signal74
+import tracemalloc as _tm74
+_started74 = gc._tracemalloc_start()
+# 分配一块可追踪的内存：快照的 top 行里应出现本测试文件（证明追踪在工作）。
+_hold74 = [{"x": "y" * 100, "i": i} for i in range(2000)]
+gc._tracemalloc_on_sigusr1(_signal74.SIGUSR1, None)
+_snap74_path = os.path.join(DATA, "tracemalloc.txt")
+_snap74 = ""
+try:
+    with open(_snap74_path, "r", encoding="utf-8") as _f74:
+        _snap74 = _f74.read()
+except Exception:
+    _snap74 = ""
+_handler74 = _signal74.getsignal(_signal74.SIGUSR1)
+results.append(check("W74 tracemalloc starts, SIGUSR1 writes snapshot with RSS + top 25",
+                     _started74 is True
+                     and _tm74.is_tracing()
+                     and _handler74 is gc._tracemalloc_on_sigusr1
+                     and "RSS:" in _snap74
+                     and "tracemalloc current:" in _snap74
+                     and "top 25 allocations" in _snap74
+                     and "test_verify_v57.py" in _snap74,
+                     _snap74[:2000]))
+_hold74 = None
+_tm74.stop()
+# tracemalloc 没开时 handler 也写文件、不抛异常。
+if _tm74.is_tracing():
+    _tm74.stop()
+gc._tracemalloc_on_sigusr1(_signal74.SIGUSR1, None)
+_snap74b = ""
+try:
+    with open(_snap74_path, "r", encoding="utf-8") as _f74b:
+        _snap74b = _f74b.read()
+except Exception:
+    _snap74b = ""
+results.append(check("W74 snapshot handler never raises and writes file even when not tracing",
+                     "not tracing" in _snap74b and "RSS:" in _snap74b,
+                     _snap74b[:1000]))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

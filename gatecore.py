@@ -561,7 +561,7 @@ def _api_state():
             ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—")
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.30</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.31</b>" % (
         tun_s, _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -792,7 +792,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.30</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.31</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -967,7 +967,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.30</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.31</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1307,6 +1307,75 @@ class Panel(BaseHTTPRequestHandler):
             self._send("<h1>404</h1>", 404)
 
 
+# ---------------------------------------------------------------- tracemalloc 诊断（v5.31，诊断用，不改任何业务逻辑）
+# 2026-12-08 内存泄漏：gatecore RSS 约 6 小时从 ~100MB 涨到 ~2.4GB，进程/线程/FD
+# 全部正常，疑似 CPython/glibc 堆保留（高频大块临时分配，释放了也不还给系统）。
+# tracemalloc 区分两种情况：快照里的 live 总量小、RSS 大 = 堆保留；live 总量大且
+# 在涨 = 有对象被留住，top 行直接点名。收到 SIGUSR1 就写一份快照到 DATA 目录。
+TRACEMALLOC_FRAMES = 25   # 每条分配栈保留 25 帧：够定位，开销可控
+TRACEMALLOC_FILE = "tracemalloc.txt"
+
+
+def _rss_kb():
+    """当前进程 RSS（KB），读 /proc/self/status；失败返回 None。"""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+    except Exception:
+        return None
+    return None
+
+
+def _tracemalloc_write_snapshot():
+    """写一份 tracemalloc 快照到 DATA/tracemalloc.txt。永不抛异常。"""
+    try:
+        import tracemalloc
+        now = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime())
+        rss = _rss_kb()
+        lines = ["tracemalloc snapshot — %s" % now]
+        if rss is not None:
+            lines.append("RSS: %d KB (%.1f MB)" % (rss, rss / 1024.0))
+        else:
+            lines.append("RSS: unknown")
+        lines.append("读法：tracemalloc live 总量小、RSS 大 = 堆保留（释放了没还给系统）；"
+                     "live 总量大且在涨 = 有对象被留住，top 行点名。")
+        if tracemalloc.is_tracing():
+            cur, peak = tracemalloc.get_traced_memory()
+            lines.append("tracemalloc current: %.1f MB | peak: %.1f MB" % (cur / 1e6, peak / 1e6))
+            lines.append("top 25 allocations (by lineno):")
+            for st in tracemalloc.take_snapshot().statistics("lineno")[:25]:
+                lines.append("  %s" % st)
+        else:
+            lines.append("tracemalloc: not tracing (snapshot unavailable)")
+        with open(p(TRACEMALLOC_FILE), "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        print("[tracemalloc] snapshot written to %s" % p(TRACEMALLOC_FILE), flush=True)
+    except Exception as ex:
+        print("[tracemalloc] snapshot failed: %r" % (ex,), flush=True)
+
+
+def _tracemalloc_on_sigusr1(signum, frame):
+    """SIGUSR1 处理：写快照。永不抛异常（信号处理里抛异常会杀进程）。"""
+    _tracemalloc_write_snapshot()
+
+
+def _tracemalloc_start():
+    """serve 启动时开 tracemalloc（25 帧）并注册 SIGUSR1。失败也绝不影响启动。"""
+    try:
+        import tracemalloc
+        if not tracemalloc.is_tracing():
+            tracemalloc.start(TRACEMALLOC_FRAMES)
+        signal.signal(signal.SIGUSR1, _tracemalloc_on_sigusr1)
+        print("[tracemalloc] on (%d frames); send SIGUSR1 to write %s"
+              % (TRACEMALLOC_FRAMES, p(TRACEMALLOC_FILE)), flush=True)
+        return True
+    except Exception as ex:
+        print("[tracemalloc] off (failed to start: %r)" % (ex,), flush=True)
+        return False
+
+
 # ---------------------------------------------------------------- CLI
 def main():
     cfg = get_config()
@@ -1369,6 +1438,9 @@ def main():
             info = wst.get(ccw, {})
             print(" ", ccw, "家宽", info.get("count", 0), "个 | 最近检查", info.get("checked", "—"))
     elif cmd == "serve":
+        # v5.31：先开 tracemalloc 诊断（25 帧；失败也不影响启动）。收到 SIGUSR1
+        # 写快照到 DATA/tracemalloc.txt；不改任何业务逻辑。
+        _tracemalloc_start()
         # v5：先初始化策略路由（双隧道可用性）；失败则回落单隧道（setup_dual 内记事件）
         try:
             if hasattr(TUNNEL, "setup_dual"): TUNNEL.setup_dual()
