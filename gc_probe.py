@@ -5,7 +5,7 @@ import base64, csv, hashlib, io, ipaddress, json, math, os, random, re
 import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json
+from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, PROBE_CC_INTERVAL_SEC, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json
 
 # ---------------------------------------------------------------- probing
 def probe_node(n, timeout=3.0):
@@ -681,8 +681,14 @@ def get_probe():
 def probe_sweep(batch=PROBE_BATCH):
     """后台可达轮探一轮：挑最久未探的 batch 个节点并行 probe_node，结果写
     probe.json（{ip: {ok: True/False/None, ms, t}}），并清掉已离开池子的条目。
-    只读池文件、不触发抓取、不动隧道；面板据此标注可达状态，免去逐个手点试错。"""
-    enrich, probe_node = gc_common._bind("enrich", "probe_node")
+    只读池文件、不触发抓取、不动隧道；面板据此标注可达状态，免去逐个手点试错。
+    v5.29：轮探优先探选定国家（state['cc']）——选定国家先探，每 10 分钟
+    （PROBE_CC_INTERVAL_SEC）重探一次；探完再探别的国家；别的国家按节点数
+    从多到少，同一国家内按最久没探过；一轮没探完的国家，下一轮接着探
+    （probe_cycle_start 记周期，周期内探过的本轮不再重复探，探完开新周期）。
+    选定国家节点少（如 US 20 个）时一轮就探完，验证循环马上就有活干。"""
+    enrich, probe_node, get_state, set_state = gc_common._bind(
+        "enrich", "probe_node", "get_state", "set_state")
     pool = load_json(p("nodes.json"), None)
     if not pool: return 0
     nodes = enrich(pool)
@@ -690,8 +696,73 @@ def probe_sweep(batch=PROBE_BATCH):
     pool_ips = set(n["ip"] for n in nodes)
     for ip in list(pr):
         if ip not in pool_ips: del pr[ip]
-    nodes.sort(key=lambda n: (pr.get(n["ip"]) or {}).get("t", 0))
-    cands = nodes[:batch]
+    now = int(time.time())
+    # 选定国家与轮探进度（state 持久化，重启不丢）。
+    try:
+        st = get_state() or {}
+    except Exception:
+        st = {}
+    cc = ((st.get("cc") or "").upper())
+    try:
+        cc_last = float(st.get("probe_cc_last") or 0)
+    except Exception:
+        cc_last = 0
+    try:
+        cycle_start = float(st.get("probe_cycle_start") or 0)
+    except Exception:
+        cycle_start = 0
+    def _t(n):
+        return (pr.get(n["ip"]) or {}).get("t", 0)
+    def _in_cc(n):
+        return bool(cc and (n.get("cc") or "").upper() == cc)
+    # 各国节点数（别的国家按节点数从多到少排）。
+    cc_n = {}
+    for n in nodes:
+        if not _in_cc(n):
+            c = (n.get("cc") or "").upper()
+            cc_n[c] = cc_n.get(c, 0) + 1
+    def _other_key(n):
+        # 别的国家：节点数多的国家先，同一国家内最久没探过的先。
+        return (-cc_n.get((n.get("cc") or "").upper(), 0), _t(n))
+    def _due_other(n):
+        # 周期内还没探过的才算“待探”——一轮没探完的国家，下一轮接着探，
+        # 不回头重复探本周期已探过的；周期探完（无待探）就开新周期。
+        return _t(n) < cycle_start
+    others = [n for n in nodes if not _in_cc(n)]
+    # 选定国家轮：距上次探选定国家 >= 10 分钟（或从没探过）就先探选定国家。
+    cc_due = bool(cc) and (now - cc_last) >= PROBE_CC_INTERVAL_SEC
+    cands = []
+    if cc_due:
+        in_cc = [n for n in nodes if _in_cc(n)]
+        in_cc.sort(key=_t)
+        cands.extend(in_cc[:batch])
+        # 选定国家不够一轮时，剩下的名额按别的国家的顺序补。
+        rest = batch - len(cands)
+        if rest > 0:
+            due = [n for n in others if _due_other(n)]
+            if not due:
+                cycle_start = now
+                due = list(others)
+            due.sort(key=_other_key)
+            cands.extend(due[:rest])
+        try:
+            st["probe_cc_last"] = now
+            st["probe_cycle_start"] = cycle_start
+            set_state(st)
+        except Exception:
+            pass
+    else:
+        due = [n for n in others if _due_other(n)]
+        if not due:
+            cycle_start = now
+            due = list(others)
+        due.sort(key=_other_key)
+        cands.extend(due[:batch])
+        try:
+            st["probe_cycle_start"] = cycle_start
+            set_state(st)
+        except Exception:
+            pass
     results = {}
     def work(n):
         results[n["ip"]] = probe_node(n, timeout=2.5)

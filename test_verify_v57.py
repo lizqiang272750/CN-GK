@@ -1325,7 +1325,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.28" in _data53.get("ticker", "")
+                     and "v5.29" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -1639,6 +1639,63 @@ results.append(check("W68 gateway caps concurrent connections at 128",
                      and "_GATEWAY_SEMAPHORE.acquire(blocking=False)" in _src68
                      and "_GATEWAY_SEMAPHORE.release()" in _src68,
                      str(_tun68.GATEWAY_MAX_CONN)))
+
+# ---------------- W69: v5.29 — probe_sweep prioritizes the selected country ----------------
+# 轮探优先探选定国家（US）：首轮先探 US、次轮不重探 US 且按国家节点数顺序接着探、
+# 10 分钟后重探 US。别的国家按节点数从多到少（JP 3 → KR 2 → RU 1），同国内最久没探过先。
+import gc_common as _gc69
+_JP2_69 = node("138.64.209.184", "JP", "Japan")
+_JP3_69 = node("138.64.209.185", "JP", "Japan")
+_KR1_69 = node("211.0.0.1", "KR", "Korea")
+_KR2_69 = node("211.0.0.2", "KR", "Korea")
+_RU1_69 = node("212.0.0.1", "RU", "Russia")
+_POOL69 = [US1, US2, JP, _JP2_69, _JP3_69, _KR1_69, _KR2_69, _RU1_69]
+write_json("nodes.json", _POOL69)
+write_json("probe.json", {
+    "203.0.113.21": {"ok": True, "ms": 10, "t": 100},
+    "203.0.113.22": {"ok": True, "ms": 10, "t": 200},
+    "138.64.209.183": {"ok": True, "ms": 10, "t": 50},
+    "138.64.209.184": {"ok": True, "ms": 10, "t": 150},
+    "138.64.209.185": {"ok": True, "ms": 10, "t": 250},
+    "211.0.0.1": {"ok": True, "ms": 10, "t": 300},
+    "211.0.0.2": {"ok": True, "ms": 10, "t": 400},
+    "212.0.0.1": {"ok": True, "ms": 10, "t": 500},
+})
+write_json("state.json", {"cc": "US", "mode": "auto"})
+_probed69 = []
+_orig_enrich69 = gc.enrich
+_orig_probe69 = gc.probe_node
+_orig_get_state69 = gc.get_state
+_orig_set_state69 = gc.set_state
+gc.enrich = lambda nodes: list(nodes)
+gc.get_state = _gc69.get_state
+gc.set_state = _gc69.set_state
+def _probe69(n, timeout=2.5):
+    _probed69.append(n["ip"])
+    return (True, 10, "")
+gc.probe_node = _probe69
+_r69_1 = gc.probe_sweep(batch=3)
+_set69_1 = sorted(_probed69)
+_probed69.clear()
+_r69_2 = gc.probe_sweep(batch=3)
+_set69_2 = sorted(_probed69)
+_probed69.clear()
+# 模拟 10 分钟过去：把 probe_cc_last 拨回 601 秒前，US 该重探了。
+_st69 = gc.get_state()
+_st69["probe_cc_last"] = time.time() - 601
+write_json("state.json", _st69)
+_r69_3 = gc.probe_sweep(batch=3)
+_set69_3 = sorted(_probed69)
+_probed69.clear()
+gc.enrich = _orig_enrich69
+gc.probe_node = _orig_probe69
+gc.get_state = _orig_get_state69
+gc.set_state = _orig_set_state69
+results.append(check("W69 probe_sweep prioritizes selected country, 10-min re-probe, country-size order",
+                     _r69_1 == 3 and _set69_1 == ["138.64.209.183", "203.0.113.21", "203.0.113.22"]
+                     and _r69_2 == 3 and _set69_2 == ["138.64.209.184", "138.64.209.185", "211.0.0.1"]
+                     and _r69_3 == 3 and _set69_3 == ["203.0.113.21", "203.0.113.22", "211.0.0.2"],
+                     "r1=%s %s r2=%s %s r3=%s %s" % (_r69_1, _set69_1, _r69_2, _set69_2, _r69_3, _set69_3)))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))
