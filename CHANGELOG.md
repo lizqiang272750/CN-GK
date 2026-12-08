@@ -2,6 +2,16 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## v5.32 — 2026-12-08
+
+**内存修复：定期 malloc_trim + 富化节点池缓存——把堆保留堵住**：v5.31 的 tracemalloc 诊断证实了（2026-12-08 21:22:35 快照）：RSS 235.9MB、tracemalloc 活着的对象只有 44.4MB（峰值 87.2MB），约 191MB 的差距 = 释放了的堆内存没还给系统，不是对象泄漏。最大的一行是 `json/decoder.py:353`，38.4MB、11753 个对象——面板每 3 秒轮询一次 `_api_state`，每次都把 5.7MB 的 `nodes.json` 重新解析一遍，每小时折腾 12–14GB 的分配 churn，glibc 的 arena 留着复用、不还给 OS，RSS 就一路涨。两件一起修：
+
+- **定期 malloc_trim（每 60 秒）**：`serve()` 启动一个 daemon 后台线程，每 60 秒调一次 libc `malloc_trim(0)`，把空闲堆页还给系统。全程 try/except 包着，libc 不存在或调失败也绝不影响服务；启动日志写一行 `[trim] on (every 60 s)`。这既是修复、也是诊断：如果加上后 RSS 不再涨，堆保留就是主因。
+- **富化节点池缓存（30 秒 TTL）**：`gc_nodes.enriched_pool()`——30 秒内所有调用方共用一份解析+富化好的池子，不用每 3 秒重解析一遍；缓存键是 `nodes.json` 的 (mtime, size)，文件一变或过期就重建，构建期间文件变了就不缓存（下次重建，绝不拿旧数据配新键）；`fetch_nodes` 真实抓取并保存后、`evict_node` 删节点并保存后立即失效缓存。共享安全已逐个核过全部调用方：`enrich`/`classify` 只写确定性派生字段（port/proto/tls/isp/residential/rank），同输入每次算出来一样；没有调用方改列表本身或往节点 dict 里写逐次累积的状态（mbps/stability 写在 `verify_status` state 里，不在节点 dict 里）。`probe_sweep` 仍走自己的 `enrich(pool)`（它要只读池文件、不触发抓取），`sync`/`watch_check`/`/refresh` 的 `force=True` 强制刷新保持原样、不走缓存。
+- **v5.31 的 tracemalloc 保留**：不删，仍可用来验证这次修复——再打 SIGUSR1 快照，tracemalloc live 与 RSS 的差距应该变小。
+- **测试**：新增 W75（trim：`_malloc_trim_once` 能调、失败也只返回 False 不抛异常；循环会调 malloc_trim、可启动）、W76（缓存：TTL 内返回同一对象、过期后重建、文件 mtime/size 变了失效、`force=True` 强制刷新、测试打补丁时自动绕过缓存）；W53 版本号断言跟到 v5.32。全部套件通过；下发页面的 JS 已抽出用 node --check 验过。
+- **验证**：部署后 10–15 分钟查 RSS，应稳定在 600MB 看门狗阈值之下、不再往上爬；可选再打一次 SIGUSR1 快照，对比 tracemalloc live 与 RSS 的差距（应比 191MB 小得多）。
+
 ## v5.31 — 2026-12-08
 
 **tracemalloc 诊断：先量清内存到底漏在哪，再决定怎么修**：2026-12-08 晚上，gatecore RSS 约 6 小时从 ~100MB 涨到 ~2.4GB，内存+swap 耗尽、面板 504、8 个节点全测 -1，重启才恢复；只读审计排除了 v5.27–v5.30 的无上限泄漏，也排除了泄漏的 OpenVPN 子进程（E2 实测 1 个）、泄漏的线程（7 个）、泄漏的文件描述符（8 个），最可能是 CPython/glibc 堆保留（高频大块临时分配，释放了也不还给系统），但还没实证。这一版只加诊断、不改任何业务逻辑、不加 malloc_trim、不加节点池缓存——先量，再修。

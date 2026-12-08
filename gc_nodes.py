@@ -17,6 +17,80 @@ def _selected_cc():
     except Exception:
         return ""
 
+# ---------------------------------------------------------------- enriched pool cache（v5.32）
+# 堆保留修复其二：面板每 3 秒拉一次 _api_state，每次都 enrich(fetch_nodes())，
+# 把 5.7MB 的 nodes.json 重新解析一遍（tracemalloc 证实：json/decoder 占 live
+# 38.4MB），每小时折腾 12–14GB；释放的堆内存攒在 glibc arena 里不还给系统，
+# RSS 就一路涨。30 秒缓存让所有调用方共用一份解析+富化好的池子，churn 降
+# 一个数量级；再配每 60 秒一次 malloc_trim（gatecore.py），把空闲堆页还回去。
+# 共享安全（逐个核过全部调用方）：enrich/classify 只写确定性派生字段
+# （port/proto/tls/remote_host/isp/org/as/residential/cls_reason），同输入每次
+# 算出来一样；rank() 写 n["rank"] 也是确定性重算，只在别处当最终平局 tiebreak
+# 用，最多 30 秒旧、无影响；没有调用方改列表本身（append/pop/原地 sort）或往
+# 节点 dict 里写逐次累积的状态（mbps/stability 写在 verify_status state 里，
+# 不在节点 dict 里）。probe_sweep 仍走自己的 enrich(pool)（它要只读池文件、
+# 不触发抓取），不受缓存影响。
+ENRICHED_POOL_TTL_SEC = 30  # 富化池缓存有效期（秒）
+
+_enriched_cache = {"key": None, "at": 0.0, "nodes": None}
+_enriched_lock = threading.Lock()
+
+
+def _enriched_invalidate():
+    """清掉富化池缓存（nodes.json 被重写时调）。"""
+    with _enriched_lock:
+        _enriched_cache["key"] = None
+        _enriched_cache["at"] = 0.0
+        _enriched_cache["nodes"] = None
+
+
+def _enriched_key():
+    """nodes.json 的 (mtime, size)，文件不存在/读不到时返回 None。"""
+    try:
+        _st = os.stat(p("nodes.json"))
+        return (_st.st_mtime, _st.st_size)
+    except Exception:
+        return None
+
+
+def enriched_pool(force=False):
+    """返回富化好的全池（enrich(fetch_nodes()) 的结果），30 秒内共用一份。
+    缓存键 = nodes.json 的 (mtime, size)，文件一变或过期就重建；构建期间
+    文件变了就不缓存（下次重建），绝不拿旧数据配新键。force=True 时绕过
+    缓存、强制刷新（并更新缓存）。
+    测试里 gc.enrich/gc.fetch_nodes 被打补丁成 lambda 时，缓存自动绕过
+    （打补丁的函数每次返回的池子都可能不同，缓存会串场景）；生产环境
+    用的就是本模块的原函数，缓存正常生效。"""
+    try:
+        _enrich, _fetch = gc_common._bind("enrich", "fetch_nodes")
+    except Exception:
+        _enrich, _fetch = enrich, fetch_nodes
+    if _enrich is not enrich or _fetch is not fetch_nodes:
+        return _enrich(_fetch(force=force))
+    if force:
+        _enriched_invalidate()
+        _nodes = _enrich(_fetch(force=True))
+        with _enriched_lock:
+            _enriched_cache["key"] = _enriched_key()
+            _enriched_cache["at"] = time.time()
+            _enriched_cache["nodes"] = _nodes
+        return _nodes
+    _key = _enriched_key()
+    _now = time.time()
+    with _enriched_lock:
+        if (_enriched_cache["nodes"] is not None
+                and _enriched_cache["key"] == _key
+                and _now - _enriched_cache["at"] < ENRICHED_POOL_TTL_SEC):
+            return _enriched_cache["nodes"]
+    _nodes = _enrich(_fetch())
+    # 构建期间文件没变才缓存；变了就不存，下次重建（绝不拿旧数据配新键）。
+    if _enriched_key() == _key:
+        with _enriched_lock:
+            _enriched_cache["key"] = _key
+            _enriched_cache["at"] = time.time()
+            _enriched_cache["nodes"] = _nodes
+    return _nodes
+
 # ---------------------------------------------------------------- node list
 def _fetch_one(url):
     """抓一个源的 CSV 并解析成节点行；失败抛异常，由调用方容忍。"""
@@ -69,6 +143,7 @@ def evict_node(ip, reason="verify_failed"):
     removed = len(new_pool) != len(pool)
     if removed:
         save_json(p("nodes.json"), new_pool)
+        _enriched_invalidate()  # v5.32：池子文件重写了，富化池缓存作废，下次重建
     dead = get_dead()
     dead[ip] = {"t": time.time(), "reason": reason}
     save_json(p("dead.json"), dead)
@@ -148,6 +223,7 @@ def fetch_nodes(force=False):
                                -n.get("last_seen", now)))
     merged = merged[:POOL_MAX]
     save_json(cache, merged)
+    _enriched_invalidate()  # v5.32：池子文件重写了，富化池缓存作废，下次重建
     # v5.17：记一笔抓取动态（面板“池子验证”行显示）：本轮新增 / 移出数。缓存命中
     # （没抓取）时不记，面板显示的就是上次真实抓取的时间——数字动没动一眼可见。
     try:

@@ -1331,7 +1331,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.31" in _data53.get("ticker", "")
+                     and "v5.32" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -1880,6 +1880,112 @@ except Exception:
 results.append(check("W74 snapshot handler never raises and writes file even when not tracing",
                      "not tracing" in _snap74b and "RSS:" in _snap74b,
                      _snap74b[:1000]))
+
+# ---------------- W75: v5.32 — periodic malloc_trim (heap retention fix) ----------------
+# _malloc_trim_once() 调一次 libc malloc_trim(0)，返回 True/False，永不抛异常；
+# _malloc_trim_loop() 每 interval 秒调一次；_malloc_trim_start() 起 daemon 线程。
+_trim_once75 = gc._malloc_trim_once()
+results.append(check("W75 _malloc_trim_once calls libc malloc_trim and returns True",
+                     _trim_once75 is True,
+                     str(_trim_once75)))
+# libc 坏了也只返回 False、不抛异常（把 _trim_lib 换成会炸的假对象）。
+class _BadLib75:
+    def malloc_trim(self, n):
+        raise RuntimeError("no libc")
+_orig_lib75 = gc._trim_lib
+gc._trim_lib = _BadLib75()
+_trim_bad75 = gc._malloc_trim_once()
+gc._trim_lib = _orig_lib75
+results.append(check("W75 _malloc_trim_once never raises (returns False when libc fails)",
+                     _trim_bad75 is False,
+                     str(_trim_bad75)))
+# 循环会调 _malloc_trim_once（打补丁计数，interval 0.01、跑 3 次后退出）。
+_calls75 = []
+_orig_once75 = gc._malloc_trim_once
+gc._malloc_trim_once = lambda: _calls75.append(1) or True
+gc._malloc_trim_loop(interval=0.01, stop_after=3)
+gc._malloc_trim_once = _orig_once75
+results.append(check("W75 _malloc_trim_loop calls _malloc_trim_once every interval",
+                     len(_calls75) == 3,
+                     str(len(_calls75))))
+# 能启动 daemon 线程（返回 True）。
+_started75 = gc._malloc_trim_start()
+results.append(check("W75 _malloc_trim_start starts the daemon thread",
+                     _started75 is True,
+                     str(_started75)))
+
+# ---------------- W76: v5.32 — enriched pool cache (30 s TTL, mtime+size key) ----------------
+# 缓存测试用真实的 enrich/fetch_nodes（先把前面测试打的补丁还原），
+# nodes.json 写进临时 DATA；isp.json 预填测试 IP，避免 enrich 走网络查 ISP。
+import gc_nodes as _gcn76
+_orig_enrich76 = gc.enrich
+_orig_fetch76 = gc.fetch_nodes
+gc.enrich = _gcn76.enrich
+gc.fetch_nodes = _gcn76.fetch_nodes
+_pool76 = [node("203.0.113.91", "US", "United States", rank=900),
+           node("203.0.113.92", "US", "United States", rank=800)]
+write_json("nodes.json", _pool76)
+write_json("isp.json", {"203.0.113.91": {"isp": "Test ISP", "org": "Test Org", "as": "AS1", "ts": time.time()},
+                        "203.0.113.92": {"isp": "Test ISP", "org": "Test Org", "as": "AS1", "ts": time.time()},
+                        "203.0.113.93": {"isp": "Test ISP", "org": "Test Org", "as": "AS1", "ts": time.time()}})
+_gcn76._enriched_invalidate()
+_a76 = _gcn76.enriched_pool()
+_b76 = _gcn76.enriched_pool()
+results.append(check("W76 enriched_pool returns the same object within TTL",
+                     _a76 is _b76 and len(_a76) == 2
+                     and _a76[0].get("ip") == "203.0.113.91",
+                     str([n.get("ip") for n in _a76])))
+# TTL 过期后重建（把缓存时间戳拨回 31 秒前）。
+_gcn76._enriched_cache["at"] = time.time() - 31
+_c76 = _gcn76.enriched_pool()
+results.append(check("W76 enriched_pool rebuilds after TTL expiry (new object, same data)",
+                     _c76 is not _a76 and len(_c76) == 2
+                     and _c76[0].get("ip") == "203.0.113.91",
+                     str([n.get("ip") for n in _c76])))
+# 文件一变（mtime/size）就失效、重建，拿到新内容。
+_pool76b = [node("203.0.113.93", "US", "United States", rank=700)]
+write_json("nodes.json", _pool76b)
+_d76 = _gcn76.enriched_pool()
+results.append(check("W76 enriched_pool invalidates when nodes.json mtime/size changes",
+                     _d76 is not _c76 and len(_d76) == 1
+                     and _d76[0].get("ip") == "203.0.113.93",
+                     str([n.get("ip") for n in _d76])))
+# force=True 强制刷新（并更新缓存）：把 _fetch_one 打成全失败，fetch_nodes(force=True)
+# 就返回现有池（不走网络、不改文件），enriched_pool(force=True) 应返回新对象，
+# 且下一次调用复用它。
+_orig_fetch_one76 = _gcn76._fetch_one
+_gcn76._fetch_one = lambda url: None
+_e76 = _gcn76.enriched_pool(force=True)
+_f76 = _gcn76.enriched_pool()
+_gcn76._fetch_one = _orig_fetch_one76
+results.append(check("W76 enriched_pool(force=True) refreshes and the next call reuses it",
+                     _e76 is not _d76 and _f76 is _e76 and len(_e76) == 1,
+                     str([n.get("ip") for n in _e76])))
+# evict_node 删节点并保存后缓存失效（池子剩 1 个，不再是缓存的对象）。
+# 注意：池子变空时 fetch_nodes 会真的去抓（这是生产上的正确行为——空池要补货），
+# 所以这里留 2 个节点、删 1 个，剩 1 个、且不触发抓取。
+_pool76c = [node("203.0.113.94", "US", "United States", rank=600),
+            node("203.0.113.95", "US", "United States", rank=500)]
+write_json("nodes.json", _pool76c)
+write_json("isp.json", {"203.0.113.94": {"isp": "Test ISP", "org": "Test Org", "as": "AS1", "ts": time.time()},
+                        "203.0.113.95": {"isp": "Test ISP", "org": "Test Org", "as": "AS1", "ts": time.time()}})
+_pre76 = _gcn76.enriched_pool()
+_gcn76.evict_node("203.0.113.94")
+_g76 = _gcn76.enriched_pool()
+results.append(check("W76 evict_node invalidates the cache (pool now 1 node)",
+                     _g76 is not _pre76 and len(_g76) == 1
+                     and _g76[0].get("ip") == "203.0.113.95",
+                     str([n.get("ip") for n in _g76])))
+# 测试打补丁时自动绕过缓存（gc.enrich/gc.fetch_nodes 是 lambda 时不走缓存）。
+gc.fetch_nodes = lambda force=False: [node("198.51.100.1", "US", "United States", rank=500)]
+gc.enrich = lambda nodes: list(nodes)
+_h76 = _gcn76.enriched_pool()
+results.append(check("W76 enriched_pool bypasses cache when enrich/fetch_nodes are patched",
+                     len(_h76) == 1 and _h76[0].get("ip") == "198.51.100.1",
+                     str([n.get("ip") for n in _h76])))
+gc.enrich = _orig_enrich76
+gc.fetch_nodes = _orig_fetch76
+_gcn76._enriched_invalidate()
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

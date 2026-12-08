@@ -218,8 +218,8 @@ def fav_verify(cfg=None):
     （最久未验证的），且只在双隧道可用、有活动隧道、锁空闲、无切换进行时才做；
     单隧道或无活动隧道时跳过——验证需要空闲槽，绝不能动活动隧道。
     v5.12：收藏改点赞，改读 likes（兼容旧 favorites 键）。"""
-    TUNNEL, get_state, set_state, enrich, fetch_nodes, switch_busy = gc_common._bind(
-        "TUNNEL", "get_state", "set_state", "enrich", "fetch_nodes", "switch_busy")
+    TUNNEL, get_state, set_state, enrich, fetch_nodes, enriched_pool, switch_busy = gc_common._bind(
+        "TUNNEL", "get_state", "set_state", "enrich", "fetch_nodes", "enriched_pool", "switch_busy")
     st = get_state()
     favs = [ip for ip in st.get("likes", st.get("favorites", [])) if ip]
     if not favs: return
@@ -245,7 +245,7 @@ def fav_verify(cfg=None):
     if target_ip == cur_ip:
         _fav_verify_write(target_ip, True, None, (st.get("current") or {}).get("exit", {}).get("ip"))
         return
-    nodes = enrich(fetch_nodes())
+    nodes = enriched_pool()
     by_ip = {n["ip"]: n for n in nodes}
     n = by_ip.get(target_ip)
     if n is None: return  # 不在池中，等下次抓取
@@ -294,8 +294,8 @@ def _prewarm_top(cfg):
     走正常流程。只在验证循环空闲时做一次（每 30 秒空闲周期最多一次），不与
     验证抢槽、不加第三条隧道、不加重 E2 负担。成功时把 standby 写成“已预热”
     （带 since，面板 10 分钟后视为过期）；失败时只记验证记录、不留槽。"""
-    TUNNEL, get_state, set_state, enrich, fetch_nodes, switch_busy = gc_common._bind(
-        "TUNNEL", "get_state", "set_state", "enrich", "fetch_nodes", "switch_busy")
+    TUNNEL, get_state, set_state, enrich, fetch_nodes, enriched_pool, switch_busy = gc_common._bind(
+        "TUNNEL", "get_state", "set_state", "enrich", "fetch_nodes", "enriched_pool", "switch_busy")
     if not getattr(TUNNEL, "is_dual", False):
         return False
     if getattr(TUNNEL, "active_slot", lambda: None)() is None:
@@ -329,7 +329,7 @@ def _prewarm_top(cfg):
         return float(mb) if isinstance(mb, (int, float)) else -1.0
 
     try:
-        nodes = enrich(fetch_nodes())
+        nodes = enriched_pool()
     except Exception:
         return False
     # 队首：选定国已验证节点，按队列同一顺序（点赞优先、速度从高到低、验证延时从低到高、评分平局）。
@@ -432,8 +432,8 @@ def verify_round(cfg=None, limit=None):
     本机/服务问题永不淘汰）；暂时失败 TTL 缩到 30 分钟，下一轮就重验。
     v5.12：fav_verify 仍保留（测试用），生产路径已由本函数覆盖；收藏改点赞后，
     本函数不再区分收藏/非收藏，全部写 verify_status（fav_status 只留作兼容读）。"""
-    TUNNEL, get_state, set_state, enrich, fetch_nodes, switch_busy, evict_node = gc_common._bind(
-        "TUNNEL", "get_state", "set_state", "enrich", "fetch_nodes", "switch_busy", "evict_node")
+    TUNNEL, get_state, set_state, enrich, fetch_nodes, enriched_pool, switch_busy, evict_node = gc_common._bind(
+        "TUNNEL", "get_state", "set_state", "enrich", "fetch_nodes", "enriched_pool", "switch_busy", "evict_node")
     def _mark_round(done, reason):
         # v5.17：每轮都留一条记录（包括跳过的轮次），面板备用隧道卡片据此显示
         # “上次轮次 HH:MM:SS · 无过期候选”——轮次在跑、只是没东西可验时也不再像卡死。
@@ -544,7 +544,7 @@ def verify_round(cfg=None, limit=None):
     # （无过期候选，且没有新鲜的已验证节点）时，回落验他国：只验有可用节点
     # 的国家，按“可用节点多的优先、质量好的优先”排——国家按可达节点数多、
     # 最高评分高排序，国家内仍按点赞/原因/评分排。
-    nodes = enrich(fetch_nodes())
+    nodes = enriched_pool()
     by_ip = {n["ip"]: n for n in nodes}
     probe_ok = {ip for ip, e in (probe or {}).items() if (e or {}).get("ok") is True}
     def _ttl_for(n):

@@ -814,13 +814,13 @@ def _primary_ready(chain):
     返回候选节点 dict 或 None。只做轻探，不建隧道、不动当前连接。"""
     if not chain: return None
     primary = chain[0]
-    get_state, enrich, fetch_nodes, _preprobe, get_history = gc_common._bind(
-        "get_state", "enrich", "fetch_nodes", "_preprobe", "get_history")
+    get_state, enrich, fetch_nodes, enriched_pool, _preprobe, get_history = gc_common._bind(
+        "get_state", "enrich", "fetch_nodes", "enriched_pool", "_preprobe", "get_history")
     st = get_state()
     vstat = st.get("verify_status", {}) or {}
     likes = set(x for x in st.get("likes", []) if x)
     now = time.time()
-    nodes = enrich(fetch_nodes())
+    nodes = enriched_pool()
     by_ip = {n["ip"]: n for n in nodes}
     # 本国已验证（有效期内）的节点，点赞的优先、其余按评分排。
     _cc_nodes = [n for n in nodes if n.get("cc") == primary]
@@ -879,7 +879,7 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
     手动指定目标时先探后切：目标明确无响应则拒绝切换，不断当前隧道；
     目标试连失败则回切原节点，不断网。track_switch=True 时把切换结果写进
     state['switch']，供面板顶部横幅展示（只用于面板点“切换”）。"""
-    TUNNEL, _preprobe, add_event, dns_query_a, enrich, exit_check, fetch_nodes, get_history, get_state, hist_latency, hist_update, node_key, probe_node, rank, set_state, set_switch = gc_common._bind("TUNNEL", "_preprobe", "add_event", "dns_query_a", "enrich", "exit_check", "fetch_nodes", "get_history", "get_state", "hist_latency", "hist_update", "node_key", "probe_node", "rank", "set_state", "set_switch")
+    TUNNEL, _preprobe, add_event, dns_query_a, enrich, enriched_pool, exit_check, fetch_nodes, get_history, get_state, hist_latency, hist_update, node_key, probe_node, rank, set_state, set_switch = gc_common._bind("TUNNEL", "_preprobe", "add_event", "dns_query_a", "enrich", "enriched_pool", "exit_check", "fetch_nodes", "get_history", "get_state", "hist_latency", "hist_update", "node_key", "probe_node", "rank", "set_state", "set_switch")
     # v5.6：切换总预算 + 已验证判断。预算从本轮第一个候选开始计时，超时即停，
     # 横幅不再一直“切换中”；已验证 = 节点在有效期内真实建通过隧道并验过出口。
     # v5.12：收藏改点赞后，改查 verify_status（不再查 fav_status）。
@@ -913,7 +913,7 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
         except Exception:
             pass
     with TUNNEL.lock:
-        nodes = enrich(fetch_nodes())
+        nodes = enriched_pool()
         hist = get_history()
         likes = [ip for ip in get_state().get("likes", []) if ip]
         likeset = set(likes)
@@ -1408,8 +1408,8 @@ def _diagnose_disconnect(cur, cfg):
     的新 IP 节点（没有就是 None），调用方按结论决定跟过去还是切走。
     诊断只在断开时做一次（一次轻探 + 读日志 + 查源），不增加常驻后台任务。
     匹配不到就回落大类（方案第 7 节：不知道的就说不知道，不把推测写成定论）。"""
-    TUNNEL, add_event, enrich, fetch_nodes, get_state, probe_node = gc_common._bind(
-        "TUNNEL", "add_event", "enrich", "fetch_nodes", "get_state", "probe_node")
+    TUNNEL, add_event, enrich, fetch_nodes, enriched_pool, get_state, probe_node = gc_common._bind(
+        "TUNNEL", "add_event", "enrich", "fetch_nodes", "enriched_pool", "get_state", "probe_node")
     _ip = (cur or {}).get("ip")
     _t = time.strftime("%H:%M:%S")
     _log_text = ""
@@ -1429,7 +1429,7 @@ def _diagnose_disconnect(cur, cfg):
     _node = None
     _hostname = (cur or {}).get("hostname") or ""
     try:
-        _nodes = enrich(fetch_nodes())
+        _nodes = enriched_pool()
     except Exception:
         _nodes = []
     for _n in _nodes:
@@ -1487,7 +1487,7 @@ def _health_tick(cfg, ctx):
     """健康检查单轮（供 health_loop 每 30 秒调用，也供测试直接调用）。
     ctx 记 last_watch/last_fav/last_switchback_check。失败累计 2 次后按模式自动重连——双隧道下
     走 connect_node 的先连后断流程，旧隧道不断。"""
-    add_event, enrich, exit_check, fetch_nodes, get_state, set_state = gc_common._bind("add_event", "enrich", "exit_check", "fetch_nodes", "get_state", "set_state")
+    add_event, enrich, enriched_pool, exit_check, fetch_nodes, get_state, set_state = gc_common._bind("add_event", "enrich", "enriched_pool", "exit_check", "fetch_nodes", "get_state", "set_state")
     # v5.15：守候已拿掉（面板卡片 + 后台定时检查都停了，只通知不连接，
     # 没人用）。watch_check() 函数与 /watch 接口留着，以后想加回来只用
     # 把下面这三行和卡片贴回去。
@@ -1545,7 +1545,7 @@ def _health_tick(cfg, ctx):
                     _st2 = get_state(); _st2["last_drift_reswitch"] = time.time(); set_state(_st2)
                     add_event("出口漂移：正在重新切换（主标记路由漏到 E2 直连）")
                     if _mode == "fixed-ip":
-                        _nodes = enrich(fetch_nodes())
+                        _nodes = enriched_pool()
                         _tgt = next((x for x in _nodes if x["ip"] == cur.get("ip")), None)
                         if _tgt:
                             connect_node(cfg, _tgt)
@@ -1586,7 +1586,7 @@ def _health_tick(cfg, ctx):
                 if _new_node is not None and mode != "manual":
                     connect_node(cfg, _new_node)
                 elif mode == "fixed-ip":
-                    nodes = enrich(fetch_nodes())
+                    nodes = enriched_pool()
                     tgt = next((n for n in nodes if n["ip"] == _cur["ip"]), None)
                     if tgt: connect_node(cfg, tgt)
                 elif mode in ("auto", "fixed-country"):

@@ -23,7 +23,7 @@ import gc_probe
 import gc_tunnel
 import gc_panel
 from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit
-from gc_nodes import _fetch_one, fetch_nodes, evict_node, parse_remote, node_key, hist_get, enrich, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
+from gc_nodes import _fetch_one, fetch_nodes, evict_node, parse_remote, node_key, hist_get, enrich, enriched_pool, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
 from gc_probe import probe_node, _dev_table, _dev_mark, fav_verify, verify_round, verify_loop, wake_verify, _prewarm_top, get_probe, probe_sweep, probe_loop
 from gc_tunnel import Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, slot_exit_check, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, auto_chain
 from gc_panel import esc, flag
@@ -360,7 +360,7 @@ def _api_state():
     # 面板顶上只认已核实的出口：横幅“切换成功”自愈、当前卡片警告都以它为准。
     _exit_direct = bool(cur) and is_oracle_exit((cur or {}).get("exit") or {})
     try:
-        nodes = enrich(fetch_nodes())
+        nodes = enriched_pool()
     except Exception:
         nodes = []
     _cc_by_ip = {n["ip"]: (n.get("cc") or "").upper() for n in nodes}
@@ -561,7 +561,7 @@ def _api_state():
             ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—")
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.31</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.32</b>" % (
         tun_s, _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -751,7 +751,7 @@ class Panel(BaseHTTPRequestHandler):
         mode_label = {"manual": "手动模式", "auto": "智能自动", "fixed-country": "固定国家", "fixed-ip": "固定 IP"}.get(mode, mode)
         err_html = ""
         try:
-            nodes = enrich(fetch_nodes())
+            nodes = enriched_pool()
             # v5.12：节点国家映射（_vttl 按本国/他国分 TTL 用）。
             _cc_by_ip.update({n["ip"]: (n.get("cc") or "").upper() for n in nodes})
             ranked = rank(nodes, cc or None)
@@ -792,7 +792,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.31</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.32</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -967,7 +967,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.31</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.32</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1218,7 +1218,7 @@ class Panel(BaseHTTPRequestHandler):
         elif action == "/auto": bg(connect_node, cfg, None, val("cc").upper())
         elif action == "/switch":
             ip = val("ip")
-            nodes = enrich(fetch_nodes())
+            nodes = enriched_pool()
             tgt = next((n for n in nodes if n["ip"] == ip), None)
             if tgt and not switch_busy():
                 set_switch(tgt, "connecting", "正在切换到 %s（%s）…" % (tgt["ip"], tgt["cc"]))
@@ -1376,6 +1376,56 @@ def _tracemalloc_start():
         return False
 
 
+# ---------------------------------------------------------------- malloc_trim（v5.32，堆保留修复其一）
+# tracemalloc 诊断证实（2026-12-08 21:22:35 快照）：live 只有 44.4MB、RSS 却
+# 235.9MB——释放的堆内存没还给系统（glibc malloc 的 arena 留着复用）。
+# 每 60 秒调一次 malloc_trim(0)，把空闲堆页还给 OS；不动任何业务逻辑。
+# 这既是修复、也是诊断：如果加上后 RSS 不再涨，堆保留就是主因。
+MALLOC_TRIM_INTERVAL_SEC = 60  # 每 60 秒 trim 一次
+
+_trim_lib = None
+
+
+def _malloc_trim_once():
+    """调一次 libc malloc_trim(0)。返回 True/False，永不抛异常。"""
+    global _trim_lib
+    try:
+        if _trim_lib is None:
+            import ctypes
+            _trim_lib = ctypes.CDLL("libc.so.6", use_errno=True)
+        _trim_lib.malloc_trim(0)
+        return True
+    except Exception:
+        return False
+
+
+def _malloc_trim_loop(interval=MALLOC_TRIM_INTERVAL_SEC, stop_after=None):
+    """后台 trim 循环：每 interval 秒调一次 malloc_trim(0)。
+    stop_after 只供测试用（跑指定次数后退出）；生产上是 None（一直跑）。"""
+    _n = 0
+    while stop_after is None or _n < stop_after:
+        try:
+            time.sleep(interval)
+        except Exception:
+            pass
+        try:
+            _malloc_trim_once()
+        except Exception:
+            pass
+        _n += 1
+
+
+def _malloc_trim_start():
+    """serve 启动时开 trim 后台线程。失败也绝不影响启动。"""
+    try:
+        threading.Thread(target=_malloc_trim_loop, daemon=True).start()
+        print("[trim] on (every %d s)" % MALLOC_TRIM_INTERVAL_SEC, flush=True)
+        return True
+    except Exception as ex:
+        print("[trim] off (failed to start: %r)" % (ex,), flush=True)
+        return False
+
+
 # ---------------------------------------------------------------- CLI
 def main():
     cfg = get_config()
@@ -1387,14 +1437,14 @@ def main():
         print(collections.Counter(n["cc"] for n in nodes).most_common(10))
     elif cmd == "list":
         cc = (sys.argv[2] if len(sys.argv) > 2 else "").upper() or None
-        for n in rank(enrich(fetch_nodes()), cc)[:10]:
+        for n in rank(enriched_pool(), cc)[:10]:
             mark = "家宽" if n.get("residential") is True else ("机房" if n.get("residential") is False else "未知")
             print("%-16s %s %-4s [%s %s] ping=%-5s speed=%6.1fMbps sess=%-4s rank=%s" % (
                 n["ip"], n["cc"], n.get("proto"), mark, (n.get("isp") or "")[:14],
                 n["ping"], n["speed"] / 1e6, n["sessions"], n["rank"]))
     elif cmd == "probe":
         cc = (sys.argv[2] if len(sys.argv) > 2 else "JP").upper()
-        for n in rank(enrich(fetch_nodes()), cc)[:6]:
+        for n in rank(enriched_pool(), cc)[:6]:
             ok, ms, note = probe_node(n)
             print("%-16s %s -> ok=%s ms=%s (%s)" % (n["ip"], n["cc"], ok, ms, note))
             if ok: hist_update(node_key(n), True, ms)
@@ -1441,6 +1491,8 @@ def main():
         # v5.31：先开 tracemalloc 诊断（25 帧；失败也不影响启动）。收到 SIGUSR1
         # 写快照到 DATA/tracemalloc.txt；不改任何业务逻辑。
         _tracemalloc_start()
+        # v5.32：开 malloc_trim 后台线程（每 60 秒还一次空闲堆内存；堆保留修复其一）。
+        _malloc_trim_start()
         # v5：先初始化策略路由（双隧道可用性）；失败则回落单隧道（setup_dual 内记事件）
         try:
             if hasattr(TUNNEL, "setup_dual"): TUNNEL.setup_dual()
@@ -1460,7 +1512,7 @@ def main():
         threading.Thread(target=verify_loop, args=(cfg,), daemon=True).start()
         threading.Thread(target=speed_loop, args=(cfg,), daemon=True).start()
         threading.Thread(target=probe_loop, daemon=True).start()
-        threading.Thread(target=lambda: enrich(fetch_nodes()), daemon=True).start()
+        threading.Thread(target=lambda: enriched_pool(), daemon=True).start()
         Panel.cfg = cfg
         ThreadingHTTPServer((cfg["panel_bind"], cfg["panel_port"]), Panel).serve_forever()
     else:
