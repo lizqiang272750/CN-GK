@@ -6,6 +6,45 @@ import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gc_common
 from gc_common import API_URLS, POOL_MAX, POOL_TTL, FETCH_CACHE_SEC, DEAD_TTL_SEC, VERIFY_TTL_SEC, load_json, p, save_json
+try:
+    from gc_archive import SOURCE_DOWN_STREAK
+except Exception:
+    SOURCE_DOWN_STREAK = 3  # gc_archive 不在时回落到已确认的默认值（3 轮）
+
+
+def _note_fetch_outcome(success):
+    """v5.33：记一笔抓取成败（源头中断检测用）。成功 → 连续失败清零、中断解除；
+    全部源失败 → 连续失败 +1，满 3 轮（SOURCE_DOWN_STREAK）即判定源头中断，
+    进“档案维持”模式（面板挂横幅、档案重测每轮 4→12 个）。
+    缓存命中（没真正抓取）不调这里，不算一轮。只写 state，不影响抓取本身；
+    state 不可用时静默跳过。"""
+    try:
+        _get_state, _set_state = gc_common._bind("get_state", "set_state")
+        _st = _get_state()
+        if success:
+            if _st.get("source_down"):
+                _st["source_down"] = False
+                _st["source_since"] = None
+                try:
+                    _add_event, = gc_common._bind("add_event")
+                    _add_event("源头恢复：VPN Gate 抓取成功，回到正常模式")
+                except Exception:
+                    pass
+            _st["fetch_fail_streak"] = 0
+        else:
+            _streak = int(_st.get("fetch_fail_streak") or 0) + 1
+            _st["fetch_fail_streak"] = _streak
+            if _streak >= SOURCE_DOWN_STREAK and not _st.get("source_down"):
+                _st["source_down"] = True
+                _st["source_since"] = time.time()
+                try:
+                    _add_event, = gc_common._bind("add_event")
+                    _add_event("源头中断：VPN Gate 全部抓取源连续 3 轮失败，进入档案维持模式")
+                except Exception:
+                    pass
+        _set_state(_st)
+    except Exception:
+        pass
 
 
 def _selected_cc():
@@ -136,18 +175,73 @@ def get_dead():
 def evict_node(ip, reason="verify_failed"):
     """把节点从累积池 nodes.json 移除，并记入淘汰名单（48 小时内抓取不再加回）。
     调用方保证不传当前节点；收藏只在池里消失，队列里显示“已下线（池中无）”。
-    返回 True 表示该节点当时在池中。"""
+    返回 True 表示该节点当时在池中。
+    v5.33：被淘汰的节点如果曾经验证通过活过，进档案（不是直接删）——
+    VPN Gate 源头断了时还能靠档案重测复活；一次都没通的进不了档案。
+    最佳努力：档案写失败不影响淘汰本身。"""
     pool = load_json(p("nodes.json"), [])
     if not isinstance(pool, list): pool = []
-    new_pool = [n for n in pool if n.get("ip") != ip]
-    removed = len(new_pool) != len(pool)
+    removed_node = None
+    new_pool = []
+    for n in pool:
+        if n.get("ip") == ip:
+            if removed_node is None:
+                removed_node = n
+            continue
+        new_pool.append(n)
+    removed = removed_node is not None
     if removed:
         save_json(p("nodes.json"), new_pool)
         _enriched_invalidate()  # v5.32：池子文件重写了，富化池缓存作废，下次重建
     dead = get_dead()
     dead[ip] = {"t": time.time(), "reason": reason}
     save_json(p("dead.json"), dead)
+    if removed_node is not None:
+        try:
+            _archive_add, = gc_common._bind("archive_add")
+            _archive_add(removed_node)
+        except Exception:
+            pass
     return removed
+
+
+def pool_add(node):
+    """v5.33：把一个节点加回池子（档案复活用）。按 IP 去重（已在池里就刷新
+    last_seen/配置/复活标记，不重复存）。回池后重新算 48 小时（last_seen=现在）。
+    池子可能因此短暂超过 POOL_MAX（最多多 4 个），下次 fetch_nodes 截断时
+    按新鲜度挤掉最久未见的、复活节点（last_seen 最新）不会被挤掉。
+    失败返回 False，不抛异常。"""
+    if not isinstance(node, dict) or not node.get("ip"):
+        return False
+    try:
+        cache = p("nodes.json")
+        pool = load_json(cache, [])
+        if not isinstance(pool, list):
+            pool = []
+        ip = node["ip"]
+        now = time.time()
+        for n in pool:
+            if n.get("ip") == ip:
+                n["last_seen"] = now
+                n["cfg"] = node.get("cfg") or node.get("config") or n.get("cfg")
+                n["country"] = node.get("country") or n.get("country")
+                n["isp"] = node.get("isp") or n.get("isp")
+                n["revived"] = True
+                n["revived_at"] = now
+                save_json(cache, pool)
+                _enriched_invalidate()
+                return True
+        ent = dict(node)
+        ent["first_seen"] = node.get("first_seen") or now
+        ent["last_seen"] = now
+        ent["revived"] = True
+        ent["revived_at"] = now
+        pool.append(ent)
+        save_json(cache, pool)
+        _enriched_invalidate()
+        return True
+    except Exception:
+        return False
 
 
 def fetch_nodes(force=False):
@@ -176,10 +270,12 @@ def fetch_nodes(force=False):
         if isinstance(r, list): fresh.extend(r)
         else: print("[fetch] 源失败 %s: %s" % (u, r), flush=True)
     if not fresh:
+        _note_fetch_outcome(False)  # v5.33：全部源失败，记一笔（连续 3 轮即源头中断）
         if pool:
             print("[fetch] 全部源失败，沿用累积池（%d 个）" % len(pool), flush=True)
             return pool
         raise RuntimeError("API 返回异常（全部源失败）")
+    _note_fetch_outcome(True)  # v5.33：抓取成功，连续失败清零、中断解除
     dead = get_dead()
     by_ip = {}
     by_host = {}  # v5.10：主机名 → 池内节点（同一志愿者的稳定身份）
@@ -222,7 +318,18 @@ def fetch_nodes(force=False):
     merged.sort(key=lambda n: (0 if _cc and (n.get("cc") or "").upper() == _cc else 1,
                                -n.get("last_seen", now)))
     merged = merged[:POOL_MAX]
+    # v5.33：到期（48 小时未再出现）或被上限截断、移出池子的节点，如果曾经
+    # 验证通过活过，进档案（不直接删）；一次都没通的进不了档案。
+    # 批量一次读盘一次写盘；最佳努力，失败不影响抓取。
+    _removed_nodes = [n for n in by_ip.values()
+                      if n.get("ip") not in {m.get("ip") for m in merged}]
     save_json(cache, merged)
+    if _removed_nodes:
+        try:
+            _archive_add_many, = gc_common._bind("archive_add_many")
+            _archive_add_many(_removed_nodes)
+        except Exception:
+            pass
     _enriched_invalidate()  # v5.32：池子文件重写了，富化池缓存作废，下次重建
     # v5.17：记一笔抓取动态（面板“池子验证”行显示）：本轮新增 / 移出数。缓存命中
     # （没抓取）时不记，面板显示的就是上次真实抓取的时间——数字动没动一眼可见。

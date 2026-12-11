@@ -22,11 +22,14 @@ import gc_nodes
 import gc_probe
 import gc_tunnel
 import gc_panel
+import gc_archive
 from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit
-from gc_nodes import _fetch_one, fetch_nodes, evict_node, parse_remote, node_key, hist_get, enrich, enriched_pool, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
+from gc_nodes import _fetch_one, fetch_nodes, evict_node, pool_add, parse_remote, node_key, hist_get, enrich, enriched_pool, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
 from gc_probe import probe_node, _dev_table, _dev_mark, fav_verify, verify_round, verify_loop, wake_verify, _prewarm_top, get_probe, probe_sweep, probe_loop
 from gc_tunnel import Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, slot_exit_check, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, auto_chain
 from gc_panel import esc, flag
+# v5.33：节点档案（进入口名空间，供 gc_nodes/gc_probe 经 gc_common._bind 取用）。
+from gc_archive import ARCHIVE_ENABLED, archive_enabled, source_down, archive_add, archive_add_many, archive_pick, load_archive, save_archive, archive_prune, archive_note_step, archive_panel_stats, archive_summary_text
 
 # 共享补丁表指向本入口的命名空间：测试在 gc 上打的补丁，
 # 各模块函数通过 gc_common._bind 重绑定后即可看到。
@@ -314,7 +317,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
       setText("st-res",s.res.toLocaleString());
       setText("st-cc",s.countries.toLocaleString());
       setText("st-ver",s.verified_n+" / "+s.cc_n);
-      setText("st-cause","池子验证：已验证 "+s.cause[0]+" · 节点无响应 "+s.cause[1]+" · 出口不通 "+s.cause[2]+" · 连接被拒/认证 "+s.cause[3]+" · 本机问题 "+s.cause[4]+" · 待验证 "+s.cause[5]+(s.harvest?" · "+s.harvest:""));
+      setText("st-cause","池子验证：已验证 "+s.cause[0]+" · 节点无响应 "+s.cause[1]+" · 出口不通 "+s.cause[2]+" · 连接被拒/认证 "+s.cause[3]+" · 本机问题 "+s.cause[4]+" · 待验证 "+s.cause[5]+(s.harvest?" · "+s.harvest:"")+(s.archive?" · "+s.archive:""));
     }
     var tk=document.getElementById("ticker-track");
     if(tk&&d.ticker)tk.innerHTML=d.ticker+" &nbsp;·&nbsp; "+d.ticker;
@@ -327,6 +330,14 @@ document.querySelectorAll("[data-count]").forEach(function(el){
         var spin=w.status==="connecting"?"<div class=spin></div>":"";
         sw.innerHTML="<div class='alert sw "+(swCls[w.status]||"sw-bad")+"'>"+spin+"<div><b>"+(swLbl[w.status]||"切换")+"</b> "+esc(w.msg)+" <span class=mut>"+esc(w.t)+"</span></div></div>";
       }else{sw.innerHTML="";}
+    }
+    // v5.33：源头中断横幅（VPN Gate 抓取源连续 3 轮全失败时显示，恢复后自动清除）。
+    var sd=document.getElementById("m-srcdown");
+    if(sd){
+      if(d.source_down&&d.source_down.down){
+        sd.style.display="";
+        sd.innerHTML="⚠ VPN Gate 源头中断，正在用档案节点维持"+(d.source_down.since?"（自 "+esc(d.source_down.since)+"）":"");
+      }else{sd.style.display="none";}
     }
     if(d.vmap){
       document.querySelectorAll(".vbadge").forEach(function(el){
@@ -561,7 +572,7 @@ def _api_state():
             ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—")
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.32</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.33</b>" % (
         tun_s, _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -596,6 +607,13 @@ def _api_state():
         _harvest_txt = "抓取 %s 新增 %d 移出 %d" % (_hv.get("t", ""), _hv.get("added", 0) or 0, _hv.get("removed", 0) or 0)
     if _ev.get("t"):
         _harvest_txt += (" · " if _harvest_txt else "") + "淘汰 %d（%s）" % (_ev.get("n", 0) or 0, _ev.get("t", ""))
+    # v5.33：节点档案（面板四个数 + 源头中断横幅；只读内存计数器，不读档案文件）。
+    try:
+        _arc = archive_panel_stats()
+        _arc_txt = archive_summary_text(_arc)
+    except Exception:
+        _arc = {"count": 0, "revived_today": 0, "rate": None, "source_down": False, "source_since": None}
+        _arc_txt = "档案 0 个 · 今日复活 0 · 复活率 — · 源头正常"
     return {
         "connected": bool(cur),
         "mode": _mode_label, "cc": _cc_cfg, "mode_chip": mode_chip,
@@ -619,8 +637,11 @@ def _api_state():
         "stats": {"pool": len(nodes), "res": res_all, "countries": cc_all,
                   "verified_n": _verified_n, "cc_n": len(_cc_nodes),
                   "harvest": _harvest_txt,
+                  "archive": _arc_txt,
                   "cause": [_cause_n["verified"], _cause_n["noresponse"], _cause_n["exit"],
                             _cause_n["refused"], _cause_n["local"], _cause_n["pending"]]},
+        "source_down": {"down": bool(_arc.get("source_down")),
+                        "since": _arc.get("source_since")},
         "switch": _sw_out,
         "events": ["%s  %s" % (e["t"], e["msg"]) for e in st.get("events", [])[-15:][::-1]],
         "ticker": _tick,
@@ -792,7 +813,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.32</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.33</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -959,6 +980,11 @@ class Panel(BaseHTTPRequestHandler):
             _cause_n["refused"], _cause_n["local"], _cause_n["pending"])
         if _harvest_txt:
             _cause_txt += " · " + _harvest_txt
+        # v5.33：档案摘要（与 _api_state 同口径，只读内存计数器，不读档案文件）。
+        try:
+            _cause_txt += " · " + archive_summary_text()
+        except Exception:
+            pass
         stats += "<div class=note style='margin-top:8px' id=st-cause>%s</div>" % _cause_txt
         # 底部滚动横幅：纯服务端渲染的文本 + CSS 横向滚动，不向服务器发请求。
         if cur:
@@ -967,7 +993,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.32</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.33</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1168,6 +1194,19 @@ class Panel(BaseHTTPRequestHandler):
             sw_html = "<div class='alert sw %s'>%s<div><b>%s</b> %s <span class=mut>%s</span></div></div>" % (_cls, _spin, _label, esc(_msg), esc(_t))
             # v5.14：切换中不再整页刷新（每 5 秒 meta refresh），实时轮询每 3 秒
             # 更新横幅——整页刷新会丢滚动位置和筛选，轮询不会。
+        # v5.33：源头中断横幅（VPN Gate 抓取源连续 3 轮全失败时显示，恢复后清除）。
+        # 始终渲染（没有时隐藏），实时轮询才能在中断/恢复后把它填出来（v5.14 同理）。
+        try:
+            _arc_sd = archive_panel_stats()
+        except Exception:
+            _arc_sd = {"source_down": False, "source_since": None}
+        if _arc_sd.get("source_down"):
+            _sd_txt = "VPN Gate 源头中断，正在用档案节点维持"
+            if _arc_sd.get("source_since"):
+                _sd_txt += "（自 %s）" % _arc_sd["source_since"]
+            srcdown_html = "<div class='alert sw sw-bad' id=m-srcdown>⚠ %s</div>" % esc(_sd_txt)
+        else:
+            srcdown_html = "<div id=m-srcdown style='display:none'></div>"
         # v5.14：国家选择器——每国两数（共收集 / 实时可切换），点选即切换主国家。
         _cc_list = sorted(_cc_stats.items(), key=lambda kv: (-kv[1]["total"], kv[0]))
         _chips = []
@@ -1184,7 +1223,7 @@ class Panel(BaseHTTPRequestHandler):
             "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
         foot = "<div class=foot>CN-GK <span>//</span> RESIDENTIAL EXIT CORE <span>//</span> 黑科技面板 v3</div>"
-        self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + stats + ticker + country_card + grid + err_html + ctrl + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s'};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", ""))) + SCRIPTS, head_extra))
+        self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + srcdown_html + stats + ticker + country_card + grid + err_html + ctrl + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s'};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", ""))) + SCRIPTS, head_extra))
 
     def do_POST(self):
         base = "/" + self.cfg["panel_path"]

@@ -6,6 +6,10 @@ import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gc_common
 from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, PROBE_CC_INTERVAL_SEC, PROBE_UP_ALPHA, PROBE_MSA_ALPHA, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json
+try:
+    from gc_archive import ARCHIVE_BATCH, ARCHIVE_BATCH_DOWN, ARCHIVE_STEP_GAP_SEC
+except Exception:
+    ARCHIVE_BATCH, ARCHIVE_BATCH_DOWN, ARCHIVE_STEP_GAP_SEC = 4, 12, 300  # gc_archive 不在时回落到已确认的默认值
 
 # ---------------------------------------------------------------- probing
 def probe_node(n, timeout=3.0):
@@ -116,16 +120,19 @@ def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None):
     prev = vs.get(ip) or {}
     if verified:
         _fails = 0; _last_ok = time.time()
+        _ok_count = (prev.get("ok_count", 0) or 0) + 1  # v5.33：验证成功次数（档案认“活过”用）
         _mbps = mbps if mbps is not None else prev.get("mbps")
     elif why in LOCAL_WHYS:
         _fails = prev.get("fails", 0) or 0; _last_ok = prev.get("last_ok")
+        _ok_count = prev.get("ok_count", 0) or 0
         _mbps = prev.get("mbps")
     else:
         _fails = (prev.get("fails", 0) or 0) + 1; _last_ok = prev.get("last_ok")
+        _ok_count = prev.get("ok_count", 0) or 0
         _mbps = prev.get("mbps")
     vs[ip] = {"verified": bool(verified), "vt": time.time(), "vms": ms, "vexit": exit_ip,
               "why": why, "why_text": WHY_TEXT.get(why, "原因未知") if why else None,
-              "fails": _fails, "last_ok": _last_ok, "mbps": _mbps}
+              "fails": _fails, "last_ok": _last_ok, "mbps": _mbps, "ok_count": _ok_count}
     st["verify_status"] = vs
     set_state(st)
 
@@ -148,16 +155,19 @@ def _fav_verify_write(ip, verified, ms, exit_ip, why=None):
     ent["why_text"] = WHY_TEXT.get(why, "原因未知") if why else None
     if verified:
         ent["fails"] = 0; ent["last_ok"] = ent["vt"]
+        ent["ok_count"] = (ent.get("ok_count", 0) or 0) + 1  # v5.33：验证成功次数（档案认“活过”用）
     elif why in LOCAL_WHYS:
         ent["fails"] = prev_fails
+        ent["ok_count"] = ent.get("ok_count", 0) or 0
     else:
         ent["fails"] = prev_fails + 1
+        ent["ok_count"] = ent.get("ok_count", 0) or 0
     fs[ip] = ent
     st["fav_status"] = fs
     vs = st.get("verify_status", {})
     vs[ip] = {"verified": bool(verified), "vt": ent["vt"], "vms": ms, "vexit": exit_ip,
               "why": why, "why_text": ent["why_text"], "fails": ent["fails"],
-              "last_ok": ent.get("last_ok")}
+              "last_ok": ent.get("last_ok"), "ok_count": ent.get("ok_count", 0) or 0}
     st["verify_status"] = vs
     set_state(st)
 
@@ -400,6 +410,141 @@ def verify_loop(cfg=None):
             print("[verify] loop error:", ex, flush=True)
             _wait_wake(15)
 
+
+def _archive_probe_step(cfg, t_start=None):
+    """v5.33：档案重测（每轮顺带）。正常每轮 4 个，源头中断时每轮 12 个，
+    跟正常的每轮 24 个轮探分开、不挤占。
+    节流：每 5 分钟（ARCHIVE_STEP_GAP_SEC）最多跑一次——verify_round 每轮都调，
+    未到时间直接返回。只在空闲槽上做，绝不动活动隧道；切换进行中跳过。
+    复活：档案节点重测走跟新节点完全一样的验证（_verify_tunnel 建隧道、
+    验真实出口 IP、通过后测速），通过了才回池子（pool_add，重新算 48 小时，
+    徽标和 TTL 跟新节点一样），并打“档案复活”标记（revived/revived_at），
+    从档案里删除；失败按 _verify_write 同一口径（本机/服务类原因不累计
+    连续失败），连续 3 次失败或死超 30 天的由 archive_prune 永久删除。
+    t_start 是本轮验证的开始时间（主验证优先：150 秒预算快用完就停）；
+    没给 t_start（无过期候选的空闲轮次）时本步就是主角，用自己的 240 秒上限。
+    返回 (probed, revived) 个数；档案关了/没档案/节流/守卫不满足时返回 (0, 0)。
+    档案操作失败不影响主验证流程（全程 try/except，只记日志）。"""
+    try:
+        (archive_enabled, source_down, archive_pick, load_archive, save_archive,
+         archive_prune, archive_note_step, pool_add) = gc_common._bind(
+            "archive_enabled", "source_down", "archive_pick", "load_archive",
+            "save_archive", "archive_prune", "archive_note_step", "pool_add")
+    except Exception:
+        return (0, 0)
+    try:
+        if not archive_enabled():
+            return (0, 0)
+    except Exception:
+        return (0, 0)
+    try:
+        TUNNEL, get_state, set_state, switch_busy = gc_common._bind(
+            "TUNNEL", "get_state", "set_state", "switch_busy")
+    except Exception:
+        return (0, 0)
+    # 节流：每 5 分钟最多跑一次（verify_round 每轮都调，未到时间直接返回）。
+    now = time.time()
+    try:
+        st = get_state()
+        arc = (st.get("archive") or {}) if isinstance(st, dict) else {}
+        last_step = arc.get("last_step") or 0
+        if now - last_step < ARCHIVE_STEP_GAP_SEC:
+            return (0, 0)
+    except Exception:
+        pass
+    # 守卫：双隧道可用、有活动隧道、无切换进行（与 verify_round 同口径）。
+    if not getattr(TUNNEL, "is_dual", False):
+        return (0, 0)
+    if getattr(TUNNEL, "active_slot", lambda: None)() is None:
+        return (0, 0)
+    try:
+        if switch_busy():
+            return (0, 0)
+    except Exception:
+        pass
+    try:
+        batch = ARCHIVE_BATCH_DOWN if source_down() else ARCHIVE_BATCH
+    except Exception:
+        batch = ARCHIVE_BATCH
+    try:
+        data = load_archive()
+    except Exception:
+        return (0, 0)
+    if not data:
+        return (0, 0)
+    try:
+        cc_cfg = ((get_state() or {}).get("cc") or "").upper()
+    except Exception:
+        cc_cfg = ""
+    try:
+        cands = archive_pick(data, batch, cc_cfg, now)
+    except Exception:
+        return (0, 0)
+    if not cands:
+        return (0, 0)
+    probed = 0
+    revived = 0
+    for key, entry in cands:
+        # 预算：本轮验证的 150 秒预算快用完就停（主验证优先）；没给 t_start
+        # （无过期候选的空闲轮次）时本步就是主角，用自己的 240 秒上限。
+        if t_start is not None and time.time() - t_start > VERIFY_ROUND_BUDGET_SEC - 30:
+            break
+        if t_start is None and time.time() - now > 240:
+            break
+        ip = entry.get("ip")
+        if not ip:
+            continue
+        entry["last_probe"] = now
+        try:
+            if switch_busy():
+                break
+        except Exception:
+            pass
+        if not TUNNEL.lock.acquire(blocking=False):
+            break  # 隧道锁被切换占用，停下本步（下次再测）
+        try:
+            verified, ms, exit_ip, why, mbps = _verify_tunnel(ip, entry, cfg)
+        finally:
+            TUNNEL.lock.release()
+        probed += 1
+        try:
+            _verify_write(ip, verified, ms, exit_ip, why, mbps)
+        except Exception:
+            pass
+        if verified:
+            # 活过来了：回池子（重新算 48 小时，打“档案复活”标记），出档案。
+            try:
+                _pool_node = {"ip": entry.get("ip"), "port": entry.get("port"),
+                              "cfg": entry.get("cfg") or entry.get("config"),
+                              "cc": entry.get("cc") or "",
+                              "country": entry.get("country") or "",
+                              "isp": entry.get("isp") or "",
+                              "first_seen": entry.get("first_seen") or now}
+                if pool_add(_pool_node):
+                    data.pop(key, None)
+                    revived += 1
+                    print("[archive] 复活 %s（%s）已回池" % (ip, entry.get("cc") or ""), flush=True)
+            except Exception:
+                pass
+        else:
+            # 失败：本机/服务类原因不是节点的错，不累计连续失败（与 _verify_write 同口径）。
+            if why not in LOCAL_WHYS:
+                try:
+                    entry["fails"] = int(entry.get("fails") or 0) + 1
+                except Exception:
+                    entry["fails"] = 1
+    try:
+        archive_prune(data, time.time())
+        save_archive(data)
+        archive_note_step(probed, revived, len(data), time.time())
+    except Exception:
+        pass
+    if probed:
+        print("[archive] 本轮重测 %d 个，复活 %d 个，档案现存 %d 个"
+              % (probed, revived, len(data)), flush=True)
+    return (probed, revived)
+
+
 def verify_round(cfg=None, limit=None):
     """v5.7：对所有轮探通过的节点做真实隧道验证（不只收藏），结果写进
     state['verify_status']，面板主节点表据此标“✓ 已验证可切换”/“隧道验证失败”。
@@ -598,6 +743,11 @@ def verify_round(cfg=None, limit=None):
     targets = [(n["ip"], n) for n in cands]
     if not targets:
         print("[verify] 本轮跳过：无过期候选（轮探通过 %d 个）" % len(probe_ok), flush=True)
+        # v5.33：无过期候选的空闲轮次正好顺带重测档案（节流 5 分钟，本步是主角）。
+        try:
+            _archive_probe_step(cfg)
+        except Exception:
+            pass
         _mark_round(0, "无过期候选"); return 0
     t_start = time.time()
     done = 0
@@ -703,6 +853,11 @@ def verify_round(cfg=None, limit=None):
                 except Exception:
                     pass
     _clear_verifying()
+    # v5.33：本轮主验证做完，顺带重测档案（节流 5 分钟；主验证优先，预算快用完就停）。
+    try:
+        _archive_probe_step(cfg, t_start)
+    except Exception:
+        pass
     _mark_round(done, ("验了 %d 个" % done) if done else ("全部失败" if attempted else "被切换中断"))
     return done
 

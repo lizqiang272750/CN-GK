@@ -42,7 +42,18 @@ state files) like test_verified_switch.py.
   W44 v5.12: country TTL — configured-country 30 min, other-country 2 h
   W55 v5.18: verified node older than 10 min is re-verified; fresher one is not
   W40 v5.11: local_dev record is re-verified next round (corrects misclassification)
+  W77 v5.33: archive_add_entry archives verified-alive nodes, skips never-alive, dedups
+  W78 v5.33: archive_pick priority (US first, stability, longest-unprobed) + 24h cooldown
+  W79 v5.33: archive_prune (3 fails / dead >30d) + worst-first eviction, US last
+  W80 v5.33: evict_node archives verified-alive; pool_add revives with mark
+  W81 v5.33: _archive_probe_step revives live nodes, failed ones fail+1 and stay
+  W82 v5.33: source-down after 3 failed fetch rounds, auto-recover; batch 4→12
+  W83 v5.33: panel counters match archive; source-down banner shown/hidden
+  W84 v5.33: corrupt / missing archive file does not crash
+  W85 v5.33: ARCHIVE_ENABLED=False disables archiving (old behavior)
+  W86 v5.33: _verify_write accumulates ok_count
 """
+import base64
 import importlib.util
 import json
 import os
@@ -1331,7 +1342,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.32" in _data53.get("ticker", "")
+                     and "v5.33" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -1986,6 +1997,281 @@ results.append(check("W76 enriched_pool bypasses cache when enrich/fetch_nodes a
 gc.enrich = _orig_enrich76
 gc.fetch_nodes = _orig_fetch76
 _gcn76._enriched_invalidate()
+
+# ---------------- W77–W86: v5.33 — 节点档案（nodes_archive.json） ----------------
+import gc_archive as _gca
+import gc_probe as _gcp
+import gc_nodes as _gcn
+
+def _arc_entry(ip, cc="US", stability=0.9, ok=5, fails=0, last_alive=None, last_probe=0, port=1194):
+    now = time.time()
+    return {"ip": ip, "port": port, "cfg": "AAAA", "cc": cc,
+            "country": "United States" if cc == "US" else "Japan",
+            "isp": "Test ISP", "first_seen": now - 86400,
+            "last_alive": last_alive if last_alive is not None else now - 3600,
+            "ok_count": ok, "fails": fails, "last_mbps": 5.0,
+            "stability": stability, "last_probe": last_probe}
+
+def _arc_reset():
+    try: os.remove(os.path.join(DATA, "nodes_archive.json"))
+    except OSError: pass
+    _gca._archive_invalidate()
+
+# W77：活过的节点到期进档案；一次都没通的不进；去重只刷新、不重复存。
+_now77 = time.time()
+_d77 = {}
+_n77a = node("203.0.113.31", "US", "United States", rank=900)
+_v77a = {"verified": False, "ok_count": 3, "last_ok": _now77 - 600, "mbps": 8.5}
+_r77a = _gca.archive_add_entry(_d77, _n77a, _v77a, 0.9, _now77)
+_n77b = node("203.0.113.32", "US", "United States", rank=500)
+_v77b = {"verified": False, "ok_count": 0, "last_ok": None, "mbps": None}
+_r77b = _gca.archive_add_entry(_d77, _n77b, _v77b, 0.5, _now77)
+_r77c = _gca.archive_add_entry(_d77, _n77a, {"verified": False, "ok_count": 4, "last_ok": _now77, "mbps": 9.0}, 0.95, _now77)
+results.append(check("W77 archive_add_entry: verified-alive node archived, never-alive skipped, dedup refreshes",
+                     _r77a is True and _r77b is False and _r77c is True and len(_d77) == 1
+                     and _d77["203.0.113.31|1194"]["ok_count"] == 4
+                     and _d77["203.0.113.31|1194"]["last_alive"] == _now77
+                     and _d77["203.0.113.31|1194"]["cfg"] == "AAAA"
+                     and _d77["203.0.113.31|1194"]["cc"] == "US",
+                     str({k: (v.get("ok_count"), v.get("last_alive")) for k, v in _d77.items()})))
+# 端口没有时从 cfg 里解析（池子文件里的原始节点没有 port）。
+_cfg77 = base64.b64encode(b"client\nremote 203.0.113.33 443\nproto udp\n").decode()
+_d77b = {}
+_n77d = {"ip": "203.0.113.33", "cc": "JP", "country": "Japan", "cfg": _cfg77, "isp": ""}
+_r77d = _gca.archive_add_entry(_d77b, _n77d, {"verified": True, "ok_count": 1, "last_ok": _now77}, 0.8, _now77)
+results.append(check("W77 archive_add_entry derives port from cfg when node has no port",
+                     _r77d is True and "203.0.113.33|443" in _d77b
+                     and _d77b["203.0.113.33|443"]["port"] == 443,
+                     str(list(_d77b.keys()))))
+
+# W78：优先顺序——美国先、稳定分高其次、好久没测过的轮着来；24 小时内刚失败过的不重复测。
+_now78 = time.time()
+_d78 = {
+    "203.0.113.41|1194": _arc_entry("203.0.113.41", "JP", stability=0.95, ok=10, last_probe=_now78 - 90000),
+    "203.0.113.42|1194": _arc_entry("203.0.113.42", "US", stability=0.50, ok=2, last_probe=_now78 - 90000),
+    "203.0.113.43|1194": _arc_entry("203.0.113.43", "US", stability=0.90, ok=8, last_probe=_now78 - 90000),
+    "203.0.113.44|1194": _arc_entry("203.0.113.44", "US", stability=0.90, ok=8, last_probe=_now78 - 1000),
+    "203.0.113.45|1194": _arc_entry("203.0.113.45", "US", stability=0.90, ok=8, fails=1, last_probe=_now78 - 100),
+}
+_p78 = _gca.archive_pick(_d78, 3, "US", _now78)
+results.append(check("W78 archive_pick: US first, then stability, then longest-unprobed; 24h-cooldown skipped",
+                     [k for k, e in _p78] == ["203.0.113.43|1194", "203.0.113.44|1194", "203.0.113.42|1194"],
+                     str([k for k, e in _p78])))
+
+# W79：档案淘汰——连续 3 次失败 / 死超 30 天永久删除；满了先淘汰最差的，美国节点最后删。
+_now79 = time.time()
+_d79 = {
+    "203.0.113.51|1194": _arc_entry("203.0.113.51", "US", fails=3),
+    "203.0.113.52|1194": _arc_entry("203.0.113.52", "JP", last_alive=_now79 - 31 * 86400),
+    "203.0.113.53|1194": _arc_entry("203.0.113.53", "JP", fails=2),
+    "203.0.113.54|1194": _arc_entry("203.0.113.54", "US", fails=0),
+}
+_n79 = _gca.archive_prune(_d79, _now79)
+results.append(check("W79 archive_prune: 3 fails / dead >30d deleted, 2 fails and healthy kept",
+                     _n79 == 2 and "203.0.113.51|1194" not in _d79
+                     and "203.0.113.52|1194" not in _d79
+                     and "203.0.113.53|1194" in _d79 and "203.0.113.54|1194" in _d79,
+                     str(list(_d79.keys()))))
+# 满了先淘汰最差的：非美国低稳定先删，美国节点最后删（即使失败次数更多）。
+_d79b = {
+    "203.0.113.61|1194": _arc_entry("203.0.113.61", "JP", stability=0.10, ok=1, fails=0),
+    "203.0.113.62|1194": _arc_entry("203.0.113.62", "US", stability=0.90, ok=9, fails=2),
+    "203.0.113.63|1194": _arc_entry("203.0.113.63", "JP", stability=0.80, ok=5, fails=0),
+    "203.0.113.64|1194": _arc_entry("203.0.113.64", "US", stability=0.50, ok=3, fails=0),
+}
+_n79b = _gca._archive_evict_worst(_d79b, 2, _now79)
+results.append(check("W79 _archive_evict_worst: worst non-US first, US nodes deleted last",
+                     _n79b == 2 and "203.0.113.61|1194" not in _d79b
+                     and "203.0.113.63|1194" not in _d79b
+                     and "203.0.113.62|1194" in _d79b and "203.0.113.64|1194" in _d79b,
+                     str(list(_d79b.keys()))))
+
+# W80：evict_node → 活过的进档案、没活过的不进；pool_add 回池打“档案复活”标记。
+_arc_reset()
+write_json("nodes.json", [node("203.0.113.71", "US", "United States", rank=900),
+                          node("203.0.113.72", "US", "United States", rank=500)])
+write_json("dead.json", {})
+_st80 = {"mode": "manual", "cc": "US", "current": None, "favorites": [], "fav_status": {},
+         "verify_status": {"203.0.113.71": {"verified": False, "ok_count": 2, "last_ok": time.time() - 300, "mbps": 7.0, "fails": 2},
+                           "203.0.113.72": {"verified": False, "ok_count": 0, "last_ok": None, "fails": 1}},
+         "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
+_orig_gs80 = gc.get_state; _orig_ss80 = gc.set_state
+gc.get_state = lambda: _st80
+gc.set_state = lambda s: _st80.update(s)
+try:
+    _gcn.evict_node("203.0.113.71")
+    _gcn.evict_node("203.0.113.72")
+    _arch80 = _gca.load_archive()
+    _pool80 = _gcn.pool_add({"ip": "203.0.113.71", "port": 1194, "cfg": "AAAA",
+                             "cc": "US", "country": "United States", "isp": "Test ISP",
+                             "first_seen": time.time() - 86400})
+    _pool80j = json.load(open(os.path.join(DATA, "nodes.json")))
+finally:
+    gc.get_state = _orig_gs80; gc.set_state = _orig_ss80
+results.append(check("W80 evict_node archives verified-alive node, skips never-alive; pool_add revives with mark",
+                     "203.0.113.71|1194" in _arch80 and "203.0.113.72|1194" not in _arch80
+                     and _pool80 is True
+                     and any(n.get("ip") == "203.0.113.71" and n.get("revived") is True
+                             and n.get("revived_at") for n in _pool80j),
+                     str(list(_arch80.keys())) + " :: " + str(_pool80j)))
+
+# W81：档案重测复活——走跟新节点完全一样的验证，通过了才回池、打标记、出档案。
+_arc_reset()
+_e81 = Env(pool=[JP], dual=True); _e81.install(); _e81.set_current(JP)
+_arc81 = {"203.0.113.81|1194": _arc_entry("203.0.113.81", "US", stability=0.9, ok=5)}
+write_json("nodes_archive.json", _arc81)
+_gca._archive_invalidate()
+_e81.tun.ok_ips = {"203.0.113.81"}
+_e81.tun.exit_ok_ips = {"203.0.113.81"}
+_e81.tun.speed_mbps = {"203.0.113.81": 12.5}
+_e81.state["archive"] = {"last_step": 0}
+_p81, _r81 = _gcp._archive_probe_step({})
+_arch81b = _gca.load_archive()
+_pool81j = json.load(open(os.path.join(DATA, "nodes.json")))
+results.append(check("W81 _archive_probe_step revives a live archive node (same verify, pool mark, out of archive)",
+                     (_p81, _r81) == (1, 1)
+                     and "203.0.113.81|1194" not in _arch81b
+                     and any(n.get("ip") == "203.0.113.81" and n.get("revived") is True for n in _pool81j)
+                     and (_e81.state.get("verify_status") or {}).get("203.0.113.81", {}).get("verified") is True
+                     and (_e81.state.get("verify_status") or {}).get("203.0.113.81", {}).get("mbps") == 12.5
+                     and (_e81.state.get("archive") or {}).get("revived_today") == 1,
+                     str((_p81, _r81)) + " :: " + str(list(_arch81b.keys())) + " :: " + str(_pool81j)))
+# 失败的档案节点不复活、失败次数 +1（本机类原因不累计）。
+_arc_reset()
+_e81b = Env(pool=[JP], dual=True); _e81b.install(); _e81b.set_current(JP)
+_arc81b = {"203.0.113.82|1194": _arc_entry("203.0.113.82", "US", stability=0.9, ok=5)}
+write_json("nodes_archive.json", _arc81b)
+_gca._archive_invalidate()
+_e81b.tun.ok_ips = set()
+_e81b.tun.exit_ok_ips = set()
+_e81b.state["archive"] = {"last_step": 0}
+_p81b, _r81b = _gcp._archive_probe_step({})
+_arch81c = _gca.load_archive()
+results.append(check("W81 failed archive node is not revived, fails+1, stays in archive",
+                     (_p81b, _r81b) == (1, 0)
+                     and "203.0.113.82|1194" in _arch81c
+                     and _arch81c["203.0.113.82|1194"]["fails"] == 1,
+                     str((_p81b, _r81b)) + " :: " + str(_arch81c)))
+
+# W82：源头中断判定（3 轮全失败）与降级（重测 4→12、恢复后自动回正常）。
+_st82 = {"mode": "manual", "cc": "US", "current": None, "favorites": [], "fav_status": {},
+         "verify_status": {}, "fail_count": 0, "events": [], "watch": [], "watch_interval": 900,
+         "watch_hits": [], "fetch_fail_streak": 0}
+_orig_gs82 = gc.get_state; _orig_ss82 = gc.set_state; _orig_ae82 = gc.add_event
+gc.get_state = lambda: _st82
+gc.set_state = lambda s: _st82.update(s)
+gc.add_event = lambda msg: _st82["events"].append(msg)
+try:
+    _gcn._note_fetch_outcome(False)
+    _gcn._note_fetch_outcome(False)
+    _down_after_2 = bool(_st82.get("source_down"))
+    _gcn._note_fetch_outcome(False)
+    _down_after_3 = bool(_st82.get("source_down"))
+    _since_after_3 = _st82.get("source_since")
+    _gcn._note_fetch_outcome(True)
+    _down_after_ok = bool(_st82.get("source_down"))
+    _streak_after_ok = _st82.get("fetch_fail_streak")
+finally:
+    gc.get_state = _orig_gs82; gc.set_state = _orig_ss82; gc.add_event = _orig_ae82
+results.append(check("W82 source-down after 3 failed fetch rounds, auto-recovers on success",
+                     _down_after_2 is False and _down_after_3 is True and _since_after_3
+                     and _down_after_ok is False and _streak_after_ok == 0,
+                     str(_st82)))
+# 中断时重测 12 个、正常时 4 个（同一档案、同一隧道桩）。
+_arc_reset()
+_e82 = Env(pool=[JP], dual=True); _e82.install(); _e82.set_current(JP)
+_ips82 = ["203.0.113.%d" % i for i in range(90, 102)]
+_arc82 = {("%s|1194" % ip): _arc_entry(ip, "US", stability=0.9, ok=5) for ip in _ips82}
+write_json("nodes_archive.json", _arc82)
+_gca._archive_invalidate()
+_e82.tun.ok_ips = set(_ips82)
+_e82.tun.exit_ok_ips = set(_ips82)
+_e82.state["archive"] = {"last_step": 0}
+_e82.state["source_down"] = True
+_p82d, _r82d = _gcp._archive_probe_step({})
+_arc_reset()
+write_json("nodes_archive.json", _arc82)
+_gca._archive_invalidate()
+_e82.state["archive"] = {"last_step": 0}
+_e82.state["source_down"] = False
+_p82n, _r82n = _gcp._archive_probe_step({})
+results.append(check("W82 archive re-probe batch 12 when source down, 4 when normal",
+                     (_p82d, _r82d) == (12, 12) and (_p82n, _r82n) == (4, 4),
+                     str(((_p82d, _r82d), (_p82n, _r82n)))))
+
+# W83：面板计数器与档案实际一致 + 源头中断横幅（/api/state 与整页同口径）。
+_now83 = time.time()
+_st83 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"], "current": _cur("203.0.113.21", "US", "United States"),
+         "favorites": [], "fav_status": {},
+         "verify_status": {"203.0.113.21": {"verified": True, "vt": _now83, "vms": 120, "vexit": "203.0.113.21"}},
+         "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": [],
+         "dual": {"available": True, "active_dev": "geotun0", "standby_dev": "geotun1"},
+         "archive": {"count": 5, "revived_today": 2, "revived_day": time.strftime("%Y-%m-%d"),
+                     "probed_24h": [_now83 - 3600, _now83 - 7200, _now83 - 10800, _now83 - 14400],
+                     "revived_24h": [_now83 - 3600]},
+         "source_down": True, "source_since": _now83 - 600}
+_data83 = render_api(_st83, pool=[US1, US2, JP])
+_html83 = render_panel(_st83, pool=[US1, US2, JP])
+results.append(check("W83 /api/state archive counters match, source_down flag set; panel shows summary + banner",
+                     "档案 5 个" in _data83.get("stats", {}).get("archive", "")
+                     and "今日复活 2" in _data83.get("stats", {}).get("archive", "")
+                     and "复活率 25%" in _data83.get("stats", {}).get("archive", "")
+                     and "源头中断" in _data83.get("stats", {}).get("archive", "")
+                     and _data83.get("source_down", {}).get("down") is True
+                     and _data83.get("source_down", {}).get("since")
+                     and "档案 5 个" in _html83 and "今日复活 2" in _html83
+                     and "m-srcdown" in _html83 and "VPN Gate 源头中断" in _html83,
+                     str(_data83.get("stats", {})) + " :: " + str(_data83.get("source_down"))))
+# 源头正常时横幅隐藏（元素在、display:none），摘要写“源头正常”。
+_st83b = dict(_st83); _st83b["source_down"] = False; _st83b["source_since"] = None
+_html83b = render_panel(_st83b, pool=[US1, US2, JP])
+results.append(check("W83 panel hides source-down banner when source is normal",
+                     "id=m-srcdown style='display:none'" in _html83b
+                     and "源头正常" in _html83b,
+                     _html83b[_html83b.find("m-srcdown") - 50:_html83b.find("m-srcdown") + 120] if "m-srcdown" in _html83b else _html83b[:500]))
+
+# W84：档案文件损坏 / 不存在时启动不崩溃，记警告、重建空档案继续跑。
+_arc_reset()
+with open(os.path.join(DATA, "nodes_archive.json"), "w", encoding="utf-8") as f:
+    f.write("{not json,,,")
+_d84 = _gca.load_archive()
+_arc84b = _gca.load_archive()
+results.append(check("W84 corrupt archive file loads as empty, does not crash",
+                     _d84 == {} and _arc84b == {},
+                     str(_d84)))
+_arc_reset()
+_d84c = _gca.load_archive()
+results.append(check("W84 missing archive file loads as empty",
+                     _d84c == {},
+                     str(_d84c)))
+
+# W85：ARCHIVE_ENABLED=False → 回到老行为（到期直接删，不进档案）。
+_arc_reset()
+_orig_ae85 = gc.ARCHIVE_ENABLED
+gc.ARCHIVE_ENABLED = False
+try:
+    _r85 = _gca.archive_add(node("203.0.113.91", "US", "United States", rank=900))
+    _arch85 = _gca.load_archive()
+finally:
+    gc.ARCHIVE_ENABLED = _orig_ae85
+results.append(check("W85 ARCHIVE_ENABLED=False disables archiving (old behavior)",
+                     _r85 is False and _arch85 == {},
+                     str(_arch85)))
+
+# W86：ok_count——验证成功次数累计（_verify_write），失败不丢。
+_e86 = Env(dual=True); _e86.install(); _e86.set_current(JP)
+_probe_ok("203.0.113.21")
+_e86.tun.ok_ips = {"203.0.113.21"}
+_e86.tun.exit_ok_ips = {"203.0.113.21"}
+gc.verify_round({})
+_ok86a = _e86.state["verify_status"].get("203.0.113.21", {}).get("ok_count")
+# 让记录过期再验一次（vt 拨回 11 分钟前，复验 TTL 10 分钟）。
+_e86.state["verify_status"]["203.0.113.21"]["vt"] = time.time() - 660
+gc.verify_round({})
+_ok86b = _e86.state["verify_status"].get("203.0.113.21", {}).get("ok_count")
+results.append(check("W86 _verify_write accumulates ok_count across successful verifications",
+                     _ok86a == 1 and _ok86b == 2,
+                     str((_ok86a, _ok86b))))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))
