@@ -567,7 +567,7 @@ def verify_round(cfg=None, limit=None):
     不起来或验出口不过），按同一 TTL 算，过期前不重复验，不会反复撞死节点。
     v5.11：没有原因、或原因存疑（local_dev 可能是误判）的失败记录优先验，
     用户先看到这些节点真正的原因。
-    返回本轮实际验证的节点数（当前节点快捷标记也算 1 个，不建隧道所以不耗资源）。
+    返回本轮实际验证的节点数（v5.34 起当前节点也在空闲槽上真正重验，不再快捷标记）。
     v5.8：验证中把 {status:'正在验证', ip, done, total, since} 写进 state['standby']
     （面板备用隧道卡片与节点行据此显示），验完清掉；每验完一个记 state['last_verify']。
     v5.8（续）：验证不通过的节点直接出池（nodes.json 移除 + dead.json 记 48 小时，
@@ -607,7 +607,6 @@ def verify_round(cfg=None, limit=None):
     likes = set(x for x in st.get("likes", []) if x)
     cur = st.get("current") or {}
     cur_ip = cur.get("ip")
-    cur_exit = (cur.get("exit") or {}).get("ip")
     vstat = st.get("verify_status", {}) or {}
     fstat = st.get("fav_status", {}) or {}
     probe = get_probe()
@@ -796,11 +795,11 @@ def verify_round(cfg=None, limit=None):
             if switch_busy(): break  # 切换开始了，整轮停下
         except Exception: pass
         if n is None: continue  # 不在池中，没有配置可建隧道
-        if target_ip == cur_ip:
-            # 当前节点本身不用另建隧道——正在跑的隧道就是证明。
-            _verify_write(target_ip, True, None, cur_exit)
-            done += 1
-            continue
+        # v5.34：当前节点不再走捷径——旧逻辑是“正在跑的隧道就是证明”，直接写
+        # verified=True，等于自己给自己背书（时通时断的节点也永远带徽标）。
+        # 现在跟其他节点一样，在空闲槽上真正建隧道重验（_verify_tunnel），
+        # 验不过就摘徽标；失败不进淘汰名单（当前节点永不淘汰，见下文），
+        # 只影响徽标，不影响正在跑的连接。
         if not TUNNEL.lock.acquire(blocking=False):
             print("[verify] 本轮中断：隧道锁被切换占用", flush=True); break  # 有切换在进行，停下本轮
         _mark_verifying(target_ip, n.get("cc", ""))

@@ -12,7 +12,8 @@ state files) like test_verified_switch.py.
   W6  TTL: fresh OK / fresh failure not re-verified; stale ones are
   W7  panel table: verified badge (non-favorite), failure mark, probe-only label
   W8  verify_round only verifies probe-passed nodes (not failed / unprobed)
-  W9  current node (non-favorite) marked verified without building a tunnel
+  W9  v5.34: current node really re-verified on the idle slot (no shortcut);
+      failed re-verification removes the badge but never evicts the current node
   W10 v5.21: verify moved to verify_loop (health tick no longer verifies); wake_verify() wakes the loop at once
   W11 verifying status written to standby during round, cleared after, last_verify recorded
   W12 switch busy leaves standby untouched
@@ -52,6 +53,18 @@ state files) like test_verified_switch.py.
   W84 v5.33: corrupt / missing archive file does not crash
   W85 v5.33: ARCHIVE_ENABLED=False disables archiving (old behavior)
   W86 v5.33: _verify_write accumulates ok_count
+  W87 v5.34: stability window math (rate, samples, cap at 10, reset on node change)
+  W88 v5.34: unstable exit (rate < 70% with >= 5 samples) triggers a switch to a verified standby;
+      no switch at/above threshold or below min samples; 5-min cooldown between unstable switches
+  W89 v5.34: inbound_probe classifications (cloudflared down / xray not listening /
+      tunnel path failed / not configured / ok via a local HTTP server)
+  W90 v5.34: _health_tick records inbound state, logs only on transition, panel shows 入口不通
+  W91 v5.34: all candidates failed after disconnect → current cleared, conn_failed set,
+      panel shows 连接已失效 (not 已连接)
+  W92 v5.34: panel splits outbound/inbound (stability rate + inbound rows in card and /api/state)
+  W93 v5.34: _commit_connected resets the stability window and clears conn_failed
+  W94 v5.34: manual mode logs unstable once per episode and never auto-switches
+  W95 v5.34: inbound probe failure does not auto-restart cloudflared/xray (report only)
 """
 import base64
 import importlib.util
@@ -286,6 +299,9 @@ class Env:
         gc.set_state = lambda st: self.state.update(st) or None
         gc.add_event = lambda msg: self.events.append(msg)
         gc.switch_busy = lambda: False
+        # v5.34：入站探测桩——默认入站正常；要模拟入站失败时在测试里改写
+        # gc.inbound_probe（_health_tick 经 gc_common._bind 取它）。
+        gc.inbound_probe = lambda cfg, do_e2e=True: (True, "ok")
         if isinstance(self.tun, FakeDualTunnel):
             gc.ROUTER = self.tun.router
             self.tun.dual_available = self.tun.router.setup()
@@ -503,7 +519,7 @@ results.append(check("W8 probe-passed node verified", "203.0.113.21" in starts, 
 results.append(check("W8 probe-failed node not verified", "203.0.113.22" not in starts, str(starts)))
 results.append(check("W8 unprobed node not verified", "203.0.113.23" not in starts, str(starts)))
 
-# ---------------- W9: current node (non-favorite) marked verified, no tunnel ----------------
+# ---------------- W9: v5.34 — current node really re-verified on the idle slot (no shortcut) ----------------
 e = Env(dual=True); e.install()
 e.set_current(US1)
 _probe_ok("203.0.113.21")
@@ -511,10 +527,23 @@ e.tun.ok_ips = {"203.0.113.21"}
 e.tun.exit_ok_ips = {"203.0.113.21"}
 gc.verify_round({})
 vs = e.state["verify_status"].get("203.0.113.21", {})
-results.append(check("W9 current node verified without a new tunnel",
+results.append(check("W9 current node re-verified on idle slot (no shortcut)",
                      vs.get("verified") is True
-                     and not any(ev[0] == "start_idle" for ev in e.tun.log),
+                     and any(ev[0] == "start_idle" and ev[2] == "203.0.113.21" for ev in e.tun.log)
+                     and ("stop_slot", "geotun1") in e.tun.log,
                      str((vs, e.tun.log))))
+# 重验失败时徽标摘掉（verified=False），但当前节点永不淘汰、正在跑的连接不受影响。
+e = Env(dual=True); e.install()
+e.set_current(US1)
+_probe_ok("203.0.113.21")
+e.tun.ok_ips = set()  # 建隧道失败
+e.tun.exit_ok_ips = set()
+gc.verify_round({})
+vs = e.state["verify_status"].get("203.0.113.21", {})
+results.append(check("W9 failed re-verification removes badge but never evicts the current node",
+                     vs.get("verified") is False
+                     and e.state.get("current", {}).get("ip") == "203.0.113.21",
+                     str((vs, e.state.get("current")))))
 
 # ---------------- W10: v5.21 — verify moved to verify_loop; health tick no longer verifies ----------------
 e = Env(dual=True); e.install()
@@ -1342,7 +1371,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.33" in _data53.get("ticker", "")
+                     and "v5.34" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -2272,6 +2301,279 @@ _ok86b = _e86.state["verify_status"].get("203.0.113.21", {}).get("ok_count")
 results.append(check("W86 _verify_write accumulates ok_count across successful verifications",
                      _ok86a == 1 and _ok86b == 2,
                      str((_ok86a, _ok86b))))
+
+# ---------------- W87: v5.34 — stability window math ----------------
+import gc_tunnel as _gct87
+_st87 = {}
+for _ in range(5):
+    _rate, _n, _u = _gct87._stability_push(_st87, "203.0.113.21", True)
+_r87a = (_rate, _n, _u)  # 5 次成功：(1.0, 5, False)
+for _ in range(3):
+    _rate, _n, _u = _gct87._stability_push(_st87, "203.0.113.21", False)
+_r87b = (_rate, _n, _u)  # 窗口 [1,1,1,1,1,0,0,0]：(0.625, 8, True)
+for _ in range(5):
+    _rate, _n, _u = _gct87._stability_push(_st87, "203.0.113.21", True)
+_r87c = (_rate, _n, _u)  # 封顶 10 个：[1,1,0,0,0,1,1,1,1,1] → (0.7, 10, False)（0.7 不低于阈值）
+_r87d = list(_st87["exit_stability"]["window"])
+_rate, _n, _u = _gct87._stability_push(_st87, "203.0.113.22", True)
+_r87e = (_rate, _n, _u, _st87["exit_stability"]["ip"])  # 换节点重开窗口：(1.0, 1, False, "203.0.113.22")
+_st87b = {}
+for _ in range(4):
+    _rate, _n, _u = _gct87._stability_push(_st87b, "203.0.113.21", False)
+_r87f = (_rate, _n, _u)  # 样本 <5 即使全失败也不判不稳：(0.0, 4, False)
+results.append(check("W87 stability window math (rate/samples/cap-10/reset-on-node-change/min-samples)",
+                     _r87a == (1.0, 5, False) and _r87b == (0.625, 8, True)
+                     and _r87c == (0.7, 10, False) and len(_r87d) == 10
+                     and _r87e == (1.0, 1, False, "203.0.113.22")
+                     and _r87f == (0.0, 4, False),
+                     str((_r87a, _r87b, _r87c, _r87d, _r87e, _r87f))))
+
+# ---------------- W88: v5.34 — unstable exit triggers a switch to a verified standby ----------------
+_e88 = Env(pool=[US1, US2, US3, JP], dual=True); _e88.install()
+_e88.set_current(US1)
+_e88.state["mode"] = "auto"
+_e88.state["verify_status"] = {
+    "203.0.113.22": {"verified": True, "vt": time.time(), "vms": 120},
+    "203.0.113.23": {"verified": True, "vt": time.time(), "vms": 150}}
+_e88.probe_map = {"203.0.113.21": (True, 10, "tcp"), "203.0.113.22": (True, 10, "tcp"), "203.0.113.23": (True, 10, "tcp")}
+_e88.tun.ok_ips = {"203.0.113.22", "203.0.113.23"}
+_e88.tun.exit_ok_ips = {"203.0.113.22", "203.0.113.23"}
+# 换路后闭环校验用 exit_check 比对出口：桩必须返回活动槽节点的真实 IP，
+# 否则 query=None 会被判“换路后出口不符”误回滚（W30 是靠 exit_map=error 绕过的，
+# 但不稳切换由成功分支触发，exit_check 必须是成功）。
+def _exit88(cfg, timeout=12):
+    if "default" in _e88.exit_map:
+        return _e88.exit_map["default"]
+    _act = _e88.tun.active
+    _ip = _act.node["ip"] if _act is not None and _act.node else None
+    return {"status": "success", "query": _ip, "countryCode": "US", "country": "United States", "isp": "Test ISP"}
+gc.exit_check = _exit88
+_ctx88 = {"last_watch": time.time(), "last_fav": time.time(), "last_verify": time.time(), "last_switchback_check": time.time()}
+def _tick88(ok):
+    if ok:
+        _e88.exit_map.pop("default", None)
+    else:
+        _e88.exit_map["default"] = {"status": "error"}
+    gc._health_tick({}, _ctx88)
+# 成功失败交替 9 次：fail_count 始终 1→0，永远到不了 2；窗口 [1,0,1,0,1,0,1,0,1] 成功率 5/9。
+for _ok in (True, False, True, False, True, False, True, False, True):
+    _tick88(_ok)
+_sw88 = _e88.state.get("current", {}).get("ip")
+_ev88 = [m for m in _e88.events if "出口不稳定" in m]
+_cool88 = _e88.state.get("last_unstable_switch", 0)
+results.append(check("W88 unstable exit (rate 5/9 < 70%, >= 5 samples) auto-switches to verified standby",
+                     _sw88 == "203.0.113.22" and len(_ev88) >= 1
+                     and abs(_cool88 - time.time()) < 60,
+                     str((_sw88, _ev88, _cool88))))
+# 冷却期内再不稳也不切：把 US2 也驱动到不稳（交替 6 次，窗口 [0,1,0,1,0,1] 成功率 1/2），当前仍是 US2。
+for _ok in (False, True, False, True, False, True):
+    _tick88(_ok)
+_sw88b = _e88.state.get("current", {}).get("ip")
+# 冷却过期后下一轮成功检查即切到 US3（且不是切回 US2——自动重切排除当前节点）。
+_e88.state["last_unstable_switch"] = time.time() - 301
+_tick88(True)
+_sw88c = _e88.state.get("current", {}).get("ip")
+results.append(check("W88 5-min cooldown blocks a second unstable switch, then expires and switches to another standby",
+                     _sw88b == "203.0.113.22" and _sw88c == "203.0.113.23",
+                     str((_sw88b, _sw88c))))
+
+# ---------------- W89: v5.34 — inbound_probe classifications ----------------
+import gc_tunnel as _gct89
+import http.server as _http89, socketserver as _sock89
+_orig_pr89 = _gct89._proc_running; _orig_po89 = _gct89._port_open
+class _H89(_http89.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    def log_message(self, *a):
+        pass
+_srv89 = _sock89.TCPServer(("127.0.0.1", 0), _H89)
+_port89 = _srv89.server_address[1]
+_th89 = threading.Thread(target=_srv89.serve_forever, daemon=True); _th89.start()
+try:
+    _gct89._proc_running = lambda name: False
+    _r89a = _gct89.inbound_probe({}, do_e2e=True)
+    _gct89._proc_running = lambda name: True
+    _gct89._port_open = lambda port: False
+    _r89b = _gct89.inbound_probe({}, do_e2e=True)
+    _gct89._port_open = lambda port: True
+    _r89c = _gct89.inbound_probe({}, do_e2e=True)  # 未配置 URL
+    _r89d = _gct89.inbound_probe({"inbound_probe_url": "http://127.0.0.1:1/"}, do_e2e=True)  # 端口 1 不通
+    _r89e = _gct89.inbound_probe({"inbound_probe_url": "http://127.0.0.1:%d/" % _port89}, do_e2e=True)  # 本地 HTTP 服务器回 404 也是通
+    _r89f = _gct89.inbound_probe({"inbound_probe_url": "http://127.0.0.1:%d/" % _port89}, do_e2e=False)  # 只查组件
+finally:
+    _gct89._proc_running = _orig_pr89; _gct89._port_open = _orig_po89
+    _srv89.shutdown(); _srv89.server_close()
+results.append(check("W89 inbound_probe classifications (cloudflared/xray/path/not-configured/ok/components-only)",
+                     _r89a == (False, "cloudflared_down")
+                     and _r89b == (False, "xray_not_listening")
+                     and _r89c == (True, "not_configured")
+                     and _r89d == (False, "tunnel_path_failed")
+                     and _r89e == (True, "ok")
+                     and _r89f == (True, "components_ok"),
+                     str((_r89a, _r89b, _r89c, _r89d, _r89e, _r89f))))
+
+# ---------------- W90: v5.34 — _health_tick records inbound state, logs only on transition ----------------
+_e90 = Env(dual=True); _e90.install()
+_e90.set_current(JP)
+_probe_ok("203.0.113.21")
+_e90.tun.ok_ips = {"203.0.113.21"}
+_e90.tun.exit_ok_ips = {"203.0.113.21"}
+_ctx90 = {"last_watch": time.time(), "last_fav": time.time(), "last_verify": time.time(), "last_switchback_check": time.time()}
+_inb90 = {"r": (True, "ok")}
+gc.inbound_probe = lambda cfg, do_e2e=True: _inb90["r"]
+gc._health_tick({}, _ctx90)
+_in90a = dict(_e90.state.get("inbound") or {})
+_inb90["r"] = (False, "cloudflared_down")
+gc._health_tick({}, _ctx90)
+gc._health_tick({}, _ctx90)
+_in90b = dict(_e90.state.get("inbound") or {})
+_ev90 = [m for m in _e90.events if "入口不通" in m]
+_st90fail = json.loads(json.dumps(_e90.state))  # 失败时快照：恢复后再渲染面板就看不到横幅了
+_inb90["r"] = (True, "ok")
+gc._health_tick({}, _ctx90)
+_ev90b = [m for m in _e90.events if "入口已恢复" in m]
+results.append(check("W90 _health_tick records inbound state and logs only on transition (fail once, recover once)",
+                     _in90a.get("ok") is True and _in90a.get("detail") == "ok" and _in90a.get("fail_count") == 0
+                     and _in90b.get("ok") is False and _in90b.get("detail") == "cloudflared_down"
+                     and _in90b.get("fail_count") == 2 and len(_ev90) == 1 and len(_ev90b) == 1,
+                     str((_in90a, _in90b, _ev90, _ev90b))))
+# 面板显“入口不通”横幅（横幅本身的 HTML 断言，不是轮询 JS 里的裸字符串）。
+_html90 = render_panel(_st90fail, pool=[JP, US1, US2, US3])
+results.append(check("W90 panel shows 入口不通 banner when inbound is down",
+                     "id=m-inbound-down" in _html90 and "入口不通" in _html90
+                     and "cloudflared 未运行" in _html90,
+                     _html90[_html90.find("m-inbound-down") - 30:_html90.find("m-inbound-down") + 120] if "m-inbound-down" in _html90 else _html90[:400]))
+# 端到端降频：_inbound_tick 只在每 4 轮做一次端到端（其余轮次只查组件），组件正常时不覆盖上次的端到端结论。
+import gc_tunnel as _gct90
+_calls90 = []
+def _fake_probe90(cfg, do_e2e=True):
+    _calls90.append(do_e2e)
+    if not do_e2e:
+        return (True, "components_ok")
+    return (True, "ok")
+_e90b = Env(dual=True); _e90b.install()
+gc.inbound_probe = _fake_probe90  # 必须在 install() 之后设（install 会把 gc.inbound_probe 重置为默认桩）
+_ctx90b = {}
+for _ in range(5):
+    _gct90._inbound_tick({}, _ctx90b)
+_in90c = _e90b.state.get("inbound") or {}
+results.append(check("W90 end-to-end inbound probe runs every 4th tick only (components every tick)",
+                     _calls90 == [True, False, False, False, True]
+                     and _in90c.get("ok") is True and _in90c.get("detail") == "ok",
+                     str((_calls90, _in90c))))
+
+# ---------------- W91: v5.34 — all candidates failed after disconnect → current cleared, conn_failed set ----------------
+_e91 = Env(pool=[JP, US1, US2, US3], dual=True); _e91.install()
+_e91.set_current(JP)
+_e91.state["mode"] = "auto"
+_e91.exit_map["default"] = {"status": "error"}
+_e91.tun.ok_ips = set()
+_e91.tun.exit_ok_ips = set()
+_ctx91 = {"last_watch": time.time(), "last_fav": time.time(), "last_verify": time.time(), "last_switchback_check": time.time()}
+gc._health_tick({}, _ctx91)
+gc._health_tick({}, _ctx91)
+_cf91 = _e91.state.get("conn_failed")
+results.append(check("W91 all candidates failed after disconnect → current cleared, conn_failed set",
+                     _e91.state.get("current") is None and _cf91
+                     and _cf91.get("reason") == "全部候选失败"
+                     and any("全部候选失败" in m for m in _e91.events),
+                     str((_e91.state.get("current"), _cf91, _e91.events))))
+_html91 = render_panel(_e91.state, pool=[JP, US1, US2, US3])
+results.append(check("W91 panel shows 连接已失效 (not 已连接) when conn_failed is set",
+                     "连接已失效" in _html91 and "连接已失效 · 全部候选失败" in _html91,
+                     _html91[_html91.find("连接已失效") - 80:_html91.find("连接已失效") + 120] if "连接已失效" in _html91 else _html91[:400]))
+
+# ---------------- W92: v5.34 — panel splits outbound/inbound ----------------
+_now92 = time.time()
+_st92 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"], "current": _cur("203.0.113.21", "US", "United States"),
+         "favorites": [], "fav_status": {},
+         "verify_status": {"203.0.113.21": {"verified": True, "vt": _now92, "vms": 120, "vexit": "203.0.113.21"}},
+         "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": [],
+         "dual": {"available": True, "active_dev": "geotun0", "standby_dev": "geotun1"},
+         "exit_stability": {"ip": "203.0.113.21", "window": [1, 1, 0, 1, 1], "rate": 0.8, "samples": 5, "unstable": False},
+         "inbound": {"ok": True, "detail": "ok", "last_ok": "12:30:00", "fail_count": 0, "checked": "12:34:00"}}
+_data92 = render_api(_st92, pool=[US1, US2, JP])
+_html92 = render_panel(_st92, pool=[US1, US2, JP])
+results.append(check("W92 panel splits outbound/inbound (stability + inbound rows in card and /api/state)",
+                     _data92.get("exit_stability", {}).get("rate") == 0.8
+                     and _data92.get("exit_stability", {}).get("samples") == 5
+                     and _data92.get("inbound", {}).get("ok") is True
+                     and "入站入口：正常" in _data92.get("inbound", {}).get("text", "")
+                     and "出口稳定率 80%（最近 5 次检查）" in _html92
+                     and "入站入口：正常" in _html92
+                     and "m-stability" in _html92 and "m-inbound" in _html92,
+                     str((_data92.get("exit_stability"), _data92.get("inbound")))))
+
+# ---------------- W93: v5.34 — _commit_connected resets stability window and clears conn_failed ----------------
+_e93 = Env(dual=True); _e93.install()
+_e93.set_current(JP)
+_e93.state["exit_stability"] = {"ip": "203.0.113.21", "window": [0, 0, 0, 0, 0], "rate": 0.0, "samples": 5, "unstable": True, "unstable_noted": True}
+_e93.state["conn_failed"] = {"t": "12:00:00", "reason": "全部候选失败"}
+_e93.probe_map = {"203.0.113.22": (True, 10, "tcp")}
+_e93.tun.ok_ips = {"203.0.113.22"}
+_e93.tun.exit_ok_ips = {"203.0.113.22"}
+# 换路后闭环校验：exit_check 拿不到结果时不判失败、不回滚（W30 同款绕法）。
+gc.exit_check = lambda cfg, timeout=12: {"status": "error"}
+_ok93 = gc.connect_node({}, US2)
+_es93 = _e93.state.get("exit_stability") or {}
+results.append(check("W93 _commit_connected resets stability window and clears conn_failed",
+                     _ok93 is True and _e93.state.get("current", {}).get("ip") == "203.0.113.22"
+                     and _es93.get("ip") == "203.0.113.22" and _es93.get("window") == []
+                     and _es93.get("samples") == 0 and _e93.state.get("conn_failed") is None,
+                     str((_ok93, _es93, _e93.state.get("conn_failed")))))
+
+# ---------------- W94: v5.34 — manual mode logs unstable once and never auto-switches ----------------
+_e94 = Env(pool=[US1, US2, US3, JP], dual=True); _e94.install()
+_e94.set_current(US1)
+_e94.state["mode"] = "manual"
+_e94.state["verify_status"] = {"203.0.113.22": {"verified": True, "vt": time.time(), "vms": 120}}
+_e94.probe_map = {"203.0.113.21": (True, 10, "tcp"), "203.0.113.22": (True, 10, "tcp")}
+_e94.tun.ok_ips = {"203.0.113.22"}
+_e94.tun.exit_ok_ips = {"203.0.113.22"}
+_ctx94 = {"last_watch": time.time(), "last_fav": time.time(), "last_verify": time.time(), "last_switchback_check": time.time()}
+def _tick94(ok):
+    if ok:
+        _e94.exit_map.pop("default", None)
+    else:
+        _e94.exit_map["default"] = {"status": "error"}
+    gc._health_tick({}, _ctx94)
+for _ok in (True, False, True, False, True, False, True, False, True):
+    _tick94(_ok)
+_tick94(True); _tick94(True)  # 再跑 2 轮成功（仍不稳）：事件只记一次，不刷屏
+_ev94 = [m for m in _e94.events if "出口不稳定" in m]
+results.append(check("W94 manual mode logs unstable once per episode and never auto-switches",
+                     _e94.state.get("current", {}).get("ip") == "203.0.113.21"
+                     and len(_ev94) == 1 and "手动模式不自动切换" in _ev94[0],
+                     str((_e94.state.get("current"), _ev94))))
+
+# ---------------- W95: v5.34 — inbound probe failure never auto-restarts cloudflared/xray ----------------
+import subprocess as _sp95
+_calls95 = []
+_orig_run95 = _sp95.run; _orig_popen95 = _sp95.Popen; _orig_system95 = os.system
+_sp95.run = lambda *a, **k: _calls95.append(("run", a)) or _orig_run95(*a, **k)
+_sp95.Popen = lambda *a, **k: _calls95.append(("Popen", a)) or _orig_popen95(*a, **k)
+os.system = lambda *a, **k: _calls95.append(("system", a)) or _orig_system95(*a, **k)
+_e95 = Env(dual=True); _e95.install()
+_e95.set_current(JP)
+_probe_ok("203.0.113.21")
+_e95.tun.ok_ips = {"203.0.113.21"}
+_e95.tun.exit_ok_ips = {"203.0.113.21"}
+gc.inbound_probe = lambda cfg, do_e2e=True: (False, "cloudflared_down")
+_ctx95 = {"last_watch": time.time(), "last_fav": time.time(), "last_verify": time.time(), "last_switchback_check": time.time()}
+try:
+    gc._health_tick({}, _ctx95)
+    gc._health_tick({}, _ctx95)
+finally:
+    _sp95.run = _orig_run95; _sp95.Popen = _orig_popen95; os.system = _orig_system95
+_in95 = _e95.state.get("inbound") or {}
+results.append(check("W95 inbound probe failure does not auto-restart cloudflared/xray (report only)",
+                     _in95.get("ok") is False and _in95.get("detail") == "cloudflared_down"
+                     and _e95.state.get("current", {}).get("ip") == "138.64.209.183"
+                     and _calls95 == []
+                     and any("入口不通" in m for m in _e95.events),
+                     str((_in95, _calls95, _e95.state.get("current")))))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

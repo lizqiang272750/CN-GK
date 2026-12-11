@@ -6,7 +6,7 @@ import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, load_json, p, save_json, set_switch, is_oracle_exit
+from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit
 from gc_nodes import rank_score, hist_get
 from gc_probe import _dev_mark, _dev_table, _verify_write, fav_verify, WHY_TEXT
 
@@ -619,6 +619,117 @@ def exit_check(cfg, timeout=12):
     except Exception: return None
 
 
+def _proc_running(name):
+    """/proc 里找指定进程名（纯 Python，不调 subprocess、不依赖 pgrep）。
+    找不到 /proc 或读失败时返回 False（调用方按“未运行”处理，绝不抛异常）。"""
+    try:
+        for _pid in os.listdir("/proc"):
+            if not _pid.isdigit():
+                continue
+            try:
+                with open("/proc/%s/comm" % _pid, "r", encoding="utf-8") as _f:
+                    if _f.read().strip() == name:
+                        return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
+
+
+def _port_open(port, timeout=3):
+    """TCP 连一下 127.0.0.1:port，通就 True。只建连、不发数据、不读响应——
+    对 Xray 的 WS/XHTTP 入站来说，一次空连不会触发握手错误日志。"""
+    try:
+        _s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        _s.close()
+        return True
+    except Exception:
+        return False
+
+
+def inbound_probe(cfg, timeout=INBOUND_PROBE_TIMEOUT_SEC, do_e2e=True):
+    """v5.34：入站探测——Cloudflare 隧道 / Xray 入站是否可达（健康检查每 30 秒调一次）。
+    两级：
+    (1) 组件级（每轮都做）：cloudflared 进程在跑、Xray 在听 127.0.0.1:31301（WS）/31302（XHTTP）。
+    (2) 端到端（do_e2e=True 时才做，健康检查每 4 轮约 2 分钟做一次——约束：
+        宁可少功能也不可让 E2 卡死，端到端一次 TLS 握手 + HTTP 请求虽轻，
+        也不必每 30 秒做一次；组件级每轮做已能立刻发现进程/监听挂掉）：
+        对 config.json 里 inbound_probe_url（隧道公网 URL，如
+        https://argo.aq0303.cc.cd/）做一次 HTTPS GET；拿到任何 HTTP 响应
+        （哪怕 400——Xray 的 WS 入站会拒绝纯 GET）即证明 edge→隧道→
+        cloudflared→Xray 全程通；连接失败/超时/被重置即不通。
+    do_e2e=False 且组件都正常时返回 (True, "components_ok")——调用方只更新
+    “本次检查时间”，不覆盖上次的端到端结论。
+    不做真实 VLESS 握手：握手要读 Xray 配置里的 UUID，探针里处理密钥一旦打进
+    日志就是泄露；HTTP 响应已能证明入站路通（2026-12-11 的 stream canceled
+    故障下 GET 会失败），UUID 对不对是客户端配置问题、探针测不出来也不该测。
+    返回 (ok, detail)：ok 为 True/False；detail 是原因码（见 INBOUND_DETAIL_TEXT，
+    另加 "components_ok" 表示本轮只查了组件）。
+    绝不抛异常；返回值里绝不放任何密钥/UUID。"""
+    if not _proc_running("cloudflared"):
+        return (False, "cloudflared_down")
+    for _port in INBOUND_XRAY_PORTS:
+        if not _port_open(_port):
+            return (False, "xray_not_listening")
+    if not do_e2e:
+        return (True, "components_ok")
+    _url = (cfg or {}).get(INBOUND_PROBE_URL_KEY) or ""
+    if not _url:
+        return (True, "not_configured")
+    try:
+        _req = urllib.request.Request(_url, method="GET")
+        with urllib.request.urlopen(_req, timeout=timeout) as _resp:
+            _resp.read(1)
+        return (True, "ok")
+    except urllib.error.HTTPError:
+        # 拿到 HTTP 响应（4xx/5xx 也是响应，Xray 拒绝纯 GET 会回 400）= 路通。
+        return (True, "ok")
+    except Exception:
+        return (False, "tunnel_path_failed")
+
+
+def _inbound_tick(cfg, ctx):
+    """v5.34：入站探测一轮——探一次、写 state['inbound']、只在状态翻转时记事件。
+    只报告、不自动重启（2026-12-11 重启 cloudflared 与改 HTTP/2 都试过且无效，
+    重启修不了路径问题）。失败只在第一次记一条（fail_count==1），恢复时记一条，
+    不每 30 秒刷屏。绝不抛异常（探针挂了也不能拖垮健康检查）。
+    频率：组件检查每轮都做；端到端检查每 4 轮（约 2 分钟）做一次（ctx 计数），
+    本轮只查组件且都正常时不覆盖上次的端到端结论，只更新检查时间。"""
+    inbound_probe, add_event, get_state, set_state = gc_common._bind("inbound_probe", "add_event", "get_state", "set_state")
+    _n = int(ctx.get("inbound_n", 0) or 0)
+    ctx["inbound_n"] = _n + 1
+    _do_e2e = (_n % 4 == 0)
+    try:
+        _ok, _detail = inbound_probe(cfg, do_e2e=_do_e2e)
+    except Exception as _ex:
+        print("[inbound] probe error:", _ex, flush=True)
+        return
+    try:
+        _st = get_state()
+        _prev = _st.get("inbound") or {}
+        if _detail == "components_ok":
+            # 本轮只查了组件且都正常：不覆盖上次的端到端结论（之前端到端失败
+            # 仍算失败，等下次端到端复查；之前正常仍算正常），只更新检查时间。
+            _cur_in = dict(_prev)
+            _cur_in["checked"] = time.strftime("%H:%M:%S")
+            _st["inbound"] = _cur_in
+            set_state(_st)
+            return
+        _fail = 0 if _ok else int(_prev.get("fail_count", 0) or 0) + 1
+        _st["inbound"] = {"ok": bool(_ok), "detail": _detail,
+                          "last_ok": time.strftime("%H:%M:%S") if _ok else _prev.get("last_ok"),
+                          "fail_count": _fail,
+                          "checked": time.strftime("%H:%M:%S")}
+        set_state(_st)
+        if not _ok and _fail == 1:
+            add_event("入口不通（%s），面板已标记；不自动重启" % INBOUND_DETAIL_TEXT.get(_detail, _detail))
+        elif _ok and _prev.get("ok") is False:
+            add_event("入口已恢复（%s）" % INBOUND_DETAIL_TEXT.get(_detail, _detail))
+    except Exception as _ex:
+        print("[inbound] state error:", _ex, flush=True)
+
+
 def slot_exit_check(dev, timeout=8):
     """经指定 tun 设备直接验出口（备用隧道验证用）：DNS 与 TCP 都打该槽的
     验证标记（0x2→geotun0，0x3→geotun1），不走网关、不扰动主路由。
@@ -874,11 +985,14 @@ def _preprobe(cands, timeout=2.5):
     return resp, unk
 
 
-def connect_node(cfg, target, cc_hint="", track_switch=False):
+def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None):
     """target: 具体节点 dict；或 None 表示按 cc_hint 自动选最优。逐个试候选，验出口。
     手动指定目标时先探后切：目标明确无响应则拒绝切换，不断当前隧道；
     目标试连失败则回切原节点，不断网。track_switch=True 时把切换结果写进
-    state['switch']，供面板顶部横幅展示（只用于面板点“切换”）。"""
+    state['switch']，供面板顶部横幅展示（只用于面板点“切换”）。
+    v5.34：exclude_ip（仅自动选节点时生效）——健康检查触发的重切要切到“冷备”，
+    绝不能又选中当前节点（否则等于原地重连，不稳/已断的节点永远切不走）。
+    面板手动点名、固定 IP 重连（target 明确）不受影响。"""
     TUNNEL, _preprobe, add_event, dns_query_a, enrich, enriched_pool, exit_check, fetch_nodes, get_history, get_state, hist_latency, hist_update, node_key, probe_node, rank, set_state, set_switch = gc_common._bind("TUNNEL", "_preprobe", "add_event", "dns_query_a", "enrich", "enriched_pool", "exit_check", "fetch_nodes", "get_history", "get_state", "hist_latency", "hist_update", "node_key", "probe_node", "rank", "set_state", "set_switch")
     # v5.6：切换总预算 + 已验证判断。预算从本轮第一个候选开始计时，超时即停，
     # 横幅不再一直“切换中”；已验证 = 节点在有效期内真实建通过隧道并验过出口。
@@ -945,6 +1059,10 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
                 prev = next((x for x in nodes if x["ip"] == prev_ip), None)
             cands = [target]
         else:
+            # v5.34：健康检查重切要切到“冷备”——自动选节点时排除当前节点，
+            # 否则不稳的节点若本身就是最优已验证节点，会“切到自己”原地重连。
+            if exclude_ip:
+                nodes = [n for n in nodes if n["ip"] != exclude_ip]
             # v5.14：已验证只认选定国家。选定国 = 国家提示（固定国家 / 连 XX 最优）
             # 或智能自动的链首（主国家）；没有提示也没有链时为全局。
             # 他国已验证不再是盲目兜底——只在选定国没有已验证时才按“国家实力”
@@ -1060,6 +1178,10 @@ def connect_node(cfg, target, cc_hint="", track_switch=False):
             if dev: st["current"]["dev"] = dev
             st["standby"] = None
             st["fail_count"] = 0
+            # v5.34：新连接从零开始攒稳定窗口（旧节点的成败不算到新节点头上）；
+            # 连接成功即清除“连接已失效”标记。
+            st["exit_stability"] = {"ip": n["ip"], "window": [], "rate": 1.0, "samples": 0, "unstable": False}
+            st["conn_failed"] = None
             # v5.6：智能自动下记录当前连接所处的链层级（主国家/兜底第 N 国/全局回落），
             # 供面板展示；手动/固定国家模式不记（层级概念只属于自动链）。
             try:
@@ -1340,6 +1462,7 @@ def disconnect():
     with TUNNEL.lock:
         TUNNEL.stop()
         st = get_state(); st["current"] = None; st["standby"] = None
+        st["conn_failed"] = None  # v5.34：手动断开不是失败，清掉“连接已失效”标记
         if isinstance(st.get("dual"), dict): st["dual"]["active_dev"] = None
         set_state(st)
     add_event("已断开")
@@ -1483,11 +1606,83 @@ def _diagnose_disconnect(cur, cfg):
     return _diag, _new_node
 
 
+def _stability_push(st, cur_ip, ok):
+    """v5.34：把一次 exit_check 结果推进出口稳定窗口（state['exit_stability']）。
+    窗口按当前节点 IP 分键：换了节点就重开窗口，旧节点的成败不算到新节点头上。
+    只改传入的 st 字典（调用方负责 set_state）。返回 (rate, n, unstable)：
+    窗口内成功率、样本数、是否判不稳定（样本不少于阈值且成功率低于阈值）。"""
+    _es = st.get("exit_stability") or {}
+    if _es.get("ip") != cur_ip:
+        _es = {"ip": cur_ip, "window": []}
+    _w = list(_es.get("window") or [])
+    _w.append(1 if ok else 0)
+    _w = _w[-EXIT_STABILITY_WINDOW:]
+    _n = len(_w)
+    _rate = (sum(_w) / _n) if _n else 1.0
+    _unstable = bool(_n >= EXIT_STABILITY_MIN_SAMPLES and _rate < EXIT_STABILITY_MIN_RATE)
+    _es["window"] = _w
+    _es["rate"] = round(_rate, 2)
+    _es["samples"] = _n
+    _es["unstable"] = _unstable
+    if not _unstable:
+        # 恢复后清掉手动模式“已记过不稳事件”的标记，下次再不稳会重新记一条。
+        _es["unstable_noted"] = False
+    st["exit_stability"] = _es
+    return _rate, _n, _unstable
+
+
+def _health_reswitch(cfg, cur, mode, note):
+    """v5.34：健康检查触发的重切（断开/不稳共用）：先诊断，再按模式选策略。
+    返回 True = 已处理（切换成功 / 手动模式等用户处理）；False = 非手动模式
+    下全部候选失败、无可用连接（调用方据此把 current 标记失效）。
+    note 是诊断事件里的原因词（“断开”或“不稳定（成功率 X%，最近 N 次检查）”）。
+    与旧的断开分支同一口径：诊断事件格式、跟新 IP / 固定 IP 重连 / 自动切已验证
+    节点的分发、手动模式清零 fail_count，都原样保留。"""
+    add_event, enriched_pool, get_state, set_state = gc_common._bind("add_event", "enriched_pool", "get_state", "set_state")
+    _diag, _new_node = _diagnose_disconnect(cur, cfg)
+    if _new_node is not None and mode != "manual":
+        _action = "已跟过去新 IP"
+        _detail = "，同主机名新 IP %s" % _diag["ip_changed"]
+    elif mode == "manual":
+        _action = "等手动处理"
+        _detail = ""
+    elif mode == "fixed-ip":
+        _action = "已重连同一节点"
+        _detail = "（轻探仍通）" if _diag.get("node_alive") else ""
+    else:
+        _action = "已切到已验证节点"
+        _detail = "（轻探仍通）" if _diag.get("node_alive") else ""
+    _diag["action"] = _action
+    _st2 = get_state(); _st2["last_disconnect"] = _diag; set_state(_st2)
+    add_event("[诊断] %s %s：%s%s，%s" % (_diag["ip"], note, _diag["why_text"], _detail, _action))
+    if _new_node is not None and mode != "manual":
+        return bool(connect_node(cfg, _new_node))
+    if mode == "fixed-ip":
+        nodes = enriched_pool()
+        tgt = next((n for n in nodes if n["ip"] == cur.get("ip")), None)
+        if tgt:
+            return bool(connect_node(cfg, tgt))
+        return False
+    if mode in ("auto", "fixed-country"):
+        # v5.34：自动重切排除当前节点（切到冷备，不原地重连）。
+        return bool(connect_node(cfg, None, get_state().get("cc", "") if mode == "fixed-country" else "",
+                                 exclude_ip=cur.get("ip")))
+    # manual：不切换，等用户处理；fail_count 清零（与旧行为一致）。
+    add_event("手动模式：不自动切换，等面板操作")
+    _st = get_state(); _st["fail_count"] = 0; set_state(_st)
+    return True
+
+
 def _health_tick(cfg, ctx):
     """健康检查单轮（供 health_loop 每 30 秒调用，也供测试直接调用）。
     ctx 记 last_watch/last_fav/last_switchback_check。失败累计 2 次后按模式自动重连——双隧道下
-    走 connect_node 的先连后断流程，旧隧道不断。"""
+    走 connect_node 的先连后断流程，旧隧道不断。
+    v5.34：每轮先做入站探测（无当前连接时也跑，入站与出站无关）；成功分支记稳定窗口，
+    成功率低于阈值判“不稳定”走与断开相同的重切；断开/不稳后全部候选失败时把 current
+    清掉、面板显示“连接已失效”，不再顶着死节点显示“已连接”。"""
     add_event, enrich, enriched_pool, exit_check, fetch_nodes, get_state, set_state = gc_common._bind("add_event", "enrich", "enriched_pool", "exit_check", "fetch_nodes", "get_state", "set_state")
+    # v5.34：入站探测放最前面——无当前连接时也跑（入站与出站无关），只报告、不自动重启。
+    _inbound_tick(cfg, ctx)
     # v5.15：守候已拿掉（面板卡片 + 后台定时检查都停了，只通知不连接，
     # 没人用）。watch_check() 函数与 /watch 接口留着，以后想加回来只用
     # 把下面这三行和卡片贴回去。
@@ -1509,6 +1704,7 @@ def _health_tick(cfg, ctx):
         _st = get_state(); _cur = _st.get("current")
         _st["fail_count"] = 0
         _drift = False
+        _rate, _n, _unstable = 1.0, 0, False
         _was_direct = bool(_st.get("exit_direct"))
         if _cur and _cur.get("ip") == cur.get("ip"):
             old_ex = _cur.get("exit") or {}
@@ -1533,6 +1729,8 @@ def _health_tick(cfg, ctx):
                                       "node": _cur.get("ip")}
             else:
                 _st["exit_direct"] = None
+            # v5.34：出口不稳检测——成功也记一笔（只在当前节点没变时记，切换中途的结果不算）。
+            _rate, _n, _unstable = _stability_push(_st, cur.get("ip"), True)
         set_state(_st)
         if _drift:
             if not _was_direct:
@@ -1555,45 +1753,55 @@ def _health_tick(cfg, ctx):
                         connect_node(cfg, None, _st.get("cc", ""))
                     else:
                         connect_node(cfg, None, "")
+        # v5.34：出口不稳（成功率低于阈值）→ 走与断开相同的重切流程。
+        # 漂移已切过节点时当前节点已变，直接跳过（重读 state 核对 IP）。
+        if _unstable:
+            _st_u = get_state(); _cur_u = _st_u.get("current")
+            if _cur_u and _cur_u.get("ip") == cur.get("ip"):
+                _mode_u = _st_u.get("mode", "manual")
+                _note = "不稳定（成功率 %d%%，最近 %d 次检查）" % (int(round(_rate * 100)), _n)
+                if _mode_u == "manual":
+                    # 手动模式只记一次事件（unstable_noted 防刷屏，恢复后由 _stability_push 清掉）。
+                    if not bool((_st_u.get("exit_stability") or {}).get("unstable_noted")):
+                        _st_u2 = get_state()
+                        _es2 = _st_u2.get("exit_stability") or {}
+                        _es2["unstable_noted"] = True
+                        _st_u2["exit_stability"] = _es2
+                        set_state(_st_u2)
+                        add_event("出口不稳定（%s），手动模式不自动切换" % _note)
+                else:
+                    _last_sw = float(_st_u.get("last_unstable_switch", 0) or 0)
+                    if time.time() - _last_sw >= EXIT_STABILITY_COOLDOWN_SEC:
+                        _st_sw = get_state(); _st_sw["last_unstable_switch"] = time.time(); set_state(_st_sw)
+                        add_event("出口不稳定（成功率 %d%%，最近 %d 次检查），自动切换" % (int(round(_rate * 100)), _n))
+                        _ok_u = _health_reswitch(cfg, _cur_u, _mode_u, _note)
+                        if not _ok_u:
+                            _st_f = get_state()
+                            _st_f["current"] = None; _st_f["standby"] = None; _st_f["fail_count"] = 0
+                            _st_f["conn_failed"] = {"t": time.strftime("%H:%M:%S"), "reason": "出口不稳定且全部候选失败"}
+                            set_state(_st_f)
+                            add_event("出口不稳定且全部候选失败，当前连接已失效（面板显示未连接）")
     else:
         # 同上：重读最新 state 再累加失败计数，避免覆盖切换写入的状态。
         # 若检查期间已切换到别的节点，本次结果作废，等下一轮再查新节点。
         _st = get_state(); _cur = _st.get("current")
         if _cur and _cur.get("ip") == cur.get("ip"):
-            _st["fail_count"] = _st.get("fail_count", 0) + 1; set_state(_st)
+            _st["fail_count"] = _st.get("fail_count", 0) + 1
+            # v5.34：失败也记进稳定窗口（时通时断的出口靠它现形）。
+            _stability_push(_st, cur.get("ip"), False)
+            set_state(_st)
             add_event("健康检查失败（%d/2）" % _st["fail_count"])
             if _st["fail_count"] >= 2:
                 mode = _st.get("mode", "manual")
-                # v5.10：断开先诊断（读活动槽日志 + 轻探原节点 + 查同主机名新 IP），
-                # 再按结论选重连策略；诊断只在断开时做一次。
-                _diag, _new_node = _diagnose_disconnect(_cur, cfg)
-                if _new_node is not None and mode != "manual":
-                    _action = "已跟过去新 IP"
-                    _detail = "，同主机名新 IP %s" % _diag["ip_changed"]
-                elif mode == "manual":
-                    _action = "等手动处理"
-                    _detail = ""
-                elif mode == "fixed-ip":
-                    _action = "已重连同一节点"
-                    _detail = "（轻探仍通）" if _diag.get("node_alive") else ""
-                else:
-                    _action = "已切到已验证节点"
-                    _detail = "（轻探仍通）" if _diag.get("node_alive") else ""
-                _diag["action"] = _action
-                _st2 = get_state(); _st2["last_disconnect"] = _diag; set_state(_st2)
-                add_event("[诊断] %s 断开：%s%s，%s" % (
-                    _diag["ip"], _diag["why_text"], _detail, _action))
-                if _new_node is not None and mode != "manual":
-                    connect_node(cfg, _new_node)
-                elif mode == "fixed-ip":
-                    nodes = enriched_pool()
-                    tgt = next((n for n in nodes if n["ip"] == _cur["ip"]), None)
-                    if tgt: connect_node(cfg, tgt)
-                elif mode in ("auto", "fixed-country"):
-                    connect_node(cfg, None, _st.get("cc", "") if mode == "fixed-country" else "")
-                else:
-                    add_event("手动模式：不自动切换，等面板操作")
-                    _st["fail_count"] = 0; set_state(_st)
+                # v5.34：断开先诊断再按模式重切（与不稳分支共用 _health_reswitch）。
+                _ok = _health_reswitch(cfg, _cur, mode, "断开")
+                if not _ok and mode != "manual":
+                    # v5.34：全部候选失败——当前连接已失效，面板不再顶着死节点显示“已连接”。
+                    _st_f = get_state()
+                    _st_f["current"] = None; _st_f["standby"] = None; _st_f["fail_count"] = 0
+                    _st_f["conn_failed"] = {"t": time.strftime("%H:%M:%S"), "reason": "全部候选失败"}
+                    set_state(_st_f)
+                    add_event("全部候选失败，当前连接已失效（面板显示未连接）")
     # v5.6 自动回切：健康、智能自动、当前不在主国家时，定期看主国家有没有
     # 已验证可切换的节点，有就自动切回主国家。检查最多每 5 分钟一次、切回
     # 冷却 10 分钟；判断只做轻探（收藏验证结果 + 主国家头部节点轻探），不加重轮探。

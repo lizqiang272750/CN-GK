@@ -23,10 +23,10 @@ import gc_probe
 import gc_tunnel
 import gc_panel
 import gc_archive
-from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit
+from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit
 from gc_nodes import _fetch_one, fetch_nodes, evict_node, pool_add, parse_remote, node_key, hist_get, enrich, enriched_pool, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
 from gc_probe import probe_node, _dev_table, _dev_mark, fav_verify, verify_round, verify_loop, wake_verify, _prewarm_top, get_probe, probe_sweep, probe_loop
-from gc_tunnel import Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, slot_exit_check, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, auto_chain
+from gc_tunnel import Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, slot_exit_check, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, auto_chain, inbound_probe
 from gc_panel import esc, flag
 # v5.33：节点档案（进入口名空间，供 gc_nodes/gc_probe 经 gc_common._bind 取用）。
 from gc_archive import ARCHIVE_ENABLED, archive_enabled, source_down, archive_add, archive_add_many, archive_pick, load_archive, save_archive, archive_prune, archive_note_step, archive_panel_stats, archive_summary_text
@@ -339,6 +339,22 @@ document.querySelectorAll("[data-count]").forEach(function(el){
         sd.innerHTML="⚠ VPN Gate 源头中断，正在用档案节点维持"+(d.source_down.since?"（自 "+esc(d.source_down.since)+"）":"");
       }else{sd.style.display="none";}
     }
+    // v5.34：入站不通横幅（入站探测失败时显示，恢复后清除）。
+    var ib=document.getElementById("m-inbound-down");
+    if(ib){
+      if(d.inbound&&d.inbound.ok===false){
+        ib.style.display="";
+        ib.innerHTML="⚠ 入口不通（"+esc(d.inbound.detail_text||"")+"），代理暂不可用";
+      }else{ib.style.display="none";}
+    }
+    // v5.34：出口稳定率与入站状态行（出站/入站分开显示，不再共用一个“已连接”）。
+    if(d.exit_stability&&d.exit_stability.samples){
+      var srate=d.exit_stability.rate==null?1:d.exit_stability.rate;
+      var stxt="出口稳定率 "+Math.round(srate*100)+"%（最近 "+d.exit_stability.samples+" 次检查）";
+      if(d.exit_stability.unstable)stxt+=" · 不稳定";
+      setText("m-stability",stxt);
+    }
+    if(d.inbound&&d.inbound.text){setText("m-inbound",d.inbound.text);}
     if(d.vmap){
       document.querySelectorAll(".vbadge").forEach(function(el){
         var ip=el.getAttribute("data-ip");
@@ -355,6 +371,21 @@ document.querySelectorAll("[data-count]").forEach(function(el){
   poll();
 })();
 </script>"""
+
+
+def _inbound_text(inb):
+    """v5.34：入站状态一行文本（do_GET 与 _api_state 共用）。
+    出站与入站分开显示：一个“已连接”不再同时代表两条腿。"""
+    if not isinstance(inb, dict) or not inb:
+        return "入站入口：未探测"
+    _d = inb.get("detail") or "ok"
+    if inb.get("ok"):
+        if _d == "not_configured":
+            return "入站入口：正常（组件）· 未配置端到端探测地址"
+        _last = inb.get("last_ok") or ""
+        return "入站入口：正常" + (" · 上次成功 %s" % _last if _last else "")
+    return "入站入口：不通（%s）· 失败 %d 次" % (
+        INBOUND_DETAIL_TEXT.get(_d, _d), int(inb.get("fail_count", 0) or 0))
 
 
 def _api_state():
@@ -572,7 +603,7 @@ def _api_state():
             ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—")
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.33</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.34</b>" % (
         tun_s, _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -614,9 +645,24 @@ def _api_state():
     except Exception:
         _arc = {"count": 0, "revived_today": 0, "rate": None, "source_down": False, "source_since": None}
         _arc_txt = "档案 0 个 · 今日复活 0 · 复活率 — · 源头正常"
+    # v5.34：出站稳定率 + 入站状态 + 连接失效标记（与 do_GET 同口径，供 3 秒轮询）。
+    _es = st.get("exit_stability") or {}
+    _inb = st.get("inbound") or {}
+    _cf = st.get("conn_failed") or {}
+    _inb_out = {"ok": (bool(_inb.get("ok")) if _inb else None),
+                "detail": _inb.get("detail") or "",
+                "detail_text": INBOUND_DETAIL_TEXT.get(_inb.get("detail") or "", _inb.get("detail") or ""),
+                "text": _inbound_text(_inb),
+                "last_ok": _inb.get("last_ok") or "",
+                "fail_count": int(_inb.get("fail_count", 0) or 0),
+                "checked": _inb.get("checked") or ""}
     return {
         "connected": bool(cur),
         "mode": _mode_label, "cc": _cc_cfg, "mode_chip": mode_chip,
+        "exit_stability": {"rate": _es.get("rate", 1.0), "samples": int(_es.get("samples", 0) or 0),
+                           "unstable": bool(_es.get("unstable"))},
+        "inbound": _inb_out,
+        "conn_failed": ({"t": _cf.get("t", ""), "reason": _cf.get("reason", "")} if _cf.get("t") else None),
         "current": ({
             "ip": cur.get("ip", ""), "cc": cur.get("cc", ""), "isp": ex.get("isp", ""),
             "since": cur.get("since", ""), "exit_ip": ex.get("ip", "—"),
@@ -813,7 +859,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.33</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.34</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -919,15 +965,38 @@ class Panel(BaseHTTPRequestHandler):
                 _exitwarn_html = "<div class=disc id=m-exitwarn>⚠ %s</div>" % esc(_warn_txt)
             else:
                 _exitwarn_html = "<div class=disc id=m-exitwarn style='display:none'></div>"
-            status = status.replace("<div class=actions>", _disc_html + _exitwarn_html + "<div class=actions>", 1)
+            # v5.34：出站与入站分开显示——稳定率行 + 入站状态行（与 _api_state 同口径）。
+            _stab = st.get("exit_stability") or {}
+            if _stab.get("samples"):
+                _stab_txt = "出口稳定率 %d%%（最近 %d 次检查）" % (
+                    int(round(float(_stab.get("rate", 1.0) or 1.0) * 100)), int(_stab.get("samples") or 0))
+                if _stab.get("unstable"):
+                    _stab_txt += " · 不稳定"
+            else:
+                _stab_txt = "出口稳定率 —（检查采集中）"
+            _stab_html = "<div class=note id=m-stability>%s</div>" % esc(_stab_txt)
+            _inb_html = "<div class=note id=m-inbound>%s</div>" % esc(_inbound_text(st.get("inbound") or {}))
+            status = status.replace("<div class=actions>", _disc_html + _exitwarn_html + _stab_html + _inb_html + "<div class=actions>", 1)
         else:
+            # v5.34：区分“从未连接”与“连接已失效”（健康检查全部候选失败后清掉 current 时记的）。
+            _cf = st.get("conn_failed") or {}
+            if _cf.get("t"):
+                _live_txt = "连接已失效"
+                _exit_txt = "连接已失效 · %s · %s" % (_cf.get("reason", "已失效"), _cf.get("t", ""))
+                _chip_txt = "连接已失效"
+            else:
+                _live_txt = "未连接 · NO TUNNEL"
+                _exit_txt = "未连接"
+                _chip_txt = "出口未建立"
+            _inb_line = "<div class=note id=m-inbound>%s</div>" % esc(_inbound_text(st.get("inbound") or {}))
             status = """<div class='hud ring'><div class=inner><span class=c3></span><span class=c4></span>
             <h2>当前出口节点 <span class=tag>OFFLINE</span></h2>
-            <div class=live-row><div class='dot off'></div><div class='live-txt off'>未连接 · NO TUNNEL</div><div class=radar></div></div>
-            <div class=exitip>未连接</div>
-            <div class=chips><span class=chip>出口未建立</span></div>
+            <div class=live-row><div class='dot off'></div><div class='live-txt off'>%s</div><div class=radar></div></div>
+            <div class=exitip>%s</div>
+            <div class=chips><span class=chip>%s</span></div>
+            %s
             <div class=mut style='margin-top:12px'>从下方节点列表选一个连接，或按国家自动选最优。%s</div>
-            </div></div>""" % esc(tun_s)
+            </div></div>""" % (esc(_live_txt), esc(_exit_txt), esc(_chip_txt), _inb_line, esc(tun_s))
         # v5.12：已验证可切换 = 本国已验证的节点数 / 本国节点总数（无设定国家时为全局）。
         _cc_nodes = [n for n in nodes if (not _cc_cfg or (n.get("cc") or "").upper() == _cc_cfg)]
         _verified_n = sum(1 for n in _cc_nodes if _verified(n["ip"]))
@@ -993,7 +1062,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.33</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.34</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1207,6 +1276,14 @@ class Panel(BaseHTTPRequestHandler):
             srcdown_html = "<div class='alert sw sw-bad' id=m-srcdown>⚠ %s</div>" % esc(_sd_txt)
         else:
             srcdown_html = "<div id=m-srcdown style='display:none'></div>"
+        # v5.34：入站不通横幅（入站探测失败时显示，恢复后清除）。
+        # 始终渲染（没有时隐藏），实时轮询才能在不通/恢复后把它填出来（v5.14 同理）。
+        _inb_b = st.get("inbound") or {}
+        if _inb_b and not _inb_b.get("ok", True):
+            _inb_txt = "入口不通（%s），代理暂不可用" % INBOUND_DETAIL_TEXT.get(_inb_b.get("detail") or "", _inb_b.get("detail") or "")
+            inbounddown_html = "<div class='alert sw sw-bad' id=m-inbound-down>⚠ %s</div>" % esc(_inb_txt)
+        else:
+            inbounddown_html = "<div id=m-inbound-down style='display:none'></div>"
         # v5.14：国家选择器——每国两数（共收集 / 实时可切换），点选即切换主国家。
         _cc_list = sorted(_cc_stats.items(), key=lambda kv: (-kv[1]["total"], kv[0]))
         _chips = []
@@ -1223,7 +1300,7 @@ class Panel(BaseHTTPRequestHandler):
             "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
         foot = "<div class=foot>CN-GK <span>//</span> RESIDENTIAL EXIT CORE <span>//</span> 黑科技面板 v3</div>"
-        self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + srcdown_html + stats + ticker + country_card + grid + err_html + ctrl + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s'};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", ""))) + SCRIPTS, head_extra))
+        self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s'};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", ""))) + SCRIPTS, head_extra))
 
     def do_POST(self):
         base = "/" + self.cfg["panel_path"]
@@ -1542,7 +1619,10 @@ def main():
         st0 = get_state()
         if st0.get("current") and not (os.path.exists("/sys/class/net/" + TUN_DEV_A)
                                        or os.path.exists("/sys/class/net/" + TUN_DEV_B)):
-            st0["current"] = None; st0["standby"] = None; st0["fail_count"] = 0; set_state(st0)
+            st0["current"] = None; st0["standby"] = None; st0["fail_count"] = 0
+            st0["conn_failed"] = None  # v5.34：残留连接清掉时失效标记与稳定窗口一起清
+            st0["exit_stability"] = {"ip": "", "window": [], "rate": 1.0, "samples": 0, "unstable": False}
+            set_state(st0)
             add_event("启动对账：无隧道设备，已清除残留的连接状态")
         print("[gatecore] 面板 http://%s:%d/%s/ （账号见 config.json）" % (
             cfg["panel_bind"], cfg["panel_port"], cfg["panel_path"]), flush=True)

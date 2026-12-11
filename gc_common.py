@@ -69,6 +69,30 @@ SPEED_TEST_TIMEOUT_SEC = 8   # 测速总超时（秒）：8 秒内下不完就�
 SPEED_TEST_URL_HOST = "speed.cloudflare.com"  # 测速端点（Cloudflare 测速，全球快）
 SPEED_TEST_URL_PATH = "/__down?bytes=%d"      # 按字节数取文件（返回 Content-Length，不分块）
 
+# v5.34（2026-12-11）：出口不稳检测——滚动窗口 + 成功率阈值（健康检查用）。
+# 每 30 秒一次 exit_check，记最近 10 次（约 5 分钟）的成败；成功率低于
+# 70% 且样本不少于 5 个时判“不稳定”，走与“连续 2 次失败”相同的切换流程。
+# 阈值与窗口做成常量（不要写死在逻辑里）。E2 负担：只是一次小列表操作。
+EXIT_STABILITY_WINDOW = 10       # 滚动窗口：最近 10 次 exit_check
+EXIT_STABILITY_MIN_SAMPLES = 5   # 窗口内至少 5 个样本才判定（避免启动初期误判）
+EXIT_STABILITY_MIN_RATE = 0.70   # 窗口内成功率低于 70% 判“不稳定”
+EXIT_STABILITY_COOLDOWN_SEC = 300  # 不稳触发切换后 5 分钟内不再重复触发（防两个不稳节点来回乒乓）
+
+# v5.34：入站探测——cloudflared/Xray 组件检查与隧道端到端检查。
+# 进程名与监听端口是本机约定；探测地址（隧道公网 URL）放 config.json，
+# 未配置时只做组件检查、端到端记“未配置”。
+INBOUND_PROBE_TIMEOUT_SEC = 8   # 入站端到端 HTTP 探测超时（秒）
+INBOUND_PROBE_URL_KEY = "inbound_probe_url"  # config.json 里的探测地址键
+INBOUND_XRAY_PORTS = (31301, 31302)  # Xray 入站监听端口：WS 31301 / XHTTP 31302
+# 入站探测失败原因码 → 中文（面板与事件共用同一份，不要两处各写一份）。
+INBOUND_DETAIL_TEXT = {
+    "ok": "正常",
+    "not_configured": "组件正常（未配置端到端探测地址）",
+    "cloudflared_down": "cloudflared 未运行",
+    "xray_not_listening": "Xray 未监听 31301/31302",
+    "tunnel_path_failed": "隧道端到端不通",
+}
+
 # v5.6（2026-11-30）：切换总预算与收藏隧道验证有效期。
 SWITCH_BUDGET_SEC = 60  # 单轮切换总预算（秒）：手动/自动切换从第一个候选开始计时，
 # 超时即停并报失败，横幅不再一直“切换中”。单个候选本身另有上限（建隧道 15 秒、
