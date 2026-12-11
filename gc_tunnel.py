@@ -6,7 +6,7 @@ import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit
+from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit
 from gc_nodes import rank_score, hist_get
 from gc_probe import _dev_mark, _dev_table, _verify_write, fav_verify, WHY_TEXT
 
@@ -1180,7 +1180,7 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None):
             st["fail_count"] = 0
             # v5.34：新连接从零开始攒稳定窗口（旧节点的成败不算到新节点头上）；
             # 连接成功即清除“连接已失效”标记。
-            st["exit_stability"] = {"ip": n["ip"], "window": [], "rate": 1.0, "samples": 0, "unstable": False}
+            st["exit_stability"] = {"ip": n["ip"], "window": [], "lat_window": [], "rate": 1.0, "samples": 0, "avg_latency_ms": None, "latency_samples": 0, "unstable": False, "unstable_reason": None}
             st["conn_failed"] = None
             # v5.6：智能自动下记录当前连接所处的链层级（主国家/兜底第 N 国/全局回落），
             # 供面板展示；手动/固定国家模式不记（层级概念只属于自动链）。
@@ -1606,24 +1606,54 @@ def _diagnose_disconnect(cur, cfg):
     return _diag, _new_node
 
 
-def _stability_push(st, cur_ip, ok):
-    """v5.34：把一次 exit_check 结果推进出口稳定窗口（state['exit_stability']）。
+def _stability_push(st, cur_ip, ok, latency_ms=None):
+    """v5.34/v5.35：把一次 exit_check 结果推进出口稳定窗口（state['exit_stability']）。
     窗口按当前节点 IP 分键：换了节点就重开窗口，旧节点的成败不算到新节点头上。
     只改传入的 st 字典（调用方负责 set_state）。返回 (rate, n, unstable)：
-    窗口内成功率、样本数、是否判不稳定（样本不少于阈值且成功率低于阈值）。"""
+    窗口内成功率、样本数、是否判不稳定。判不稳定两个条件满足任一即可：
+    (a) 样本不少于阈值且成功率低于阈值（v5.34）；
+    (b) 成功样本不少于阈值且平均延迟高于阈值（v5.35——exit_check 通但慢到
+        用户流量超时，成功率检测看不见，必须靠延迟现形）。
+    latency_ms 是本次 exit_check 的耗时（健康检查已量到的 web_ms，不新增探测）；
+    lat_window 与 window 等长对齐、一起持久化，旧 state 没有 lat_window 时
+    按 None 补齐（升级不丢窗口、也不崩）。平均延迟只算成功样本——失败样本的
+    耗时（快速报错或超时）不进平均，失败本身已由成功率那条线负责。"""
     _es = st.get("exit_stability") or {}
     if _es.get("ip") != cur_ip:
-        _es = {"ip": cur_ip, "window": []}
+        _es = {"ip": cur_ip, "window": [], "lat_window": []}
     _w = list(_es.get("window") or [])
+    _lw = list(_es.get("lat_window") or [])
+    if len(_lw) < len(_w):
+        _lw = [None] * (len(_w) - len(_lw)) + _lw
+    elif len(_lw) > len(_w):
+        _lw = _lw[-len(_w):] if _w else []
+    _lat = None
+    if isinstance(latency_ms, (int, float)) and latency_ms >= 0:
+        _lat = int(round(latency_ms))
     _w.append(1 if ok else 0)
+    _lw.append(_lat)
     _w = _w[-EXIT_STABILITY_WINDOW:]
+    _lw = _lw[-EXIT_STABILITY_WINDOW:]
     _n = len(_w)
     _rate = (sum(_w) / _n) if _n else 1.0
-    _unstable = bool(_n >= EXIT_STABILITY_MIN_SAMPLES and _rate < EXIT_STABILITY_MIN_RATE)
+    _lats = [x for x, o in zip(_lw, _w) if o and isinstance(x, (int, float))]
+    _avg_lat = int(round(sum(_lats) / len(_lats))) if _lats else None
+    _rate_unstable = bool(_n >= EXIT_STABILITY_MIN_SAMPLES
+                          and _rate < EXIT_STABILITY_MIN_RATE)
+    _lat_unstable = bool(len(_lats) >= EXIT_STABILITY_MIN_SAMPLES
+                         and _avg_lat is not None
+                         and _avg_lat > EXIT_STABILITY_MAX_AVG_LATENCY_MS)
+    _unstable = _rate_unstable or _lat_unstable
     _es["window"] = _w
+    _es["lat_window"] = _lw
     _es["rate"] = round(_rate, 2)
     _es["samples"] = _n
+    _es["avg_latency_ms"] = _avg_lat
+    _es["latency_samples"] = len(_lats)
     _es["unstable"] = _unstable
+    _es["unstable_reason"] = ("both" if (_rate_unstable and _lat_unstable)
+                              else "rate" if _rate_unstable
+                              else "latency" if _lat_unstable else None)
     if not _unstable:
         # 恢复后清掉手动模式“已记过不稳事件”的标记，下次再不稳会重新记一条。
         _es["unstable_noted"] = False
@@ -1678,7 +1708,8 @@ def _health_tick(cfg, ctx):
     ctx 记 last_watch/last_fav/last_switchback_check。失败累计 2 次后按模式自动重连——双隧道下
     走 connect_node 的先连后断流程，旧隧道不断。
     v5.34：每轮先做入站探测（无当前连接时也跑，入站与出站无关）；成功分支记稳定窗口，
-    成功率低于阈值判“不稳定”走与断开相同的重切；断开/不稳后全部候选失败时把 current
+    成功率低于阈值判“不稳定”走与断开相同的重切；v5.35 成功样本平均延迟高于阈值
+    （通但慢到用户流量超时）同样判不稳定、同样自动切走；断开/不稳后全部候选失败时把 current
     清掉、面板显示“连接已失效”，不再顶着死节点显示“已连接”。"""
     add_event, enrich, enriched_pool, exit_check, fetch_nodes, get_state, set_state = gc_common._bind("add_event", "enrich", "enriched_pool", "exit_check", "fetch_nodes", "get_state", "set_state")
     # v5.34：入站探测放最前面——无当前连接时也跑（入站与出站无关），只报告、不自动重启。
@@ -1697,6 +1728,7 @@ def _health_tick(cfg, ctx):
         return
     t_h = time.time()
     info = exit_check(cfg)
+    _lat_ms = int((time.time() - t_h) * 1000)  # v5.35：本次耗时，web_ms 与延迟窗口共用，不新增探测
     if info and info.get("status") == "success":
         # 重新读一份最新 state 再写：exit_check 耗时几秒，期间若有切换写入了
         # state（横幅状态 / 当前节点），直接回写旧 st 会把它覆盖掉——横幅卡在
@@ -1711,7 +1743,7 @@ def _health_tick(cfg, ctx):
             new_ex = {"ip": info.get("query"), "cc": info.get("countryCode"),
                       "country": info.get("country"), "isp": info.get("isp") or info.get("org"),
                       "checked": time.strftime("%H:%M:%S"),
-                      "web_ms": int((time.time() - t_h) * 1000)}
+                      "web_ms": _lat_ms}
             if old_ex.get("speed_mbps") is not None:
                 new_ex["speed_mbps"] = old_ex["speed_mbps"]
                 new_ex["speed_t"] = old_ex.get("speed_t")
@@ -1729,8 +1761,9 @@ def _health_tick(cfg, ctx):
                                       "node": _cur.get("ip")}
             else:
                 _st["exit_direct"] = None
-            # v5.34：出口不稳检测——成功也记一笔（只在当前节点没变时记，切换中途的结果不算）。
-            _rate, _n, _unstable = _stability_push(_st, cur.get("ip"), True)
+            # v5.34/v5.35：出口不稳检测——成功也记一笔成败 + 耗时（只在当前节点没变时记，
+            # 切换中途的结果不算）。成功率与平均延迟任一超阈值都判不稳定。
+            _rate, _n, _unstable = _stability_push(_st, cur.get("ip"), True, _lat_ms)
         set_state(_st)
         if _drift:
             if not _was_direct:
@@ -1753,13 +1786,23 @@ def _health_tick(cfg, ctx):
                         connect_node(cfg, None, _st.get("cc", ""))
                     else:
                         connect_node(cfg, None, "")
-        # v5.34：出口不稳（成功率低于阈值）→ 走与断开相同的重切流程。
+        # v5.34/v5.35：出口不稳（成功率低于阈值，或平均延迟高于阈值）→ 走与断开相同的重切流程。
         # 漂移已切过节点时当前节点已变，直接跳过（重读 state 核对 IP）。
         if _unstable:
             _st_u = get_state(); _cur_u = _st_u.get("current")
             if _cur_u and _cur_u.get("ip") == cur.get("ip"):
                 _mode_u = _st_u.get("mode", "manual")
-                _note = "不稳定（成功率 %d%%，最近 %d 次检查）" % (int(round(_rate * 100)), _n)
+                _es_u = _st_u.get("exit_stability") or {}
+                _reason_u = _es_u.get("unstable_reason")
+                _avg_u = _es_u.get("avg_latency_ms")
+                if _reason_u == "latency":
+                    _detail_u = "延迟过高，平均延迟 %dms，最近 %d 次检查" % (_avg_u or 0, _n)
+                elif _reason_u == "both":
+                    _detail_u = "成功率 %d%%，平均延迟 %dms，最近 %d 次检查" % (
+                        int(round(_rate * 100)), _avg_u or 0, _n)
+                else:
+                    _detail_u = "成功率 %d%%，最近 %d 次检查" % (int(round(_rate * 100)), _n)
+                _note = "不稳定（%s）" % _detail_u
                 if _mode_u == "manual":
                     # 手动模式只记一次事件（unstable_noted 防刷屏，恢复后由 _stability_push 清掉）。
                     if not bool((_st_u.get("exit_stability") or {}).get("unstable_noted")):
@@ -1768,12 +1811,15 @@ def _health_tick(cfg, ctx):
                         _es2["unstable_noted"] = True
                         _st_u2["exit_stability"] = _es2
                         set_state(_st_u2)
-                        add_event("出口不稳定（%s），手动模式不自动切换" % _note)
+                        add_event("出口不稳定（%s），手动模式不自动切换" % _detail_u)
                 else:
                     _last_sw = float(_st_u.get("last_unstable_switch", 0) or 0)
                     if time.time() - _last_sw >= EXIT_STABILITY_COOLDOWN_SEC:
                         _st_sw = get_state(); _st_sw["last_unstable_switch"] = time.time(); set_state(_st_sw)
-                        add_event("出口不稳定（成功率 %d%%，最近 %d 次检查），自动切换" % (int(round(_rate * 100)), _n))
+                        if _reason_u == "latency":
+                            add_event("出口延迟过高（平均延迟 %dms，最近 %d 次检查），自动切换" % (_avg_u or 0, _n))
+                        else:
+                            add_event("出口不稳定（%s），自动切换" % _detail_u)
                         _ok_u = _health_reswitch(cfg, _cur_u, _mode_u, _note)
                         if not _ok_u:
                             _st_f = get_state()
@@ -1787,8 +1833,9 @@ def _health_tick(cfg, ctx):
         _st = get_state(); _cur = _st.get("current")
         if _cur and _cur.get("ip") == cur.get("ip"):
             _st["fail_count"] = _st.get("fail_count", 0) + 1
-            # v5.34：失败也记进稳定窗口（时通时断的出口靠它现形）。
-            _stability_push(_st, cur.get("ip"), False)
+            # v5.34/v5.35：失败也记进稳定窗口（成败 + 耗时；时通时断的出口靠成功率现形，
+            # 失败耗时不进平均延迟，见 _stability_push）。
+            _stability_push(_st, cur.get("ip"), False, _lat_ms)
             set_state(_st)
             add_event("健康检查失败（%d/2）" % _st["fail_count"])
             if _st["fail_count"] >= 2:

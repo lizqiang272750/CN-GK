@@ -67,6 +67,11 @@ state files) like test_verified_switch.py.
   W95 v5.34: inbound probe failure does not auto-restart cloudflared/xray (report only)
   W96 v5.34 热修复: scoreless revived node (archive revival without score/ping/speed/
       sessions) no longer crashes rank() / node list with KeyError 'score'
+  W97 v5.35: latency window math (avg of successful samples only, >800ms unstable,
+      =800ms stable, <5 latency samples never judged, old state without lat_window)
+  W98 v5.35: slow-but-successful exit (rate 100%, avg latency >800ms) auto-switches
+      to a verified standby with a 出口延迟过高 event
+  W99 v5.35: panel stability row shows average latency in card and /api/state
 """
 import base64
 import importlib.util
@@ -1373,7 +1378,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.34" in _data53.get("ticker", "")
+                     and "v5.35" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -2494,7 +2499,7 @@ _st92 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"], "current": _cur("203
          "verify_status": {"203.0.113.21": {"verified": True, "vt": _now92, "vms": 120, "vexit": "203.0.113.21"}},
          "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": [],
          "dual": {"available": True, "active_dev": "geotun0", "standby_dev": "geotun1"},
-         "exit_stability": {"ip": "203.0.113.21", "window": [1, 1, 0, 1, 1], "rate": 0.8, "samples": 5, "unstable": False},
+         "exit_stability": {"ip": "203.0.113.21", "window": [1, 1, 0, 1, 1], "lat_window": [256, 256, None, 256, 256], "rate": 0.8, "samples": 5, "avg_latency_ms": 256, "latency_samples": 4, "unstable": False, "unstable_reason": None},
          "inbound": {"ok": True, "detail": "ok", "last_ok": "12:30:00", "fail_count": 0, "checked": "12:34:00"}}
 _data92 = render_api(_st92, pool=[US1, US2, JP])
 _html92 = render_panel(_st92, pool=[US1, US2, JP])
@@ -2503,7 +2508,8 @@ results.append(check("W92 panel splits outbound/inbound (stability + inbound row
                      and _data92.get("exit_stability", {}).get("samples") == 5
                      and _data92.get("inbound", {}).get("ok") is True
                      and "入站入口：正常" in _data92.get("inbound", {}).get("text", "")
-                     and "出口稳定率 80%（最近 5 次检查）" in _html92
+                     and _data92.get("exit_stability", {}).get("avg_latency_ms") == 256
+                     and "出口稳定率 80% · 平均延迟 256ms（最近 5 次检查）" in _html92
                      and "入站入口：正常" in _html92
                      and "m-stability" in _html92 and "m-inbound" in _html92,
                      str((_data92.get("exit_stability"), _data92.get("inbound")))))
@@ -2622,6 +2628,105 @@ results.append(check("W96 revived node re-enters the pool with score/ping/speed/
                      and all(k in _n96b for k in ("score", "ping", "speed", "sessions"))
                      and _n96b.get("speed") == int(12.5 * 1e6),
                      str((_p96, _r96b, _n96b))))
+
+
+# ---------------- W97: v5.35 — latency window math ----------------
+import gc_tunnel as _gct97
+_st97 = {}
+for _ in range(5):
+    _rate, _n, _u = _gct97._stability_push(_st97, "203.0.113.21", True, 1191)
+_es97 = _st97["exit_stability"]
+results.append(check("W97 slow-but-successful exit (rate 100%, avg 1191ms > 800ms) judged unstable by latency",
+                     (_rate, _n, _u) == (1.0, 5, True)
+                     and _es97.get("avg_latency_ms") == 1191
+                     and _es97.get("latency_samples") == 5
+                     and _es97.get("unstable_reason") == "latency"
+                     and _es97.get("lat_window") == [1191] * 5,
+                     str((_rate, _n, _u, _es97))))
+_st97b = {}
+for _ in range(5):
+    _rate, _n, _u = _gct97._stability_push(_st97b, "203.0.113.21", True, 256)
+_st97c = {}
+for _ in range(5):
+    _r97c = _gct97._stability_push(_st97c, "203.0.113.21", True, 800)
+results.append(check("W97 normal latency (256ms) and boundary avg (=800ms) are not judged unstable",
+                     (_rate, _n, _u) == (1.0, 5, False)
+                     and _st97b["exit_stability"].get("avg_latency_ms") == 256
+                     and _r97c == (1.0, 5, False)
+                     and _st97c["exit_stability"].get("unstable_reason") is None,
+                     str(((_rate, _n, _u), _r97c, _st97c["exit_stability"]))))
+_st97d = {}
+for _ in range(4):
+    _r97d = _gct97._stability_push(_st97d, "203.0.113.21", True, 2000)
+_st97e = {}
+for _ in range(4):
+    _gct97._stability_push(_st97e, "203.0.113.21", True, 256)
+_r97e = _gct97._stability_push(_st97e, "203.0.113.21", False, 12000)
+results.append(check("W97 fewer than 5 latency samples never judged; failure latency excluded from average",
+                     _r97d == (1.0, 4, False)
+                     and _r97e == (0.8, 5, False)
+                     and _st97e["exit_stability"].get("avg_latency_ms") == 256
+                     and _st97e["exit_stability"].get("latency_samples") == 4,
+                     str((_r97d, _r97e, _st97e["exit_stability"]))))
+_st97f = {"exit_stability": {"ip": "203.0.113.21", "window": [1, 1, 1, 1],
+                             "rate": 1.0, "samples": 4, "unstable": False}}
+_r97f = _gct97._stability_push(_st97f, "203.0.113.21", True, 1191)
+results.append(check("W97 old v5.34 state without lat_window upgrades in place without crashing",
+                     _r97f == (1.0, 5, False)
+                     and _st97f["exit_stability"].get("lat_window") == [None, None, None, None, 1191]
+                     and _st97f["exit_stability"].get("avg_latency_ms") == 1191
+                     and _st97f["exit_stability"].get("latency_samples") == 1,
+                     str((_r97f, _st97f["exit_stability"]))))
+
+# ---------------- W98: v5.35 — slow exit auto-switches (rate 100%, latency high) ----------------
+_e98 = Env(pool=[US1, US2, US3, JP], dual=True); _e98.install()
+_e98.set_current(US1)
+_e98.state["mode"] = "auto"
+_e98.state["verify_status"] = {
+    "203.0.113.22": {"verified": True, "vt": time.time(), "vms": 120}}
+_e98.probe_map = {"203.0.113.21": (True, 10, "tcp"), "203.0.113.22": (True, 10, "tcp")}
+_e98.tun.ok_ips = {"203.0.113.22"}
+_e98.tun.exit_ok_ips = {"203.0.113.22"}
+# 预攒 4 个慢成功样本（1191ms，2026-12-11 面板实测值），第 5 次由健康检查实测耗时触发。
+for _ in range(4):
+    _gct97._stability_push(_e98.state, "203.0.113.21", True, 1191)
+_calls98 = {"n": 0}
+def _exit98(cfg, timeout=12):
+    _calls98["n"] += 1
+    if _calls98["n"] == 1:
+        time.sleep(0.85)  # 第 5 次 exit_check 实测约 850ms，窗口平均仍 >800ms
+    _act = _e98.tun.active
+    _ip = _act.node["ip"] if _act is not None and _act.node else None
+    return {"status": "success", "query": _ip, "countryCode": "US",
+            "country": "United States", "isp": "Test ISP"}
+gc.exit_check = _exit98
+_ctx98 = {"last_watch": time.time(), "last_fav": time.time(), "last_verify": time.time(), "last_switchback_check": time.time()}
+gc._health_tick({}, _ctx98)
+_sw98 = _e98.state.get("current", {}).get("ip")
+_ev98 = [m for m in _e98.events if "出口延迟过高" in m]
+results.append(check("W98 slow-but-successful exit (avg latency >800ms) auto-switches to verified standby",
+                     _sw98 == "203.0.113.22" and len(_ev98) >= 1
+                     and "平均延迟" in _ev98[0] and "自动切换" in _ev98[0],
+                     str((_sw98, _ev98, _e98.state.get("exit_stability")))))
+
+# ---------------- W99: v5.35 — panel stability row shows average latency ----------------
+_now99 = time.time()
+_st99 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"], "current": _cur("203.0.113.21", "US", "United States"),
+         "favorites": [], "fav_status": {},
+         "verify_status": {"203.0.113.21": {"verified": True, "vt": _now99, "vms": 120, "vexit": "203.0.113.21"}},
+         "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": [],
+         "dual": {"available": True, "active_dev": "geotun0", "standby_dev": "geotun1"},
+         "exit_stability": {"ip": "203.0.113.21", "window": [1] * 10, "lat_window": [1191] * 10,
+                            "rate": 1.0, "samples": 10, "avg_latency_ms": 1191,
+                            "latency_samples": 10, "unstable": True, "unstable_reason": "latency"},
+         "inbound": {"ok": True, "detail": "ok", "last_ok": "12:30:00", "fail_count": 0, "checked": "12:34:00"}}
+_data99 = render_api(_st99, pool=[US1, US2, JP])
+_html99 = render_panel(_st99, pool=[US1, US2, JP])
+results.append(check("W99 panel stability row shows average latency in card and /api/state",
+                     _data99.get("exit_stability", {}).get("avg_latency_ms") == 1191
+                     and _data99.get("exit_stability", {}).get("unstable_reason") == "latency"
+                     and "出口稳定率 100% · 平均延迟 1191ms（最近 10 次检查） · 不稳定" in _html99,
+                     str((_data99.get("exit_stability"),))))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

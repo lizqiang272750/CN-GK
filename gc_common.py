@@ -77,6 +77,10 @@ EXIT_STABILITY_WINDOW = 10       # 滚动窗口：最近 10 次 exit_check
 EXIT_STABILITY_MIN_SAMPLES = 5   # 窗口内至少 5 个样本才判定（避免启动初期误判）
 EXIT_STABILITY_MIN_RATE = 0.70   # 窗口内成功率低于 70% 判“不稳定”
 EXIT_STABILITY_COOLDOWN_SEC = 300  # 不稳触发切换后 5 分钟内不再重复触发（防两个不稳节点来回乒乓）
+# v5.35（2026-12-11）：延迟不稳——exit_check 成功但持续很慢时，用户流量照样超时。
+# 成功率检测看不见这种“通但不能用”，故窗口里同时记每次耗时，成功样本的
+# 平均延迟超过阈值也判不稳定。延迟复用健康检查已量到的 web_ms，不新增探测。
+EXIT_STABILITY_MAX_AVG_LATENCY_MS = 800  # 成功样本平均延迟 >800ms 判“不稳定”（样本同样至少 5 个）
 
 # v5.34：入站探测——cloudflared/Xray 组件检查与隧道端到端检查。
 # 进程名与监听端口是本机约定；探测地址（隧道公网 URL）放 config.json，

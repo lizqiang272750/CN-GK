@@ -347,10 +347,12 @@ document.querySelectorAll("[data-count]").forEach(function(el){
         ib.innerHTML="⚠ 入口不通（"+esc(d.inbound.detail_text||"")+"），代理暂不可用";
       }else{ib.style.display="none";}
     }
-    // v5.34：出口稳定率与入站状态行（出站/入站分开显示，不再共用一个“已连接”）。
+    // v5.34/v5.35：出口稳定率与入站状态行（出站/入站分开显示，不再共用一个“已连接”）。
     if(d.exit_stability&&d.exit_stability.samples){
       var srate=d.exit_stability.rate==null?1:d.exit_stability.rate;
-      var stxt="出口稳定率 "+Math.round(srate*100)+"%（最近 "+d.exit_stability.samples+" 次检查）";
+      var stxt="出口稳定率 "+Math.round(srate*100)+"%";
+      if(d.exit_stability.avg_latency_ms!=null)stxt+=" · 平均延迟 "+d.exit_stability.avg_latency_ms+"ms";
+      stxt+="（最近 "+d.exit_stability.samples+" 次检查）";
       if(d.exit_stability.unstable)stxt+=" · 不稳定";
       setText("m-stability",stxt);
     }
@@ -603,7 +605,7 @@ def _api_state():
             ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—")
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.34</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.35</b>" % (
         tun_s, _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -660,7 +662,10 @@ def _api_state():
         "connected": bool(cur),
         "mode": _mode_label, "cc": _cc_cfg, "mode_chip": mode_chip,
         "exit_stability": {"rate": _es.get("rate", 1.0), "samples": int(_es.get("samples", 0) or 0),
-                           "unstable": bool(_es.get("unstable"))},
+                           "avg_latency_ms": _es.get("avg_latency_ms"),
+                           "latency_samples": int(_es.get("latency_samples", 0) or 0),
+                           "unstable": bool(_es.get("unstable")),
+                           "unstable_reason": _es.get("unstable_reason")},
         "inbound": _inb_out,
         "conn_failed": ({"t": _cf.get("t", ""), "reason": _cf.get("reason", "")} if _cf.get("t") else None),
         "current": ({
@@ -859,7 +864,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.34</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.35</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -968,8 +973,10 @@ class Panel(BaseHTTPRequestHandler):
             # v5.34：出站与入站分开显示——稳定率行 + 入站状态行（与 _api_state 同口径）。
             _stab = st.get("exit_stability") or {}
             if _stab.get("samples"):
-                _stab_txt = "出口稳定率 %d%%（最近 %d 次检查）" % (
-                    int(round(float(_stab.get("rate", 1.0) or 1.0) * 100)), int(_stab.get("samples") or 0))
+                _stab_txt = "出口稳定率 %d%%" % int(round(float(_stab.get("rate", 1.0) or 1.0) * 100))
+                if _stab.get("avg_latency_ms") is not None:
+                    _stab_txt += " · 平均延迟 %dms" % int(_stab.get("avg_latency_ms") or 0)
+                _stab_txt += "（最近 %d 次检查）" % int(_stab.get("samples") or 0)
                 if _stab.get("unstable"):
                     _stab_txt += " · 不稳定"
             else:
@@ -1062,7 +1069,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.34</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.35</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1621,7 +1628,7 @@ def main():
                                        or os.path.exists("/sys/class/net/" + TUN_DEV_B)):
             st0["current"] = None; st0["standby"] = None; st0["fail_count"] = 0
             st0["conn_failed"] = None  # v5.34：残留连接清掉时失效标记与稳定窗口一起清
-            st0["exit_stability"] = {"ip": "", "window": [], "rate": 1.0, "samples": 0, "unstable": False}
+            st0["exit_stability"] = {"ip": "", "window": [], "lat_window": [], "rate": 1.0, "samples": 0, "avg_latency_ms": None, "latency_samples": 0, "unstable": False, "unstable_reason": None}
             set_state(st0)
             add_event("启动对账：无隧道设备，已清除残留的连接状态")
         print("[gatecore] 面板 http://%s:%d/%s/ （账号见 config.json）" % (
