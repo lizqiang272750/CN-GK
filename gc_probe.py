@@ -5,7 +5,7 @@ import base64, csv, hashlib, io, ipaddress, json, math, os, random, re
 import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, PROBE_CC_INTERVAL_SEC, PROBE_UP_ALPHA, PROBE_MSA_ALPHA, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json
+from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, PROBE_CC_INTERVAL_SEC, PROBE_UP_ALPHA, PROBE_MSA_ALPHA, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json, is_oracle_exit
 try:
     from gc_archive import ARCHIVE_BATCH, ARCHIVE_BATCH_DOWN, ARCHIVE_STEP_GAP_SEC
 except Exception:
@@ -189,7 +189,12 @@ def _verify_tunnel(ip, n, cfg, keep_up=False):
     方法时（旧版/测试替身）跳过测速，mbps 为 None。"""
     TUNNEL, get_state = gc_common._bind("TUNNEL", "get_state")
     t0 = time.time()
-    slot, ok, reason = TUNNEL.start_idle(n)
+    # v5.36：start_idle 必须在 try 内——坏 cfg（base64 损坏等）抛异常时
+    # 不能让 verify_round 停摆、坏节点每轮排第一重复崩。
+    try:
+        slot, ok, reason = TUNNEL.start_idle(n)
+    except Exception:
+        return (False, None, None, "node_config", None)
     if not ok:
         try: TUNNEL.stop_slot(slot)
         except Exception: pass
@@ -198,6 +203,10 @@ def _verify_tunnel(ip, n, cfg, keep_up=False):
     try:
         info, why = TUNNEL.verify_slot(slot, cfg)
         ms = round((time.time() - t0) * 1000)
+        # v5.36：空闲槽验出口必须查 Oracle——路由标记丢失时流量走 E2 直连，
+        # 出口是机房 IP 不能误判“已验证”污染冷备队列。
+        if info and info.get("status") == "success" and is_oracle_exit(info):
+            return (False, ms, None, "exit_direct", None)
         if info and info.get("status") == "success":
             _ok = True
             _mbps = None

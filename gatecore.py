@@ -357,6 +357,12 @@ document.querySelectorAll("[data-count]").forEach(function(el){
       setText("m-stability",stxt);
     }
     if(d.inbound&&d.inbound.text){setText("m-inbound",d.inbound.text);}
+    // v5.36：健康检查失败时立刻显示连接异常，不顶着过期“已连接”。
+    if(d.health){
+      var _failing=d.health.status==="failing";
+      setText("m-live",_failing?"连接异常 · 健康检查失败，正在切换":"已连接 · TUNNEL ACTIVE");
+      setText("m-livechip",_failing?"连接异常":"已连接");
+    }
     if(d.vmap){
       document.querySelectorAll(".vbadge").forEach(function(el){
         var ip=el.getAttribute("data-ip");
@@ -364,10 +370,15 @@ document.querySelectorAll("[data-count]").forEach(function(el){
       });
     }
   }
+  var _pollFails=0;
   function poll(){
     // v5.26：后台也继续拉——页面切到后台时不断轮询，连接保持热的，回来不用等隧道重建。
     // 桌面浏览器会把后台定时器节流到约 1 分钟一次（不断即可）；iOS 会直接挂起后台标签页，改了也拉不到，那边仍会慢。
-    fetch(BASE+"/api/state",{credentials:"same-origin"}).then(function(r){return r.json();}).then(update).catch(function(){});
+    // v5.36：轮询连续失败显示数据过期，不冻结在旧状态冒充实时。
+    fetch(BASE+"/api/state",{credentials:"same-origin"}).then(function(r){return r.json();}).then(function(d){_pollFails=0;update(d);}).catch(function(){
+      _pollFails++;
+      if(_pollFails>=3)setText("m-live","面板数据过期（轮询失败，显示的是旧状态）");
+    });
   }
   setInterval(poll,3000);
   poll();
@@ -601,12 +612,14 @@ def _api_state():
         _sw_out = {"status": _status, "msg": _msg, "t": _t}
     # 滚动条。
     if cur:
-        _tick_cur = "当前出口 <b>%s</b> 延时 %s" % (ex.get("ip", cur.get("ip", "—")),
-            ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—")
+        # v5.36：ticker 经 JS innerHTML 渲染，出口信息来自明文 http 响应，
+        # 必须转义（与页面渲染版同口径），恶意出口伪造响应也执行不了脚本。
+        _tick_cur = "当前出口 <b>%s</b> 延时 %s" % (esc(ex.get("ip", cur.get("ip", "—"))),
+            esc(("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"))
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.35</b>" % (
-        tun_s, _tick_cur, _verified_n, len(nodes), cc_all)
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.36</b>" % (
+        esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
     for _n in nodes:
@@ -668,6 +681,8 @@ def _api_state():
                            "unstable_reason": _es.get("unstable_reason")},
         "inbound": _inb_out,
         "conn_failed": ({"t": _cf.get("t", ""), "reason": _cf.get("reason", "")} if _cf.get("t") else None),
+        "health": {"status": (st.get("health") or {}).get("status", "ok"),
+                   "fail_count": int((st.get("health") or {}).get("fail_count", 0) or 0)},
         "current": ({
             "ip": cur.get("ip", ""), "cc": cur.get("cc", ""), "isp": ex.get("isp", ""),
             "since": cur.get("since", ""), "exit_ip": ex.get("ip", "—"),
@@ -710,17 +725,25 @@ class Panel(BaseHTTPRequestHandler):
             u, _, pw = base64.b64decode(h[6:]).decode().partition(":")
             return u == self.cfg["panel_user"] and pw == self.cfg["panel_pass"]
         except Exception: return False
+    def _sec_headers(self):
+        # v5.36：安全头——面板不被框、不被嗅探类型、不缓存敏感状态。
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
     def _send(self, html, code=200):
         body = html.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._sec_headers()
         self.end_headers(); self.wfile.write(body)
     def _send_json(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._sec_headers()
         self.end_headers(); self.wfile.write(body)
     def _page(self, inner, head_extra=""):
         return "<!DOCTYPE html><html lang=zh><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>%s<title>CN-GK 面板</title><style>%s</style></head><body>%s</body></html>" % (head_extra, CSS, inner)
@@ -864,7 +887,12 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.35</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>在线</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % esc(mode_chip)
+        # v5.36：系统状态如实显示——健康失败/入口不通/连接失效时不写死“在线”。
+        _sys_bad = ((st.get("health") or {}).get("status") in ("failing", "failed")
+                    or (st.get("inbound") or {}).get("ok") is False
+                    or bool((st.get("conn_failed") or {}).get("t")))
+        _sys_txt = "异常" if _sys_bad else "在线"
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.36</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -935,16 +963,14 @@ class Panel(BaseHTTPRequestHandler):
             web_s = ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"
             status = """<div class='hud ring'><div class=inner><span class=c3></span><span class=c4></span>
             <h2>当前出口节点 <span class=tag>LIVE</span></h2>
-            <div class=live-row><div class=dot></div><div class=live-txt>已连接 · TUNNEL ACTIVE</div><div class=radar></div></div>
+            <div class=live-row><div class=dot></div><div class=live-txt id=m-live>已连接 · TUNNEL ACTIVE</div><div class=radar></div></div>
             <div class=exitip id=m-exitip>%s</div>
-            <div class=chips><span class='chip green'>已连接</span>%s<span class=chip>%s %s</span><span class=chip>%s</span></div>
-            <div class=ekg><svg viewBox='0 0 600 44' preserveAspectRatio='none'><path d='M0 22 H90 L110 22 L120 8 L132 36 L144 22 H210 L222 22 L232 12 L244 32 L256 22 H330 L344 22 L354 6 L366 38 L378 22 H450 L462 22 L472 14 L484 30 L496 22 H600'/></svg></div>
-            <div class=signal><div class=lbl><span>信号质量</span><b id=m-signal>%s · %s</b></div><div class=bar><i></i></div></div>
-            <div class=metrics><div class=metric><span>连接自</span><b id=m-since>%s</b></div><div class=metric><span>最近验证</span><b id=m-verified>%s</b></div><div class=metric><span>实测速度</span><b class=c id=m-speed>%s</b></div><div class=metric><span>网页延时</span><b class=c id=m-web>%s</b></div><div class=metric><span>当前隧道</span><b class=g id=m-tun>%s</b></div><div class=metric><span>备用隧道</span><b id=m-standby>%s</b></div></div>
+            <div class=chips><span class='chip green' id=m-livechip>已连接</span>%s<span class=chip>%s %s</span><span class=chip>%s</span></div>
+            <div class=metrics><div class=metric><span>连接自</span><b id=m-since>%s</b></div><div class=metric><span>后台最近验证</span><b id=m-verified>%s</b></div><div class=metric><span>实测速度</span><b class=c id=m-speed>%s</b></div><div class=metric><span>网页延时</span><b class=c id=m-web>%s</b></div><div class=metric><span>当前隧道</span><b class=g id=m-tun>%s</b></div><div class=metric><span>备用隧道</span><b id=m-standby>%s</b></div></div>
             <div class=actions><form method=post action='%s/speed'><button class=ghost>测速</button></form><form method=post action='%s/disconnect'><button class=red>断开</button></form></div>
             </div></div>""" % (
                 esc(ex.get("ip", "—")), layer_chip, flag(cur.get("country", "")), esc(ex.get("country", "")),
-                esc(ex.get("isp", "")), esc(web_s), esc(speed_s),
+                esc(ex.get("isp", "")),
                 esc(cur.get("since", "")), esc(_lv.get("t", "")), esc(speed_s), esc(web_s),
                 esc(_act), esc(_sb_txt), base, base)
             # v5.10：当前卡片显示上次断开（时间 + 原因 + 处置；换 IP 时附新 IP）。
@@ -983,7 +1009,17 @@ class Panel(BaseHTTPRequestHandler):
                 _stab_txt = "出口稳定率 —（检查采集中）"
             _stab_html = "<div class=note id=m-stability>%s</div>" % esc(_stab_txt)
             _inb_html = "<div class=note id=m-inbound>%s</div>" % esc(_inbound_text(st.get("inbound") or {}))
-            status = status.replace("<div class=actions>", _disc_html + _exitwarn_html + _stab_html + _inb_html + "<div class=actions>", 1)
+            # v5.36：fixed-ip 临时回落明确显示（fixed IP 不可用、当前是回落节点）。
+            _fb = st.get("fixed_fallback") or {}
+            if _fb.get("fixed_ip"):
+                _fb_html = "<div class=disc>⚠ fixed IP %s 不可用，当前为临时回落节点保网，恢复后自动切回</div>" % esc(_fb.get("fixed_ip"))
+            else:
+                _fb_html = ""
+            status = status.replace("<div class=actions>", _disc_html + _exitwarn_html + _fb_html + _stab_html + _inb_html + "<div class=actions>", 1)
+            # v5.36：健康检查失败时面板立刻显示异常，不顶着过期“已连接”。
+            if (st.get("health") or {}).get("status") == "failing" or int(st.get("fail_count", 0) or 0) > 0:
+                status = status.replace("已连接 · TUNNEL ACTIVE", "连接异常 · 健康检查失败，正在切换", 1)
+                status = status.replace("id=m-livechip>已连接<", "id=m-livechip>连接异常<", 1)
         else:
             # v5.34：区分“从未连接”与“连接已失效”（健康检查全部候选失败后清掉 current 时记的）。
             _cf = st.get("conn_failed") or {}
@@ -1069,7 +1105,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.35</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.36</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1313,9 +1349,22 @@ class Panel(BaseHTTPRequestHandler):
         base = "/" + self.cfg["panel_path"]
         if not self.path.startswith(base) or not self._auth_ok():
             self._send("<h1>403</h1>", 403); return
+        # v5.36：CSRF 纵深——Origin/Referer 存在时必须同源（面板表单同源提交）；
+        # 请求体封顶，超大 POST 直接拒，不无限读内存。
+        _origin = self.headers.get("Origin") or self.headers.get("Referer") or ""
+        if _origin:
+            from urllib.parse import urlparse as _up
+            _ohost = _up(_origin).netloc
+            if _ohost and _ohost != (self.headers.get("Host") or ""):
+                self._send("<h1>403</h1>", 403); return
         from urllib.parse import urlparse, parse_qs
         action = urlparse(self.path).path[len(base):]
-        ln = int(self.headers.get("Content-Length", 0))
+        try:
+            ln = int(self.headers.get("Content-Length", 0))
+        except Exception:
+            ln = 0
+        if ln < 0 or ln > 65536:
+            self._send("<h1>413</h1>", 413); return
         form = parse_qs(self.rfile.read(ln).decode("utf-8", "replace"))
         def val(k): return (form.get(k) or [""])[0].strip()
         cfg = self.cfg
@@ -1485,12 +1534,17 @@ def _tracemalloc_on_sigusr1(signum, frame):
 
 
 def _tracemalloc_start():
-    """serve 启动时开 tracemalloc（25 帧）并注册 SIGUSR1。失败也绝不影响启动。"""
+    """v5.36：tracemalloc 默认关（泄漏已修复验证，E2 内存金贵），
+    保留开关：环境变量 GATECORE_TRACEMALLOC=1 才开启追踪；
+    SIGUSR1 处理始终注册，关时快照只写 RSS 与未追踪说明。"""
     try:
         import tracemalloc
+        signal.signal(signal.SIGUSR1, _tracemalloc_on_sigusr1)
+        if os.environ.get("GATECORE_TRACEMALLOC") != "1":
+            print("[tracemalloc] off by default (set GATECORE_TRACEMALLOC=1 to enable)", flush=True)
+            return False
         if not tracemalloc.is_tracing():
             tracemalloc.start(TRACEMALLOC_FRAMES)
-        signal.signal(signal.SIGUSR1, _tracemalloc_on_sigusr1)
         print("[tracemalloc] on (%d frames); send SIGUSR1 to write %s"
               % (TRACEMALLOC_FRAMES, p(TRACEMALLOC_FILE)), flush=True)
         return True
@@ -1631,13 +1685,24 @@ def main():
             st0["exit_stability"] = {"ip": "", "window": [], "lat_window": [], "rate": 1.0, "samples": 0, "avg_latency_ms": None, "latency_samples": 0, "unstable": False, "unstable_reason": None}
             set_state(st0)
             add_event("启动对账：无隧道设备，已清除残留的连接状态")
-        print("[gatecore] 面板 http://%s:%d/%s/ （账号见 config.json）" % (
-            cfg["panel_bind"], cfg["panel_port"], cfg["panel_path"]), flush=True)
-        threading.Thread(target=gateway_loop, args=(cfg,), daemon=True).start()
-        threading.Thread(target=health_loop, args=(cfg,), daemon=True).start()
-        threading.Thread(target=verify_loop, args=(cfg,), daemon=True).start()
-        threading.Thread(target=speed_loop, args=(cfg,), daemon=True).start()
-        threading.Thread(target=probe_loop, daemon=True).start()
+        # v5.36：启动日志不打印面板路径（路径本身是凭据的一部分）。
+        print("[gatecore] 面板 http://%s:%d/ （路径与账号见 config.json）" % (
+            cfg["panel_bind"], cfg["panel_port"]), flush=True)
+        # v5.36：进程内监督——后台循环异常退出自动重启（退避防忙转），
+        # 网关/健康/验证不再静默死亡；systemd Restart 在部署说明里另行设置。
+        def _supervised(_name, _fn, _args=()):
+            while True:
+                try:
+                    _fn(*_args)
+                    print("[supervisor] %s exited, restarting" % _name, flush=True)
+                except Exception as _ex:
+                    print("[supervisor] %s error: %r, restarting" % (_name, _ex), flush=True)
+                time.sleep(2)
+        threading.Thread(target=_supervised, args=("gateway", gateway_loop, (cfg,)), daemon=True).start()
+        threading.Thread(target=_supervised, args=("health", health_loop, (cfg,)), daemon=True).start()
+        threading.Thread(target=_supervised, args=("verify", verify_loop, (cfg,)), daemon=True).start()
+        threading.Thread(target=_supervised, args=("speed", speed_loop, (cfg,)), daemon=True).start()
+        threading.Thread(target=_supervised, args=("probe", probe_loop, ()), daemon=True).start()
         threading.Thread(target=lambda: enriched_pool(), daemon=True).start()
         Panel.cfg = cfg
         ThreadingHTTPServer((cfg["panel_bind"], cfg["panel_port"]), Panel).serve_forever()

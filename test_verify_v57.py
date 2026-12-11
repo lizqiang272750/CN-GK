@@ -960,12 +960,11 @@ e.probe_map = {"138.64.209.183": (False, None, "tcp"), "203.0.113.99": (True, 10
 e.tun.ok_ips = {"203.0.113.99"}
 e.tun.exit_ok_ips = {"203.0.113.99"}
 _ctx = {"last_watch": time.time(), "last_fav": time.time(), "last_verify": time.time(), "last_switchback_check": time.time()}
-gc._health_tick({}, _ctx)
-gc._health_tick({}, _ctx)
+gc._health_tick({}, _ctx)  # v5.36：失败 1 次（复查亦失败）立即切换，不等第二轮
 _diag = e.state.get("last_disconnect") or {}
 results.append(check("W30 disconnect diagnosed as drop_ip_changed",
                      _diag.get("why") == "drop_ip_changed" and _diag.get("ip_changed") == "203.0.113.99"
-                     and _diag.get("action") == "已跟过去新 IP", str(_diag)))
+                     and _diag.get("action") == "正在跟过去新 IP", str(_diag)))
 results.append(check("W30 reconnect follows the new IP",
                      e.state.get("current", {}).get("ip") == "203.0.113.99", str(e.state.get("current"))))
 results.append(check("W30 diagnosis event recorded",
@@ -1378,7 +1377,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.35" in _data53.get("ticker", "")
+                     and "v5.36" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -1676,9 +1675,9 @@ results.append(check("W66 panel poll() has no document.hidden guard (background 
 import gc_tunnel as _tun67
 import inspect as _insp67
 _src67 = _insp67.getsource(_tun67.relay)
-results.append(check("W67 relay sets 120s idle timeout on both sockets",
-                     _tun67.RELAY_IDLE_TIMEOUT_SEC == 120
-                     and "s.settimeout(RELAY_IDLE_TIMEOUT_SEC)" in _src67,
+results.append(check("W67 relay 300s bidirectional idle timeout (v5.36)",
+                     _tun67.RELAY_IDLE_TIMEOUT_SEC == 300
+                     and "_idle_expired" in _src67 and "_touch" in _src67,
                      str(_tun67.RELAY_IDLE_TIMEOUT_SEC)))
 
 # ---------------- W68: v5.27 — gateway caps concurrent connections at 128 ----------------
@@ -1891,7 +1890,12 @@ results.append(check("W73 main node table shows speed + stability (verified) and
 # 快照与 handler 永不抛异常；tracemalloc 没开时也写文件（注明 not tracing）。
 import signal as _signal74
 import tracemalloc as _tm74
+# v5.36：tracemalloc 默认关，开关打开才追踪。
+os.environ.pop("GATECORE_TRACEMALLOC", None)
+_off74 = gc._tracemalloc_start()
+os.environ["GATECORE_TRACEMALLOC"] = "1"
 _started74 = gc._tracemalloc_start()
+os.environ.pop("GATECORE_TRACEMALLOC", None)
 # 分配一块可追踪的内存：快照的 top 行里应出现本测试文件（证明追踪在工作）。
 _hold74 = [{"x": "y" * 100, "i": i} for i in range(2000)]
 gc._tracemalloc_on_sigusr1(_signal74.SIGUSR1, None)
@@ -1903,8 +1907,8 @@ try:
 except Exception:
     _snap74 = ""
 _handler74 = _signal74.getsignal(_signal74.SIGUSR1)
-results.append(check("W74 tracemalloc starts, SIGUSR1 writes snapshot with RSS + top 25",
-                     _started74 is True
+results.append(check("W74 tracemalloc default off, opt-in starts, SIGUSR1 writes snapshot with RSS + top 25",
+                     _off74 is False and _started74 is True
                      and _tm74.is_tracing()
                      and _handler74 is gc._tracemalloc_on_sigusr1
                      and "RSS:" in _snap74
@@ -2362,9 +2366,11 @@ def _tick88(ok):
     else:
         _e88.exit_map["default"] = {"status": "error"}
     gc._health_tick({}, _ctx88)
-# 成功失败交替 9 次：fail_count 始终 1→0，永远到不了 2；窗口 [1,0,1,0,1,0,1,0,1] 成功率 5/9。
-for _ok in (True, False, True, False, True, False, True, False, True):
-    _tick88(_ok)
+# v5.36：失败 1 次即切，交替失败攒不满窗口；直接种子稳定窗口
+# [1,0,1,0,1,0,1,0]，成功一轮后窗口 [1,0,1,0,1,0,1,0,1] 成功率 5/9 判不稳。
+_e88.state["exit_stability"] = {"ip": "203.0.113.21", "window": [1,0,1,0,1,0,1,0],
+                                "lat_window": [10]*8, "rate": 0.5, "samples": 8}
+_tick88(True)
 _sw88 = _e88.state.get("current", {}).get("ip")
 _ev88 = [m for m in _e88.events if "出口不稳定" in m]
 _cool88 = _e88.state.get("last_unstable_switch", 0)
@@ -2372,9 +2378,10 @@ results.append(check("W88 unstable exit (rate 5/9 < 70%, >= 5 samples) auto-swit
                      _sw88 == "203.0.113.22" and len(_ev88) >= 1
                      and abs(_cool88 - time.time()) < 60,
                      str((_sw88, _ev88, _cool88))))
-# 冷却期内再不稳也不切：把 US2 也驱动到不稳（交替 6 次，窗口 [0,1,0,1,0,1] 成功率 1/2），当前仍是 US2。
-for _ok in (False, True, False, True, False, True):
-    _tick88(_ok)
+# 冷却期内再不稳也不切：种子 US2 不稳窗口，成功一轮仍不稳但冷却未过期，当前仍是 US2。
+_e88.state["exit_stability"] = {"ip": "203.0.113.22", "window": [0,1,0,1,0,1,0,1],
+                                "lat_window": [10]*8, "rate": 0.5, "samples": 8}
+_tick88(True)
 _sw88b = _e88.state.get("current", {}).get("ip")
 # 冷却过期后下一轮成功检查即切到 US3（且不是切回 US2——自动重切排除当前节点）。
 _e88.state["last_unstable_switch"] = time.time() - 301
@@ -2727,6 +2734,109 @@ results.append(check("W99 panel stability row shows average latency in card and 
                      and _data99.get("exit_stability", {}).get("unstable_reason") == "latency"
                      and "出口稳定率 100% · 平均延迟 1191ms（最近 10 次检查） · 不稳定" in _html99,
                      str((_data99.get("exit_stability"),))))
+
+# ---------------- W100: v5.36 — fail-once switch + exclude period + health state ----------------
+_e100 = Env(pool=[US1, US2, US3, JP], dual=True); _e100.install()
+_e100.set_current(US1)
+_e100.state["mode"] = "auto"
+_e100.state["verify_status"] = {"203.0.113.22": {"verified": True, "vt": time.time(), "vms": 120}}
+_e100.probe_map = {"203.0.113.21": (True, 10, "tcp"), "203.0.113.22": (True, 10, "tcp"), "203.0.113.23": (True, 10, "tcp")}
+_e100.tun.ok_ips = {"203.0.113.22", "203.0.113.23"}
+_e100.tun.exit_ok_ips = {"203.0.113.22", "203.0.113.23"}
+_e100.exit_map["default"] = {"status": "error"}
+_ctx100 = {"last_watch": time.time(), "last_fav": time.time(), "last_verify": time.time(), "last_switchback_check": time.time()}
+gc._health_tick({}, _ctx100)  # 一次失败（复查亦失败）立即切，不等第二轮
+_cur100 = (_e100.state.get("current") or {}).get("ip")
+_excl100 = _e100.state.get("excluded") or {}
+results.append(check("W100 fail-once switches immediately, bad node excluded 30min, health ok",
+                     _cur100 == "203.0.113.22"
+                     and _excl100.get("203.0.113.21", 0) > time.time() + 1500
+                     and (_e100.state.get("health") or {}).get("status") == "ok"
+                     and any("立即切换" in m for m in _e100.events),
+                     str((_cur100, _excl100, _e100.state.get("health"), _e100.events[-5:]))))
+
+# ---------------- W101: v5.36 — inbound probe Cloudflare error page is not ok ----------------
+import gc_tunnel as _gct101
+import urllib.error as _ue101
+_orig101 = (_gct101._proc_running, _gct101._port_open, _gct101.urllib.request.urlopen)
+_gct101._proc_running = lambda name: True
+_gct101._port_open = lambda port: True
+def _raise101(code):
+    def _f(req, timeout=None):
+        raise _ue101.HTTPError(req.full_url, code, "err", {}, None)
+    return _f
+try:
+    _gct101.urllib.request.urlopen = _raise101(502)
+    _r101a = _gct101.inbound_probe({"inbound_probe_url": "https://example.invalid/"}, do_e2e=True)
+    _gct101.urllib.request.urlopen = _raise101(530)
+    _r101b = _gct101.inbound_probe({"inbound_probe_url": "https://example.invalid/"}, do_e2e=True)
+    _gct101.urllib.request.urlopen = _raise101(400)
+    _r101c = _gct101.inbound_probe({"inbound_probe_url": "https://example.invalid/"}, do_e2e=True)
+finally:
+    _gct101._proc_running, _gct101._port_open, _gct101.urllib.request.urlopen = _orig101
+results.append(check("W101 inbound 502/530 tunnel-down, 400 origin-reject ok (no false green)",
+                     _r101a == (False, "tunnel_path_failed")
+                     and _r101b == (False, "tunnel_path_failed")
+                     and _r101c == (True, "ok"),
+                     str((_r101a, _r101b, _r101c))))
+
+# ---------------- W102: v5.36 — OpenVPN whitelist + gateway handshake timeout guards ----------------
+import inspect as _insp102
+import gc_tunnel as _gct102
+_src_start102 = _insp102.getsource(_gct102.TunnelSlot.start)
+_src_gw102 = _insp102.getsource(_gct102.gateway_loop)
+_src_exit102 = _insp102.getsource(_gct102.exit_check)
+results.append(check("W102 openvpn whitelist/script-security-0, gateway handshake timeout, exit_check deadline",
+                     "_allow" in _src_start102 and "script-security 0" in _src_start102
+                     and "c.settimeout(15)" in _src_gw102 and "settimeout(None)" not in _src_gw102
+                     and "_deadline" in _src_exit102 and "65536" in _src_exit102,
+                     "source guards"))
+
+# ---------------- W103: v5.36 — poison nodes, archive stability, archive pick selected cc ----------------
+import gc_nodes as _gcn103
+import gc_archive as _gca103
+_poison103 = [None, {}, {"ip": ""}, dict(US1), {"ip": "203.0.113.50"}]
+_enr103 = _gcn103.enrich([dict(x) if isinstance(x, dict) else x for x in _poison103])
+_pick103 = _gca103.archive_pick(
+    {"a": {"cc": "US", "stability": 0.9, "ok_count": 9, "last_probe": 0, "fails": 0},
+     "b": {"cc": "JP", "stability": 0.1, "ok_count": 1, "last_probe": 0, "fails": 0}},
+    2, "JP", time.time())
+results.append(check("W103 poison nodes filtered, archive pick follows selected cc",
+                     all(isinstance(n, dict) and n.get("ip") for n in _enr103)
+                     and _pick103[0][0] == "b",
+                     str((_enr103, _pick103))))
+
+# ---------------- W104: v5.36 — state self-heal ----------------
+import gc_common as _gcc104
+_healed104 = _gcc104._heal_state({"mode": 123, "current": "bad", "fail_count": "x", "events": "bad"})
+_healed104b = _gcc104._heal_state("not-a-dict")
+results.append(check("W104 state structure self-heals instead of crashing callers",
+                     _healed104["mode"] == "manual" and _healed104["current"] is None
+                     and _healed104["fail_count"] == 0 and _healed104["events"] == []
+                     and isinstance(_healed104b, dict) and _healed104b["mode"] == "manual",
+                     str((_healed104, _healed104b))))
+
+# ---------------- W105: v5.36 — panel honesty, ticker escape, no signal bar ----------------
+_now105 = time.time()
+_st105 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"],
+          "current": _cur("203.0.113.21", "US", "United States"),
+          "favorites": [], "fav_status": {}, "verify_status": {},
+          "fail_count": 1, "health": {"status": "failing", "fail_count": 1, "t": "12:00:00"},
+          "events": [], "watch": [], "watch_interval": 900, "watch_hits": [],
+          "dual": {"available": True, "active_dev": "geotun0", "standby_dev": "geotun1"},
+          "inbound": {"ok": True, "detail": "ok", "last_ok": "12:30:00", "fail_count": 0, "checked": "12:34:00"}}
+_st105["current"]["exit"] = {"ip": "<script>alert(1)</script>", "cc": "US", "country": "United States",
+                             "isp": "Test", "web_ms": 100, "checked": "12:00:00"}
+_data105 = render_api(_st105, pool=[US1, US2, JP])
+_html105 = render_panel(_st105, pool=[US1, US2, JP])
+results.append(check("W105 panel shows abnormal on health fail, ticker escaped, signal bar removed",
+                     (_data105.get("health") or {}).get("status") == "failing"
+                     and "连接异常 · 健康检查失败，正在切换" in _html105
+                     and "<script>alert(1)</script>" not in _data105.get("ticker", "")
+                     and "&lt;script&gt;" in _data105.get("ticker", "")
+                     and "信号质量" not in _html105 and "后台最近验证" in _html105,
+                     str((_data105.get("health"), _data105.get("ticker")))))
+
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

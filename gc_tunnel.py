@@ -6,7 +6,7 @@ import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit
+from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit
 from gc_nodes import rank_score, hist_get
 from gc_probe import _dev_mark, _dev_table, _verify_write, fav_verify, WHY_TEXT
 
@@ -131,12 +131,50 @@ class TunnelSlot:
         握手，超过 15 秒基本不可用，快速失败比死等更有用（切换总预算另有上限）。"""
         self.stop()
         text = base64.b64decode(n["cfg"]).decode("utf-8", "replace")
+        # v5.36：OpenVPN 配置白名单——志愿者 cfg 以 root 运行，只放行已知安全
+        # 指令与内联证书块，其余一律丢弃（up/down/plugin/management/
+        # script-security/setenv 等脚本/命令类指令进不来）。ca/cert/key 等
+        # 只认内联块，带文件路径参数的行丢弃（不读本地文件）。
+        _allow = {"client", "proto", "remote", "resolv-retry", "nobind",
+                  "persist-key", "persist-tun", "cipher", "data-ciphers",
+                  "data-ciphers-fallback", "ncp-ciphers", "auth", "verb", "mute",
+                  "tls-client", "remote-cert-tls", "comp-lzo", "compress",
+                  "key-direction", "reneg-sec", "ping", "ping-restart", "ping-exit",
+                  "connect-timeout", "connect-retry", "connect-retry-max",
+                  "server-poll-timeout", "mssfix", "tun-mtu", "fragment",
+                  "sndbuf", "rcvbuf", "explicit-exit-notify", "auth-nocache",
+                  "auth-retry", "float", "tls-version-min", "tls-cipher",
+                  "tls-ciphersuites", "ecdh-curve", "providers", "engine"}
+        _inline = {"ca", "cert", "key", "dh", "tls-auth", "tls-crypt", "extra-certs"}
         lines = []
+        _in_block = None
         for line in text.splitlines():
             s = line.strip()
-            if s.startswith(("dev ", "dev-type", "redirect-gateway", "route ", "dhcp-option")): continue
-            lines.append(line)
+            if _in_block:
+                lines.append(line)
+                if s == "</%s>" % _in_block:
+                    _in_block = None
+                continue
+            if not s or s.startswith(("#", ";")):
+                continue
+            if s.startswith("<") and s.endswith(">") and not s.startswith("</"):
+                _tag = s[1:-1].strip().lower()
+                if _tag in _inline:
+                    _in_block = _tag
+                    lines.append(line)
+                continue
+            _parts = s.split()
+            _dir = _parts[0].lower() if _parts else ""
+            if _dir == "auth-user-pass":
+                if len(_parts) == 1:
+                    lines.append(line)
+                continue
+            if _dir in _allow:
+                lines.append(line)
+            # 其余指令（dev/route/dhcp/redirect/script/plugin/management/
+            # setenv/ca 文件路径等）一律丢弃，本地必需项下面统一追加。
         lines += ["dev " + self.dev, "dev-type tun", "route-nopull",
+                  "script-security 0",
                   "auth-nocache", "server-poll-timeout 10", "connect-timeout 10",
                   "connect-retry 1 2", "mssfix 1360", "verb 3"]
         cfg_path = p(self.cfg_name)
@@ -152,7 +190,11 @@ class TunnelSlot:
             if self.proc.poll() is not None:
                 return (False, "dev" if not os.path.exists("/sys/class/net/" + self.dev) else "node")
             try:
+                # v5.36：只读日志尾部（日志无轮转时全量读会越来越重，E2 吃不消）。
                 with open(p(self.log_name), "rb") as f:
+                    f.seek(0, os.SEEK_END)
+                    _sz = f.tell()
+                    f.seek(max(0, _sz - 65536))
                     ready = b"Initialization Sequence Completed" in f.read()
                 if ready and os.path.exists("/sys/class/net/" + self.dev): return (True, "ok")
             except Exception: pass
@@ -401,20 +443,34 @@ def _is_ip(h):
 # 120 秒无数据即断，挂住的线程能自己退出；并发超 128 直接拒，不让线程爆炸。
 # v5.28：上限从 64 提到 128——64 在测速 burst 下会被打满拒接（2026-12-08
 # Connection refused (5)），128 给并行留余量，E2 仍在承受范围内。
-RELAY_IDLE_TIMEOUT_SEC = 120
+RELAY_IDLE_TIMEOUT_SEC = 300  # v5.36：300 秒双向都空闲才断（120 秒单向误杀长连接）
 GATEWAY_MAX_CONN = 128
 _GATEWAY_SEMAPHORE = threading.Semaphore(GATEWAY_MAX_CONN)
 
 
 def relay(a, b):
+    # v5.36：双向空闲判定——任一方向有数据就刷新活动时间，
+    # 两边都闲满 RELAY_IDLE_TIMEOUT_SEC 才断，Muse/Telegram 长连接不误杀；
+    # 真挂住的连接仍能被清理，线程不无限攒。
+    _last = [time.time()]
+    _lock = threading.Lock()
+    def _touch():
+        with _lock: _last[0] = time.time()
+    def _idle_expired():
+        with _lock: return (time.time() - _last[0]) >= RELAY_IDLE_TIMEOUT_SEC
     for s in (a, b):
-        try: s.settimeout(RELAY_IDLE_TIMEOUT_SEC)
+        try: s.settimeout(30)
         except Exception: pass
     def pump(src, dst):
         try:
             while True:
-                data = src.recv(65536)
+                try:
+                    data = src.recv(65536)
+                except socket.timeout:
+                    if _idle_expired(): break
+                    continue
                 if not data: break
+                _touch()
                 dst.sendall(data)
         except Exception: pass
         try: dst.shutdown(socket.SHUT_WR)
@@ -443,11 +499,13 @@ def handle_udp_associate(conn):
     _set_egress(out)
     out.settimeout(1.0)
     stop = threading.Event(); client_addr = [None]
+    _udp_last = [time.time()]  # v5.36：UDP 关联活动时间（空闲超时判定）
     def to_remote():
         while not stop.is_set():
             try: data, addr = relay_sock.recvfrom(65536)
             except socket.timeout: continue
             except Exception: break
+            _udp_last[0] = time.time()
             if client_addr[0] is None: client_addr[0] = addr
             if addr != client_addr[0]: continue
             try:
@@ -467,6 +525,7 @@ def handle_udp_associate(conn):
             try: data, (src_ip, src_port) = out.recvfrom(65536)
             except socket.timeout: continue
             except Exception: break
+            _udp_last[0] = time.time()
             if client_addr[0] is None: continue
             try:
                 head = b"\x00\x00\x00\x01" + socket.inet_aton(src_ip) + struct.pack(">H", src_port)
@@ -475,8 +534,16 @@ def handle_udp_associate(conn):
     threading.Thread(target=to_remote, daemon=True).start()
     threading.Thread(target=to_client, daemon=True).start()
     conn.sendall(b"\x05\x00\x00\x01" + socket.inet_aton("127.0.0.1") + struct.pack(">H", relay_port))
+    # v5.36：UDP 关联空闲超时——控制连接只用来感知断开，UDP 活动单独计时；
+    # 双向 UDP 都闲满 RELAY_IDLE_TIMEOUT_SEC 才销毁关联，不无限占网关名额。
     try:
-        while conn.recv(4096): pass
+        conn.settimeout(30)
+        while True:
+            try:
+                if not conn.recv(4096): break
+            except socket.timeout:
+                if time.time() - _udp_last[0] >= RELAY_IDLE_TIMEOUT_SEC: break
+                continue
     except Exception: pass
     stop.set()
     for s in (relay_sock, out):
@@ -563,16 +630,24 @@ def gateway_loop(cfg):
     else:
         print("[gateway] 127.0.0.1:%d （出站绑定 %s，单隧道）" % (cfg["gateway_port"], TUN_DEV), flush=True)
     while True:
-        conn, _ = srv.accept()
+        try:
+            conn, _ = srv.accept()
+        except Exception as _ex:
+            # v5.36：accept 异常不能让网关静默死亡（面板还显示在线）。
+            # 瞬时错误短暂退避后继续 accept；监听 socket 真坏了也持续重试并打日志。
+            print("[gateway] accept error: %r" % (_ex,), flush=True)
+            time.sleep(0.5)
+            continue
         if not _GATEWAY_SEMAPHORE.acquire(blocking=False):
             try: conn.close()
             except Exception: pass
             continue
         def dispatch(c=conn):
             try:
-                c.settimeout(20)
+                # v5.36：握手全程带超时（peek + SOCKS/HTTP 握手），半开连接
+                # 占不满网关；relay() 接管后改双向空闲超时，UDP 关联另有空闲判定。
+                c.settimeout(15)
                 first = c.recv(1, socket.MSG_PEEK)
-                c.settimeout(None)
                 if first == b"\x05": handle_socks(c, cfg)
                 else:
                     data = c.recv(65536)
@@ -587,10 +662,18 @@ def gateway_loop(cfg):
 
 # ---------------------------------------------------------------- exit check via own gateway
 def exit_check(cfg, timeout=12):
-    """经自己的 SOCKS 网关访问 ip-api，验证出口 IP/国家。返回 dict 或 None"""
+    """经自己的 SOCKS 网关访问 ip-api，验证出口 IP/国家。返回 dict 或 None。
+    v5.36：timeout 是总截止（不是单次 recv 超时），响应大小封顶，
+    慢滴响应拖不住健康线程、无上限响应吃不了内存；socket 必关。"""
+    _deadline = time.time() + timeout
+    def _left():
+        _r = _deadline - time.time()
+        if _r <= 0: raise TimeoutError("exit_check deadline")
+        return _r
+    s = None
     try:
-        s = socket.create_connection(("127.0.0.1", cfg["gateway_port"]), timeout=timeout)
-        s.settimeout(timeout)
+        s = socket.create_connection(("127.0.0.1", cfg["gateway_port"]), timeout=_left())
+        s.settimeout(_left())
         if cfg.get("gateway_user"):
             s.sendall(b"\x05\x01\x02")
             if s.recv(2) != b"\x05\x02": return None
@@ -605,18 +688,26 @@ def exit_check(cfg, timeout=12):
         if len(rep) < 2 or rep[1] != 0: return None
         s.sendall(b"GET /json/?fields=status,query,country,countryCode,isp,org HTTP/1.0\r\nHost: ip-api.com\r\n\r\n")
         buf = b""
-        while b"\r\n\r\n" not in buf: 
+        while b"\r\n\r\n" not in buf:
+            s.settimeout(_left())
             chunk = s.recv(4096)
             if not chunk: return None
             buf += chunk
+            if len(buf) > 65536: return None
         body = buf.split(b"\r\n\r\n", 1)[1]
         while True:
             try: return json.loads(body.decode("utf-8", "replace"))
             except Exception:
+                if len(body) > 65536: return None
+                s.settimeout(_left())
                 chunk = s.recv(4096)
                 if not chunk: return None
                 body += chunk
     except Exception: return None
+    finally:
+        try:
+            if s is not None: s.close()
+        except Exception: pass
 
 
 def _proc_running(name):
@@ -682,8 +773,12 @@ def inbound_probe(cfg, timeout=INBOUND_PROBE_TIMEOUT_SEC, do_e2e=True):
         with urllib.request.urlopen(_req, timeout=timeout) as _resp:
             _resp.read(1)
         return (True, "ok")
-    except urllib.error.HTTPError:
-        # 拿到 HTTP 响应（4xx/5xx 也是响应，Xray 拒绝纯 GET 会回 400）= 路通。
+    except urllib.error.HTTPError as _he:
+        # v5.36：区分源站响应与 Cloudflare 错误页——502/503/504/52x/530 是
+        # edge 到源站/隧道不通（假绿根源），判不通；其余 HTTP 响应（如 Xray
+        # 拒绝纯 GET 的 400）证明 edge→隧道→cloudflared→Xray 全程通。
+        if _he.code in (502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 530):
+            return (False, "tunnel_path_failed")
         return (True, "ok")
     except Exception:
         return (False, "tunnel_path_failed")
@@ -985,7 +1080,7 @@ def _preprobe(cands, timeout=2.5):
     return resp, unk
 
 
-def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None):
+def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, expect_current_ip=None):
     """target: 具体节点 dict；或 None 表示按 cc_hint 自动选最优。逐个试候选，验出口。
     手动指定目标时先探后切：目标明确无响应则拒绝切换，不断当前隧道；
     目标试连失败则回切原节点，不断网。track_switch=True 时把切换结果写进
@@ -1027,6 +1122,13 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None):
         except Exception:
             pass
     with TUNNEL.lock:
+        # v5.36：陈旧决策复核——健康重切等锁期间用户可能已手动切好，
+        # 当前节点已变就放弃本次自动切换，绝不切走手动切好的节点。
+        if expect_current_ip:
+            _cur_now = (get_state().get("current") or {}).get("ip")
+            if _cur_now and _cur_now != expect_current_ip:
+                add_event("当前节点已变更（%s），取消本次自动切换" % _cur_now)
+                return True
         nodes = enriched_pool()
         hist = get_history()
         likes = [ip for ip in get_state().get("likes", []) if ip]
@@ -1063,6 +1165,21 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None):
             # 否则不稳的节点若本身就是最优已验证节点，会“切到自己”原地重连。
             if exclude_ip:
                 nodes = [n for n in nodes if n["ip"] != exclude_ip]
+            # v5.36：回切排除期——刚切走的坏节点 30 分钟内不自动选回，
+            # 除非排除后没有已验证节点可用（保网优先）。
+            try:
+                _excl = get_state().get("excluded") or {}
+                _now_ex = time.time()
+                _excl_ips = {ip for ip, until in _excl.items()
+                             if isinstance(until, (int, float)) and until > _now_ex}
+                if _excl_ips:
+                    _kept = [n for n in nodes if n["ip"] not in _excl_ips]
+                    _had_ver = any(_is_verified(n["ip"]) for n in nodes)
+                    _kept_ver = any(_is_verified(n["ip"]) for n in _kept)
+                    if _kept and (_kept_ver or not _had_ver):
+                        nodes = _kept
+            except Exception:
+                pass
             # v5.14：已验证只认选定国家。选定国 = 国家提示（固定国家 / 连 XX 最优）
             # 或智能自动的链首（主国家）；没有提示也没有链时为全局。
             # 他国已验证不再是盲目兜底——只在选定国没有已验证时才按“国家实力”
@@ -1178,6 +1295,8 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None):
             if dev: st["current"]["dev"] = dev
             st["standby"] = None
             st["fail_count"] = 0
+            st["health"] = {"status": "ok", "fail_count": 0,
+                            "t": time.strftime("%H:%M:%S")}
             # v5.34：新连接从零开始攒稳定窗口（旧节点的成败不算到新节点头上）；
             # 连接成功即清除“连接已失效”标记。
             st["exit_stability"] = {"ip": n["ip"], "window": [], "lat_window": [], "rate": 1.0, "samples": 0, "avg_latency_ms": None, "latency_samples": 0, "unstable": False, "unstable_reason": None}
@@ -1340,6 +1459,12 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None):
                 _fail_note(None, "路由切换失败", round((time.time() - t0) * 1000), stage="flip", invalidate=False)
                 return False
             _gw = exit_check(cfg)
+            # v5.36：切后立即验证闭环——网关验证拿不到结果先短超时复查一次。
+            # 复查仍拿不到不回滚：空闲槽验出口已证明新隧道通，网关/ip-api
+            # 瞬时故障时回滚到已死的旧节点更差；提交后健康检查失败 1 次即切，
+            # 30 秒内闭环纠正。拿到结果且不符（Oracle/出口不一致）才回滚。
+            if not (_gw and _gw.get("status") == "success"):
+                _gw = exit_check(cfg, timeout=5)
             _mismatch = False
             if _gw and _gw.get("status") == "success":
                 if is_oracle_exit(_gw) or _gw.get("query") != info.get("query"):
@@ -1661,6 +1786,21 @@ def _stability_push(st, cur_ip, ok, latency_ms=None):
     return _rate, _n, _unstable
 
 
+def _mark_conn_failed(reason):
+    """v5.36：全部候选失败时停隧道并清状态，面板与流量一致，
+    不留无人监控的旧隧道顶着“未连接”继续转发。"""
+    TUNNEL, get_state, set_state = gc_common._bind("TUNNEL", "get_state", "set_state")
+    try: TUNNEL.stop()
+    except Exception: pass
+    _st = get_state()
+    _st["current"] = None; _st["standby"] = None; _st["fail_count"] = 0
+    _st["health"] = {"status": "failed", "fail_count": 0,
+                     "t": time.strftime("%H:%M:%S")}
+    _st["conn_failed"] = {"t": time.strftime("%H:%M:%S"), "reason": reason}
+    if isinstance(_st.get("dual"), dict): _st["dual"]["active_dev"] = None
+    set_state(_st)
+
+
 def _health_reswitch(cfg, cur, mode, note):
     """v5.34：健康检查触发的重切（断开/不稳共用）：先诊断，再按模式选策略。
     返回 True = 已处理（切换成功 / 手动模式等用户处理）；False = 非手动模式
@@ -1671,32 +1811,51 @@ def _health_reswitch(cfg, cur, mode, note):
     add_event, enriched_pool, get_state, set_state = gc_common._bind("add_event", "enriched_pool", "get_state", "set_state")
     _diag, _new_node = _diagnose_disconnect(cur, cfg)
     if _new_node is not None and mode != "manual":
-        _action = "已跟过去新 IP"
+        _action = "正在跟过去新 IP"
         _detail = "，同主机名新 IP %s" % _diag["ip_changed"]
     elif mode == "manual":
         _action = "等手动处理"
         _detail = ""
     elif mode == "fixed-ip":
-        _action = "已重连同一节点"
+        _action = "正在重连同一节点，失败则临时回落保网"
         _detail = "（轻探仍通）" if _diag.get("node_alive") else ""
     else:
-        _action = "已切到已验证节点"
+        _action = "正在切到已验证节点"
         _detail = "（轻探仍通）" if _diag.get("node_alive") else ""
     _diag["action"] = _action
-    _st2 = get_state(); _st2["last_disconnect"] = _diag; set_state(_st2)
+    _st2 = get_state(); _st2["last_disconnect"] = _diag
+    # v5.36：回切排除期——自动切走的坏节点 30 分钟内不自动选回，防乒乓。
+    if mode in ("auto", "fixed-country") and cur.get("ip"):
+        _excl = _st2.get("excluded") if isinstance(_st2.get("excluded"), dict) else {}
+        _excl[cur["ip"]] = time.time() + EXIT_EXCLUDE_SEC
+        _st2["excluded"] = {k: v for k, v in _excl.items()
+                            if isinstance(v, (int, float)) and v > time.time()}
+    set_state(_st2)
     add_event("[诊断] %s %s：%s%s，%s" % (_diag["ip"], note, _diag["why_text"], _detail, _action))
     if _new_node is not None and mode != "manual":
-        return bool(connect_node(cfg, _new_node))
+        return bool(connect_node(cfg, _new_node, expect_current_ip=cur.get("ip")))
     if mode == "fixed-ip":
         nodes = enriched_pool()
         tgt = next((n for n in nodes if n["ip"] == cur.get("ip")), None)
-        if tgt:
-            return bool(connect_node(cfg, tgt))
-        return False
+        if tgt and connect_node(cfg, tgt, expect_current_ip=cur.get("ip")):
+            _st3 = get_state(); _st3["fixed_fallback"] = None; set_state(_st3)
+            return True
+        # v5.36：fixed-ip 临时回落保网——同一节点连不上就先切已验证节点保网，
+        # 面板/事件明确标记，fixed IP 恢复后健康检查自动切回（见 _health_tick）。
+        add_event("fixed IP %s 不可用，临时回落到已验证节点保网" % cur.get("ip"))
+        _ok_fb = bool(connect_node(cfg, None, "", exclude_ip=cur.get("ip"),
+                                   expect_current_ip=cur.get("ip")))
+        if _ok_fb:
+            _st3 = get_state()
+            _st3["fixed_fallback"] = {"fixed_ip": cur.get("ip"),
+                                      "t": time.strftime("%H:%M:%S"),
+                                      "last_try": time.time()}
+            set_state(_st3)
+        return _ok_fb
     if mode in ("auto", "fixed-country"):
         # v5.34：自动重切排除当前节点（切到冷备，不原地重连）。
         return bool(connect_node(cfg, None, get_state().get("cc", "") if mode == "fixed-country" else "",
-                                 exclude_ip=cur.get("ip")))
+                                 exclude_ip=cur.get("ip"), expect_current_ip=cur.get("ip")))
     # manual：不切换，等用户处理；fail_count 清零（与旧行为一致）。
     add_event("手动模式：不自动切换，等面板操作")
     _st = get_state(); _st["fail_count"] = 0; set_state(_st)
@@ -1735,6 +1894,8 @@ def _health_tick(cfg, ctx):
         # “切换中”就是这么来的。只在当前节点没变时更新出口信息。
         _st = get_state(); _cur = _st.get("current")
         _st["fail_count"] = 0
+        _st["health"] = {"status": "ok", "fail_count": 0,
+                         "t": time.strftime("%H:%M:%S")}
         _drift = False
         _rate, _n, _unstable = 1.0, 0, False
         _was_direct = bool(_st.get("exit_direct"))
@@ -1822,33 +1983,69 @@ def _health_tick(cfg, ctx):
                             add_event("出口不稳定（%s），自动切换" % _detail_u)
                         _ok_u = _health_reswitch(cfg, _cur_u, _mode_u, _note)
                         if not _ok_u:
-                            _st_f = get_state()
-                            _st_f["current"] = None; _st_f["standby"] = None; _st_f["fail_count"] = 0
-                            _st_f["conn_failed"] = {"t": time.strftime("%H:%M:%S"), "reason": "出口不稳定且全部候选失败"}
-                            set_state(_st_f)
+                            _mark_conn_failed("出口不稳定且全部候选失败")
                             add_event("出口不稳定且全部候选失败，当前连接已失效（面板显示未连接）")
     else:
-        # 同上：重读最新 state 再累加失败计数，避免覆盖切换写入的状态。
-        # 若检查期间已切换到别的节点，本次结果作废，等下一轮再查新节点。
+        # v5.36：失败 1 次就处理——先立即短超时复查一次防瞬时抖动误切；
+        # 复查通过算抖动不切换，复查也失败立刻重切（不等下一个 30 秒周期，
+        # 故障窗口从约 60 秒压到一次检查 + 复查 + 切换）。重读最新 state，
+        # 避免覆盖切换写入的状态；检查/复查期间已切换则本次结果作废。
         _st = get_state(); _cur = _st.get("current")
         if _cur and _cur.get("ip") == cur.get("ip"):
-            _st["fail_count"] = _st.get("fail_count", 0) + 1
-            # v5.34/v5.35：失败也记进稳定窗口（成败 + 耗时；时通时断的出口靠成功率现形，
-            # 失败耗时不进平均延迟，见 _stability_push）。
-            _stability_push(_st, cur.get("ip"), False, _lat_ms)
-            set_state(_st)
-            add_event("健康检查失败（%d/2）" % _st["fail_count"])
-            if _st["fail_count"] >= 2:
-                mode = _st.get("mode", "manual")
-                # v5.34：断开先诊断再按模式重切（与不稳分支共用 _health_reswitch）。
-                _ok = _health_reswitch(cfg, _cur, mode, "断开")
-                if not _ok and mode != "manual":
-                    # v5.34：全部候选失败——当前连接已失效，面板不再顶着死节点显示“已连接”。
-                    _st_f = get_state()
-                    _st_f["current"] = None; _st_f["standby"] = None; _st_f["fail_count"] = 0
-                    _st_f["conn_failed"] = {"t": time.strftime("%H:%M:%S"), "reason": "全部候选失败"}
-                    set_state(_st_f)
-                    add_event("全部候选失败，当前连接已失效（面板显示未连接）")
+            _re = None
+            try:
+                _re = exit_check(cfg, timeout=5)
+            except Exception:
+                _re = None
+            _st = get_state(); _cur = _st.get("current")
+            if _cur and _cur.get("ip") == cur.get("ip"):
+                if _re and _re.get("status") == "success":
+                    # 瞬时抖动：出口实际可用，不切换。失败记进稳定窗口
+                    # （确实失败过一次，成功率照实反映），fail_count 清零。
+                    _stability_push(_st, cur.get("ip"), False, _lat_ms)
+                    _st["fail_count"] = 0
+                    _st["health"] = {"status": "ok", "fail_count": 0,
+                                     "t": time.strftime("%H:%M:%S")}
+                    set_state(_st)
+                    add_event("健康检查失败后立即复查通过（瞬时抖动），不切换")
+                else:
+                    _st["fail_count"] = _st.get("fail_count", 0) + 1
+                    # v5.34/v5.35：失败记进稳定窗口（失败耗时不进平均延迟）。
+                    _stability_push(_st, cur.get("ip"), False, _lat_ms)
+                    # v5.36：先写异常状态再切换，面板轮询立刻显示连接异常，
+                    # 不再顶着过期“已连接”和旧延时。
+                    _st["health"] = {"status": "failing", "fail_count": _st["fail_count"],
+                                     "t": time.strftime("%H:%M:%S")}
+                    set_state(_st)
+                    add_event("健康检查失败（复查亦失败），立即切换")
+                    mode = _st.get("mode", "manual")
+                    # 断开先诊断再按模式重切（与不稳分支共用 _health_reswitch；
+                    # connect_node 逐个试候选并验出口，切后立即验证、失败切下一个）。
+                    _ok = _health_reswitch(cfg, _cur, mode, "断开")
+                    if not _ok and mode != "manual":
+                        # 全部候选失败——停隧道清状态，面板与流量一致。
+                        _mark_conn_failed("全部候选失败")
+                        add_event("全部候选失败，当前连接已失效（面板显示未连接）")
+    # v5.36：fixed-ip 临时回落后自动切回——回落保网期间每 5 分钟试一次
+    # fixed IP，恢复了就切回并清标记；没恢复继续用回落节点保网。
+    if info and info.get("status") == "success":
+        try:
+            _st_fb = get_state()
+            _fb = _st_fb.get("fixed_fallback") or {}
+            _cur_fb = (_st_fb.get("current") or {}).get("ip")
+            if (_st_fb.get("mode") == "fixed-ip" and _fb.get("fixed_ip")
+                    and _cur_fb and _cur_fb != _fb.get("fixed_ip")
+                    and time.time() - float(_fb.get("last_try") or 0) >= 300):
+                _fb["last_try"] = time.time()
+                _st_fb["fixed_fallback"] = _fb; set_state(_st_fb)
+                _tgt_fb = next((x for x in enriched_pool()
+                                if x.get("ip") == _fb.get("fixed_ip")), None)
+                if _tgt_fb and connect_node(cfg, _tgt_fb, expect_current_ip=_cur_fb):
+                    _st_fb2 = get_state(); _st_fb2["fixed_fallback"] = None
+                    set_state(_st_fb2)
+                    add_event("fixed IP %s 已恢复，自动切回" % _fb.get("fixed_ip"))
+        except Exception:
+            pass
     # v5.6 自动回切：健康、智能自动、当前不在主国家时，定期看主国家有没有
     # 已验证可切换的节点，有就自动切回主国家。检查最多每 5 分钟一次、切回
     # 冷却 10 分钟；判断只做轻探（收藏验证结果 + 主国家头部节点轻探），不加重轮探。

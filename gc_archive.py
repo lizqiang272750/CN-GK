@@ -319,9 +319,13 @@ def archive_pick(data, batch, cc, now):
             continue
         cands.append((k, e))
 
+    _sel = (cc or "").upper()
     def _key(item):
         k, e = item
         country = (e.get("cc") or "").upper()
+        # v5.36：重测优先级跟选定国走（选 US 就 US 先，改选别国跟别国），
+        # 选定国之后仍 US 优先作兜底。
+        sel = 0 if _sel and country == _sel else 1
         us = 0 if country == "US" else 1
         try:
             stab = float(e.get("stability")) if e.get("stability") is not None else 0.0
@@ -338,7 +342,7 @@ def archive_pick(data, batch, cc, now):
         # 美国先；稳定分高先；验证成功次数多（活得久）先；好久没测过（last_probe 小）先。
         # 注意：不把 last_alive（连续时间戳）放进排序——它几乎永不平局，会把
         # last_probe 的轮询顶掉，好久没测过的节点就永远排不上。
-        return (us, -stab, -ok, last_probe)
+        return (sel, us, -stab, -ok, last_probe)
 
     cands.sort(key=_key)
     return cands[:batch]
@@ -371,7 +375,7 @@ def archive_add_many(nodes):
         st = get_state()
         vs = (st.get("verify_status") or {}) if isinstance(st, dict) else {}
         try:
-            hist = load_json(p("probe.json")) or {}
+            hist = load_json(p("probe.json"), {}) or {}
         except Exception:
             hist = {}
         if not isinstance(hist, dict):
@@ -383,7 +387,10 @@ def archive_add_many(nodes):
             if not isinstance(node, dict) or not node.get("ip"):
                 continue
             vrec = vs.get(node.get("ip")) or {}
-            stability = (hist.get(node.get("ip")) or {}).get("stability")
+            # v5.36：probe.json 稳定分字段是 up（不是 stability），
+            # 之前读错字段 + load_json 少默认参数，档案 stability 恒为 None。
+            _pe = hist.get(node.get("ip")) or {}
+            stability = _pe.get("up") if _pe.get("up") is not None else _pe.get("stability")
             if archive_add_entry(data, node, vrec, stability, now):
                 n += 1
         if n:

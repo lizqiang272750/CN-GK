@@ -220,11 +220,15 @@ def _normalize_node(n):
     缺失或非数值时补中性默认值，已有的值不动；返回同一 dict。
     读侧（rank_score / sync_residential / 面板渲染）也各自用 .get() 兜底，
     这里是汇合点——所有进池的节点都经过 enrich()，缺字段到这就被补齐。"""
+    if not isinstance(n, dict):
+        return n
     for _k, _d in _NODE_NUM_DEFAULTS:
         if not isinstance(n.get(_k), (int, float)):
             n[_k] = _d
-    n.setdefault("hostname", "")
-    n.setdefault("operator", "")
+    # v5.36：字符串字段一并兜底，缺 cc/country 的毒节点不能让 enrich/fetch 崩。
+    for _k in ("hostname", "operator", "cc", "country", "isp", "cfg"):
+        if not isinstance(n.get(_k), str):
+            n[_k] = n.get(_k) if isinstance(n.get(_k), str) else ""
     return n
 
 
@@ -239,6 +243,15 @@ def pool_add(node):
     if not isinstance(node, dict) or not node.get("ip"):
         return False
     try:
+        # v5.36：复活即已验证活着，dead 名单里同 IP 记录作废——否则下一次
+        # fetch_nodes 会按 dead 把刚复活的节点踢出池（复活成功 ≤5 分钟被丢）。
+        try:
+            _dead = load_json(p("dead.json"), {})
+            if isinstance(_dead, dict) and node["ip"] in _dead:
+                del _dead[node["ip"]]
+                save_json(p("dead.json"), _dead)
+        except Exception:
+            pass
         cache = p("nodes.json")
         pool = load_json(cache, [])
         if not isinstance(pool, list):
@@ -291,9 +304,15 @@ def fetch_nodes(force=False):
     for t in threads: t.start()
     for t in threads: t.join()
     fresh = []
+    _official_ok = False
     for u in API_URLS:
         r = results.get(u)
-        if isinstance(r, list): fresh.extend(r)
+        if isinstance(r, list):
+            fresh.extend(r)
+            # v5.36：只有官方源成功才算源头活着——本地/第三方镜像是旧数据，
+            # 镜像成功不能掩盖 VPN Gate 源头中断（档案维持模式该进就进）。
+            if "vpngate.net" in u and r:
+                _official_ok = True
         else: print("[fetch] 源失败 %s: %s" % (u, r), flush=True)
     if not fresh:
         _note_fetch_outcome(False)  # v5.33：全部源失败，记一笔（连续 3 轮即源头中断）
@@ -301,12 +320,13 @@ def fetch_nodes(force=False):
             print("[fetch] 全部源失败，沿用累积池（%d 个）" % len(pool), flush=True)
             return pool
         raise RuntimeError("API 返回异常（全部源失败）")
-    _note_fetch_outcome(True)  # v5.33：抓取成功，连续失败清零、中断解除
+    _note_fetch_outcome(_official_ok)  # v5.36：官方源成功才清零/解除中断
     dead = get_dead()
     by_ip = {}
     by_host = {}  # v5.10：主机名 → 池内节点（同一志愿者的稳定身份）
     for n in pool:
-        if n.get("ip") in dead: continue  # v5.8：验证失败淘汰的，48 小时内不重新进池
+        if not isinstance(n, dict) or not n.get("ip"): continue  # v5.36：毒节点剔除自愈
+        if n.get("ip") in dead and not n.get("revived"): continue  # v5.8 dead 不回池；v5.36 复活节点豁免
         n.setdefault("first_seen", now); n.setdefault("last_seen", now)
         by_ip[n["ip"]] = n
         _hn = (n.get("hostname") or "").strip()
@@ -314,8 +334,9 @@ def fetch_nodes(force=False):
             by_host[_hn] = n
     ip_changes = []  # (old_ip, new_ip, hostname)：本轮同一主机名换了 IP
     for row in fresh:
+        if not isinstance(row, dict) or not row.get("ip"): continue  # v5.36：坏行剔除
         ip = row["ip"]
-        if ip in dead: continue  # v5.8：验证失败淘汰的，48 小时内不重新进池
+        if ip in dead and ip not in by_ip: continue  # v5.8 dead 不回池；已在池（复活）保留
         if ip in by_ip:
             keep = by_ip[ip]; fs = keep.get("first_seen", now)
             keep.update(row); keep["first_seen"] = fs; keep["last_seen"] = now
@@ -435,7 +456,10 @@ def hist_get(hist, n):
 
 def enrich(nodes):
     """解码配置，补上 port/proto/tls 字段（缓存解码结果）"""
+    # v5.36：毒节点过滤——非 dict / 缺 ip 的条目直接剔除，池子自愈不崩。
+    nodes = [n for n in (nodes or []) if isinstance(n, dict) and n.get("ip")]
     cache = load_json(p("endpoints.json"), {})
+    if not isinstance(cache, dict): cache = {}
     dirty = False
     for n in nodes:
         _normalize_node(n)  # v5.34 热修复：汇合点——缺字段的旧节点到这就被补齐
@@ -491,9 +515,10 @@ def _isp_lookup(ips):
 def classify_nodes(nodes):
     """给每个节点打上 residential ∈ {True, False, None} + 归属信息，并同步家宽清单"""
     _isp_lookup, = gc_common._bind("_isp_lookup")
+    nodes = [n for n in (nodes or []) if isinstance(n, dict) and n.get("ip")]
     isp = _isp_lookup([n["ip"] for n in nodes])
     for n in nodes:
-        info = isp.get(n["ip"], {})
+        info = isp.get(n["ip"], {}) if isinstance(isp, dict) else {}
         n["isp"], n["org"], n["as"] = info.get("isp", ""), info.get("org", ""), info.get("as", "")
         hn = (n.get("hostname") or "").lower(); op = (n.get("operator") or "").lower()
         blob = (n["isp"] + " " + n["org"] + " " + n["as"]).lower()

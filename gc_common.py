@@ -81,6 +81,8 @@ EXIT_STABILITY_COOLDOWN_SEC = 300  # 不稳触发切换后 5 分钟内不再重�
 # 成功率检测看不见这种“通但不能用”，故窗口里同时记每次耗时，成功样本的
 # 平均延迟超过阈值也判不稳定。延迟复用健康检查已量到的 web_ms，不新增探测。
 EXIT_STABILITY_MAX_AVG_LATENCY_MS = 800  # 成功样本平均延迟 >800ms 判“不稳定”（样本同样至少 5 个）
+# v5.36：切走的坏节点排除期——30 分钟内不自动选回（除非无其他已验证节点），防乒乓回切。
+EXIT_EXCLUDE_SEC = 1800
 
 # v5.34：入站探测——cloudflared/Xray 组件检查与隧道端到端检查。
 # 进程名与监听端口是本机约定；探测地址（隧道公网 URL）放 config.json，
@@ -188,48 +190,98 @@ def get_config():
         print("[config] 已生成 config.json（网关/面板凭据在内，0600）", flush=True)
         return cfg
     cfg = load_json(path, None)
-    if cfg is None:
+    if cfg is None or not isinstance(cfg, dict):
         # 文件存在却读不到/解析失败 (如权限被改、内容损坏): 宁可报错退出,
         # 绝不静默重建一份新凭据——那会让网关与客户端凭据悄无声息地分家。
         raise SystemExit("[config] config.json 存在但无法读取或解析, 拒绝静默重建: " + path)
+    # v5.36：缺字段补默认值、空密码生成强密码并落盘——config 缺项不崩、
+    # 空密码不裸奔；已有凭据绝不覆盖。
+    _defaults = {
+        "gateway_port": 18500, "gateway_user": "gate",
+        "panel_port": 18787, "panel_bind": "127.0.0.1", "panel_user": "admin",
+    }
+    _changed = False
+    for _k, _v in _defaults.items():
+        if cfg.get(_k) in (None, ""):
+            cfg[_k] = _v; _changed = True
+    for _k in ("gateway_pass", "panel_pass", "panel_path"):
+        if not cfg.get(_k):
+            cfg[_k] = hashlib.sha256(os.urandom(32)).hexdigest()[:16 if _k.endswith("pass") else 10]
+            _changed = True
+    if _changed:
+        save_json(path, cfg)
+        try: os.chmod(path, 0o600)
+        except Exception: pass
+        print("[config] config.json 缺项已补齐（已有凭据未动）", flush=True)
     return cfg
 
 
-def get_state():
-    st = load_json(p("state.json"), {"mode": "manual", "cc": "", "current": None,
-                                       "fail_count": 0, "events": [],
-                                       "watch": [], "watch_interval": 900, "watch_hits": [],
-                                       "likes": [],
-                                       "dual": {"available": False, "active_dev": None, "standby_dev": None},
-                                       "standby": None})
-    # v5.12：收藏改点赞——旧 state.json 里的 favorites 迁移成 likes（只迁一次）。
-    # fav_status 是旧位置，留着兼容读（_vrec 两处取较新的一条），不再写。
-    if "likes" not in st and st.get("favorites"):
-        st["likes"] = [x for x in st["favorites"] if x]
-        try: save_json(p("state.json"), st)
-        except Exception: pass
+_STATE_LOCK = threading.RLock()  # v5.36：state 读写锁，防多线程读-改-写互相回滚
+
+_STATE_DEFAULT = {"mode": "manual", "cc": "", "current": None,
+                  "fail_count": 0, "events": [],
+                  "watch": [], "watch_interval": 900, "watch_hits": [],
+                  "likes": [],
+                  "dual": {"available": False, "active_dev": None, "standby_dev": None},
+                  "standby": None}
+
+def _heal_state(st):
+    """v5.36：state 结构自愈——根/字段类型不对时补默认值，不让所有调用方一起崩。"""
+    if not isinstance(st, dict):
+        st = {}
+    for k, v in _STATE_DEFAULT.items():
+        if k not in st:
+            st[k] = json.loads(json.dumps(v))
+    if not isinstance(st.get("mode"), str): st["mode"] = "manual"
+    if not isinstance(st.get("cc"), str): st["cc"] = ""
+    if st.get("current") is not None and not isinstance(st.get("current"), dict):
+        st["current"] = None
+    try: st["fail_count"] = int(st.get("fail_count") or 0)
+    except Exception: st["fail_count"] = 0
+    if not isinstance(st.get("events"), list): st["events"] = []
+    if not isinstance(st.get("likes"), list): st["likes"] = []
+    if not isinstance(st.get("dual"), dict):
+        st["dual"] = {"available": False, "active_dev": None, "standby_dev": None}
     return st
 
-def set_state(st): save_json(p("state.json"), st)
+def get_state():
+    with _STATE_LOCK:
+        raw = load_json(p("state.json"), json.loads(json.dumps(_STATE_DEFAULT)))
+        # v5.12：收藏改点赞——旧 state.json 里的 favorites 迁移成 likes（只迁一次）。
+        # 必须在 _heal_state 补 likes 默认值之前判断，否则永远迁不了。
+        _migrate = isinstance(raw, dict) and "likes" not in raw and bool(raw.get("favorites"))
+        st = _heal_state(raw)
+        if _migrate:
+            st["likes"] = [x for x in raw["favorites"] if x]
+            try: save_json(p("state.json"), st)
+            except Exception: pass
+        return st
+
+def set_state(st):
+    with _STATE_LOCK:
+        save_json(p("state.json"), _heal_state(st) if isinstance(st, dict) else st)
 
 
 def add_event(msg):
     get_state, set_state = _bind("get_state", "set_state")
-    st = get_state()
-    st.setdefault("events", []).append({"t": time.strftime("%H:%M:%S"), "msg": msg})
-    st["events"] = st["events"][-50:]
-    set_state(st)
+    with _STATE_LOCK:
+        st = get_state()
+        if not isinstance(st.get("events"), list): st["events"] = []
+        st["events"].append({"t": time.strftime("%H:%M:%S"), "msg": msg})
+        st["events"] = st["events"][-50:]
+        set_state(st)
     print("[event]", msg, flush=True)
 
 
 def set_switch(node, status, msg):
     """写切换状态（面板顶部横幅用）：status=connecting/success/failed/refused。"""
     get_state, set_state = _bind("get_state", "set_state")
-    st = get_state()
-    st["switch"] = {"target": node.get("ip", ""), "cc": node.get("cc", ""),
-                    "status": status, "msg": msg, "t": time.strftime("%H:%M:%S"),
-                    "ts": time.time()}
-    set_state(st)
+    with _STATE_LOCK:
+        st = get_state()
+        st["switch"] = {"target": node.get("ip", ""), "cc": node.get("cc", ""),
+                        "status": status, "msg": msg, "t": time.strftime("%H:%M:%S"),
+                        "ts": time.time()}
+        set_state(st)
 
 
 def switch_busy():
