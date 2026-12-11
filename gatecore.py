@@ -1222,8 +1222,8 @@ class Panel(BaseHTTPRequestHandler):
             rows.append("<tr%s><td>%s<b>%s</b></td><td>%s %s</td><td>%s</td><td>%s</td><td>%s ms</td><td>%s Mbps</td><td>%s</td><td>%s</td><td><span class=rank>%s</span></td>"
                         "<td>%s<form method=post action='%s/switch'><input type=hidden name=ip value='%s'><button class=sm>切换</button></form></td></tr>" % (
                 " class=cur" if is_cur else "", dot,
-                esc(n["ip"]), flag(n["cc"]), esc(n["cc"]), own, esc(n.get("proto", "")), n["ping"], round(n["speed"] / 1e6),
-                n["sessions"], cell, n["rank"], now, base, esc(n["ip"])))
+                esc(n["ip"]), flag(n["cc"]), esc(n["cc"]), own, esc(n.get("proto", "")), n.get("ping") or 200, round((n.get("speed") or 0) / 1e6),
+                n.get("sessions") or 0, cell, n.get("rank", 0), now, base, esc(n["ip"])))
         if meas_only and not rows:
             rows.append("<tr><td colspan=10 class=mut>暂无连接过 ≥3 次的节点（本机历史记录不足）。</td></tr>")
         auto_btn = ""
@@ -1557,7 +1557,7 @@ def main():
             mark = "家宽" if n.get("residential") is True else ("机房" if n.get("residential") is False else "未知")
             print("%-16s %s %-4s [%s %s] ping=%-5s speed=%6.1fMbps sess=%-4s rank=%s" % (
                 n["ip"], n["cc"], n.get("proto"), mark, (n.get("isp") or "")[:14],
-                n["ping"], n["speed"] / 1e6, n["sessions"], n["rank"]))
+                n.get("ping") or 200, (n.get("speed") or 0) / 1e6, n.get("sessions") or 0, n.get("rank", 0)))
     elif cmd == "probe":
         cc = (sys.argv[2] if len(sys.argv) > 2 else "JP").upper()
         for n in rank(enriched_pool(), cc)[:6]:

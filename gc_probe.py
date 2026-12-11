@@ -514,12 +514,23 @@ def _archive_probe_step(cfg, t_start=None):
         if verified:
             # 活过来了：回池子（重新算 48 小时，打“档案复活”标记），出档案。
             try:
+                # v5.34 热修复：回池节点必须带齐 rank/列表要用的字段。之前这里
+                # 没带 score/ping/speed/sessions，缺字段的节点一进池，rank()
+                # 就 KeyError 'score'，整个节点列表拉取失败、connect_node 也跟着
+                # 崩（2026-12-11 实测，面板“节点列表拉取失败：'score'”）。
+                # 速度用刚测到的实测值，其余给中性默认值（见 gc_nodes._normalize_node）。
+                try:
+                    _rev_spd = int((mbps or 0) * 1e6)
+                except Exception:
+                    _rev_spd = 0
                 _pool_node = {"ip": entry.get("ip"), "port": entry.get("port"),
                               "cfg": entry.get("cfg") or entry.get("config"),
                               "cc": entry.get("cc") or "",
                               "country": entry.get("country") or "",
                               "isp": entry.get("isp") or "",
-                              "first_seen": entry.get("first_seen") or now}
+                              "first_seen": entry.get("first_seen") or now,
+                              "score": 0, "ping": 200, "speed": _rev_spd,
+                              "sessions": 0, "hostname": "", "operator": "", "uptime": 0}
                 if pool_add(_pool_node):
                     data.pop(key, None)
                     revived += 1

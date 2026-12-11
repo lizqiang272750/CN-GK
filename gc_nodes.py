@@ -205,12 +205,37 @@ def evict_node(ip, reason="verify_failed"):
     return removed
 
 
+# v5.34 热修复：缺失数值字段的中性默认值。档案复活回池的节点（v5.33
+# _archive_probe_step 拼的 _pool_node）没带 score/ping/speed/sessions，
+# 缺字段的节点一进池，rank_score 读 n["score"] 直接 KeyError，整个节点
+# 列表拉取失败、connect_node 也跟着崩（2026-12-11 实测，面板报错
+# “节点列表拉取失败：'score'”、12:55:23 重切失败 current 卡住）。
+# ping 默认 200（中性偏慢，-100 分，不把复活节点直接埋到底）；score 默认 0
+#（log10(1)*100=0，只丢基础分）；speed/sessions 默认 0。
+_NODE_NUM_DEFAULTS = (("score", 0), ("ping", 200), ("speed", 0), ("sessions", 0))
+
+
+def _normalize_node(n):
+    """补齐节点缺失的数值字段（档案复活 / 旧池文件可能缺 score 等）。
+    缺失或非数值时补中性默认值，已有的值不动；返回同一 dict。
+    读侧（rank_score / sync_residential / 面板渲染）也各自用 .get() 兜底，
+    这里是汇合点——所有进池的节点都经过 enrich()，缺字段到这就被补齐。"""
+    for _k, _d in _NODE_NUM_DEFAULTS:
+        if not isinstance(n.get(_k), (int, float)):
+            n[_k] = _d
+    n.setdefault("hostname", "")
+    n.setdefault("operator", "")
+    return n
+
+
 def pool_add(node):
     """v5.33：把一个节点加回池子（档案复活用）。按 IP 去重（已在池里就刷新
     last_seen/配置/复活标记，不重复存）。回池后重新算 48 小时（last_seen=现在）。
     池子可能因此短暂超过 POOL_MAX（最多多 4 个），下次 fetch_nodes 截断时
     按新鲜度挤掉最久未见的、复活节点（last_seen 最新）不会被挤掉。
-    失败返回 False，不抛异常。"""
+    失败返回 False，不抛异常。
+    v5.34 热修复：进池前补齐数值字段（见 _normalize_node）——之前缺 score 的
+    复活节点直接存进 nodes.json，后面 rank() 一碰就 KeyError 'score'。"""
     if not isinstance(node, dict) or not node.get("ip"):
         return False
     try:
@@ -228,10 +253,11 @@ def pool_add(node):
                 n["isp"] = node.get("isp") or n.get("isp")
                 n["revived"] = True
                 n["revived_at"] = now
+                _normalize_node(n)  # v5.34 热修复：池里已有的旧条目也可能缺字段
                 save_json(cache, pool)
                 _enriched_invalidate()
                 return True
-        ent = dict(node)
+        ent = _normalize_node(dict(node))
         ent["first_seen"] = node.get("first_seen") or now
         ent["last_seen"] = now
         ent["revived"] = True
@@ -412,6 +438,7 @@ def enrich(nodes):
     cache = load_json(p("endpoints.json"), {})
     dirty = False
     for n in nodes:
+        _normalize_node(n)  # v5.34 热修复：汇合点——缺字段的旧节点到这就被补齐
         k = n["ip"]
         if k in cache:
             n.update(cache[k]); continue
@@ -493,8 +520,8 @@ def sync_residential(nodes):
                         "isp": n.get("isp", ""), "org": n.get("org", ""),
                         "hostname": n.get("hostname", ""), "operator": n.get("operator", ""),
                         "proto": n.get("proto", ""), "port": n.get("port"),
-                        "score": n["score"], "ping": n["ping"],
-                        "speed_mbps": round(n["speed"] / 1e6, 1), "sessions": n["sessions"],
+                        "score": n.get("score") or 0, "ping": n.get("ping") or 200,
+                        "speed_mbps": round((n.get("speed") or 0) / 1e6, 1), "sessions": n.get("sessions") or 0,
                         "rank": rank_score(n, hist)})
     res.sort(key=lambda x: -x["rank"])
     save_json(p("residential.json"), {"updated": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -527,10 +554,12 @@ def hist_latency(key, ms):
 def rank_score(n, hist, vstat=None):
     """可解释的排序分：API 评分/速度/延迟 + 历史成功率加权（越用越准）。
     v5.10：历史用 hist_get 兼容读（主机名 key / 旧 IP key）；vstat 传入时，
-    出口太慢（exit_timeout，有效期内）的节点降 40 分、不优先，但不淘汰。"""
-    s = math.log10(max(n["score"], 1)) * 100
-    s += min(n["speed"] / 1e6, 300) / 3.0
-    s -= n["ping"] * 0.5
+    出口太慢（exit_timeout，有效期内）的节点降 40 分、不优先，但不淘汰。
+    v5.34 热修复：score/speed/ping 用 .get() 读——档案复活等旧节点可能缺这
+    些字段，直接 [] 访问会 KeyError，整个节点列表与 connect_node 一起崩。"""
+    s = math.log10(max(n.get("score") or 0, 1)) * 100
+    s += min((n.get("speed") or 0) / 1e6, 300) / 3.0
+    s -= (n.get("ping") or 200) * 0.5
     if PREFER_RES:
         if n.get("residential") is True: s += 70
         elif n.get("residential") is False: s -= 50

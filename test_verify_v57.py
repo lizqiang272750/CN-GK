@@ -65,6 +65,8 @@ state files) like test_verified_switch.py.
   W93 v5.34: _commit_connected resets the stability window and clears conn_failed
   W94 v5.34: manual mode logs unstable once per episode and never auto-switches
   W95 v5.34: inbound probe failure does not auto-restart cloudflared/xray (report only)
+  W96 v5.34 热修复: scoreless revived node (archive revival without score/ping/speed/
+      sessions) no longer crashes rank() / node list with KeyError 'score'
 """
 import base64
 import importlib.util
@@ -2574,6 +2576,52 @@ results.append(check("W95 inbound probe failure does not auto-restart cloudflare
                      and _calls95 == []
                      and any("入口不通" in m for m in _e95.events),
                      str((_in95, _calls95, _e95.state.get("current")))))
+
+# ---------------- W96: v5.34 热修复 — 缺 score 等字段的旧节点不再让节点列表崩掉 ----------------
+# 根因（2026-12-11 实测）：v5.33 档案复活回池的 _pool_node 没带 score/ping/speed/sessions，
+# 缺字段节点一进池，rank() → rank_score 读 n["score"] 直接 KeyError 'score'，
+# 面板节点列表拉取失败（空列表）、connect_node 也跟着崩（12:55:23 重切失败、current 卡住）。
+_rev96 = {"ip": "203.0.113.81", "port": 1194, "cfg": "AAAA", "cc": "US",
+          "country": "United States", "isp": "Test ISP", "first_seen": 1000}
+# (a) rank_score / rank 对缺字段节点不抛异常，照常给分排序。
+_r96 = gc_nodes.rank_score(dict(_rev96), {})
+results.append(check("W96 rank_score tolerates a node without score/ping/speed/sessions",
+                     isinstance(_r96, float), str(_r96)))
+_ranked96 = gc_nodes.rank([dict(_rev96), dict(US1)], None)
+results.append(check("W96 rank() ranks a scoreless node instead of raising KeyError 'score'",
+                     len(_ranked96) == 2 and all("rank" in n for n in _ranked96),
+                     str(_ranked96)))
+# (b) enrich 补齐缺失字段（已有值不动）；_isp_lookup 打桩，不碰外网。
+_e96a = Env(pool=[JP], dual=True); _e96a.install()
+_orig_isp96 = gc._isp_lookup
+gc._isp_lookup = lambda ips: {}
+try:
+    _en96 = gc_nodes.enrich([dict(_rev96), dict(US1)])
+finally:
+    gc._isp_lookup = _orig_isp96
+_n96 = next(n for n in _en96 if n["ip"] == "203.0.113.81")
+results.append(check("W96 enrich backfills missing score/ping/speed/sessions with neutral defaults",
+                     _n96.get("score") == 0 and _n96.get("ping") == 200
+                     and _n96.get("speed") == 0 and _n96.get("sessions") == 0,
+                     str({k: _n96.get(k) for k in ("score", "ping", "speed", "sessions")})))
+# (c) 档案复活回池的节点自带齐全字段（写侧根治），速度用刚测到的实测值。
+_arc_reset()
+_e96 = Env(pool=[JP], dual=True); _e96.install(); _e96.set_current(JP)
+_arc96 = {"203.0.113.81|1194": _arc_entry("203.0.113.81", "US", stability=0.9, ok=5)}
+write_json("nodes_archive.json", _arc96)
+_gca._archive_invalidate()
+_e96.tun.ok_ips = {"203.0.113.81"}
+_e96.tun.exit_ok_ips = {"203.0.113.81"}
+_e96.tun.speed_mbps = {"203.0.113.81": 12.5}
+_e96.state["archive"] = {"last_step": 0}
+_p96, _r96b = _gcp._archive_probe_step({})
+_pool96j = json.load(open(os.path.join(DATA, "nodes.json")))
+_n96b = next((n for n in _pool96j if n.get("ip") == "203.0.113.81"), {})
+results.append(check("W96 revived node re-enters the pool with score/ping/speed/sessions present",
+                     (_p96, _r96b) == (1, 1)
+                     and all(k in _n96b for k in ("score", "ping", "speed", "sessions"))
+                     and _n96b.get("speed") == int(12.5 * 1e6),
+                     str((_p96, _r96b, _n96b))))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))
