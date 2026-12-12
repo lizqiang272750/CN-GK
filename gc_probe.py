@@ -133,6 +133,11 @@ def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None):
     vs[ip] = {"verified": bool(verified), "vt": time.time(), "vms": ms, "vexit": exit_ip,
               "why": why, "why_text": WHY_TEXT.get(why, "原因未知") if why else None,
               "fails": _fails, "last_ok": _last_ok, "mbps": _mbps, "ok_count": _ok_count}
+    # v5.37：verify_status 修剪——7 天前的记录删（徽标 TTL 最长 2 小时，
+    # 旧记录只剩占 state.json 体积、拖慢每次状态读写）。
+    _cut = time.time() - 7 * 86400
+    vs = {k: v for k, v in vs.items() if isinstance(v, dict)
+          and float(v.get("vt", 0) or 0) >= _cut}
     st["verify_status"] = vs
     set_state(st)
 
@@ -163,6 +168,9 @@ def _fav_verify_write(ip, verified, ms, exit_ip, why=None):
         ent["fails"] = prev_fails + 1
         ent["ok_count"] = ent.get("ok_count", 0) or 0
     fs[ip] = ent
+    _cut = time.time() - 7 * 86400
+    fs = {k: v for k, v in fs.items() if isinstance(v, dict)
+          and float(v.get("vt", 0) or 0) >= _cut}
     st["fav_status"] = fs
     vs = st.get("verify_status", {})
     vs[ip] = {"verified": bool(verified), "vt": ent["vt"], "vms": ms, "vexit": exit_ip,

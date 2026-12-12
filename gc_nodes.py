@@ -134,7 +134,10 @@ def enriched_pool(force=False):
 def _fetch_one(url):
     """抓一个源的 CSV 并解析成节点行；失败抛异常，由调用方容忍。"""
     req = urllib.request.Request(url, headers={"User-Agent": "gatecore/1.0"})
-    raw = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "replace")
+    # v5.37：响应封顶——镜像被攻破/返回超大内容时不把 1GB 的 E2 撑爆。
+    _raw_b = urllib.request.urlopen(req, timeout=20).read(32 * 1024 * 1024 + 1)
+    if len(_raw_b) > 32 * 1024 * 1024: raise RuntimeError("API 返回过大")
+    raw = _raw_b.decode("utf-8", "replace")
     lines = [l for l in raw.splitlines() if l and not l.startswith("*")]
     if len(lines) < 2: raise RuntimeError("API 返回异常")
     hdr = lines[0].lstrip("#").split(",")
@@ -403,11 +406,35 @@ def fetch_nodes(force=False):
                 if _old_ip in _favs:
                     _favs = [_new_ip if x == _old_ip else x for x in _favs]
                     _changed_favs = True
+            # v5.37：IP 变更事件防抖——志愿者域名在两个 IP 间抖动时每轮抓取
+            # 都记一条，4 秒刷 6 条灌满事件日志（2026-12-12 实测）。同一主机名
+            # 10 分钟内只记第一条，其余计数合并到下一条；收藏跟随不受影响。
+            _notify = _st.get("ip_change_notify")
+            if not isinstance(_notify, dict): _notify = {}
+            _now_ts = time.time()
+            _notify = {k: v for k, v in _notify.items()
+                       if isinstance(v, dict) and _now_ts - float(v.get("t", 0) or 0) <= 86400}
+            _msgs = []
+            for _old_ip, _new_ip, _hn in ip_changes:
+                _ent = _notify.get(_hn) or {}
+                if _now_ts - float(_ent.get("t", 0) or 0) < 600:
+                    _ent["suppressed"] = int(_ent.get("suppressed", 0) or 0) + 1
+                    _notify[_hn] = _ent
+                    continue
+                _sup = int(_ent.get("suppressed", 0) or 0)
+                _msg = "[IP变更] %s 换 IP：%s → %s" % (_hn, _old_ip, _new_ip)
+                if _sup: _msg += "（期间抖动 %d 次已合并）" % _sup
+                _msgs.append(_msg)
+                _notify[_hn] = {"t": _now_ts, "suppressed": 0}
+            if len(_notify) > 200:
+                _notify = dict(sorted(_notify.items(),
+                                      key=lambda kv: float(kv[1].get("t", 0) or 0))[-200:])
+            _st["ip_change_notify"] = _notify
             if _changed_favs:
                 _st["favorites"] = _favs
-                _set_state(_st)
-            for _old_ip, _new_ip, _hn in ip_changes:
-                _add_event("[IP变更] %s 换 IP：%s → %s" % (_hn, _old_ip, _new_ip))
+            _set_state(_st)
+            for _msg in _msgs:
+                _add_event(_msg)
         except Exception:
             pass
     return merged
@@ -460,7 +487,12 @@ def enrich(nodes):
     nodes = [n for n in (nodes or []) if isinstance(n, dict) and n.get("ip")]
     cache = load_json(p("endpoints.json"), {})
     if not isinstance(cache, dict): cache = {}
-    dirty = False
+    # v5.37：毒缓存守卫 + 修剪——非 dict 条目剔除；只留当前池内 IP，
+    # endpoints.json 不再只增不减。
+    _pool_ips = {n["ip"] for n in nodes}
+    _kept = {k: v for k, v in cache.items() if k in _pool_ips and isinstance(v, dict)}
+    dirty = len(_kept) != len(cache)
+    cache = _kept
     for n in nodes:
         _normalize_node(n)  # v5.34 热修复：汇合点——缺字段的旧节点到这就被补齐
         k = n["ip"]
@@ -494,15 +526,21 @@ PREFER_RES = os.environ.get("GATECORE_PREFER_RES", "1") != "0"
 def _isp_lookup(ips):
     """ip-api 批量查归属（isp/org/as），结果缓存 24h 到 isp.json"""
     cache = load_json(p("isp.json"), {})
+    if not isinstance(cache, dict): cache = {}
     now = int(time.time())
-    todo = [ip for ip in ips if ip not in cache or now - cache[ip].get("ts", 0) > 86400]
+    # v5.37：毒缓存守卫 + 修剪 7 天前条目，isp.json 不再只增不减。
+    cache = {k: v for k, v in cache.items()
+             if isinstance(v, dict) and now - float(v.get("ts", 0) or 0) <= 7 * 86400}
+    todo = [ip for ip in ips if ip not in cache or now - float(cache[ip].get("ts", 0) or 0) > 86400]
     for i in range(0, len(todo), 100):
         chunk = todo[i:i + 100]
         try:
             body = json.dumps([{"query": ip, "fields": "status,query,isp,org,as"} for ip in chunk]).encode()
             req = urllib.request.Request("http://ip-api.com/batch", data=body,
                                          headers={"Content-Type": "application/json", "User-Agent": "gatecore/1.0"})
-            for item in json.loads(urllib.request.urlopen(req, timeout=25).read().decode()):
+            _body_b = urllib.request.urlopen(req, timeout=25).read(4 * 1024 * 1024 + 1)
+            if len(_body_b) > 4 * 1024 * 1024: raise RuntimeError("ip-api 返回过大")
+            for item in json.loads(_body_b.decode()):
                 if item.get("status") == "success":
                     cache[item["query"]] = {"isp": item.get("isp", ""), "org": item.get("org", ""),
                                             "as": item.get("as", ""), "ts": now}
@@ -557,13 +595,26 @@ def sync_residential(nodes):
 # ---------------------------------------------------------------- history & ranking
 def get_history(): return load_json(p("history.json"), {})
 
+def _hist_prune(h):
+    """v5.37：history.json 修剪——90 天没成功过的删，总量封顶 5000（按 last_ok）。"""
+    if not isinstance(h, dict): return {}
+    _cut = time.time() - 90 * 86400
+    h = {k: v for k, v in h.items() if isinstance(v, dict)
+         and (float(v.get("last_ok", 0) or 0) >= _cut or not v.get("ok"))}
+    if len(h) > 5000:
+        h = dict(sorted(h.items(), key=lambda kv: float(kv[1].get("last_ok", 0) or 0))[-5000:])
+    return h
+
+
 def hist_update(key, ok, ms=None):
     get_history, = gc_common._bind("get_history")
-    h = get_history(); e = h.get(key, {"ok": 0, "fail": 0, "ms": None, "last_ok": 0})
+    h = _hist_prune(get_history())
+    e = h.get(key)
+    if not isinstance(e, dict): e = {"ok": 0, "fail": 0, "ms": None, "last_ok": 0}
     if ok:
-        e["ok"] += 1; e["last_ok"] = int(time.time())
-        e["ms"] = ms if e["ms"] is None else round(e["ms"] * 0.6 + ms * 0.4, 1)
-    else: e["fail"] += 1
+        e["ok"] = int(e.get("ok", 0) or 0) + 1; e["last_ok"] = int(time.time())
+        e["ms"] = ms if e.get("ms") is None else round(e["ms"] * 0.6 + ms * 0.4, 1)
+    else: e["fail"] = int(e.get("fail", 0) or 0) + 1
     h[key] = e; save_json(p("history.json"), h)
 
 
@@ -571,7 +622,9 @@ def hist_latency(key, ms):
     """记录某节点的经隧道实测时延（EWMA 平滑），供排序小权重参考。"""
     get_history, = gc_common._bind("get_history")
     if not key or not ms: return
-    h = get_history(); e = h.get(key, {"ok": 0, "fail": 0, "ms": None, "last_ok": 0})
+    h = _hist_prune(get_history())
+    e = h.get(key)
+    if not isinstance(e, dict): e = {"ok": 0, "fail": 0, "ms": None, "last_ok": 0}
     e["lat"] = int(ms) if not e.get("lat") else int(round(0.5 * e["lat"] + 0.5 * ms))
     h[key] = e; save_json(p("history.json"), h)
 
@@ -590,12 +643,13 @@ def rank_score(n, hist, vstat=None):
         elif n.get("residential") is False: s -= 50
     if str(n.get("proto", "")).startswith("udp"): s += 15  # UDP 节点免 TCP-over-TCP 闷死
     e = hist_get(hist, n)
-    if e:
-        total = e["ok"] + e["fail"]
-        if total: s += (e["ok"] / total) * 60 - (e["fail"] / total) * 30
-        if e["ms"] is not None: s -= min(e["ms"], 3000) * 0.01
+    if isinstance(e, dict) and e:
+        _ok = int(e.get("ok", 0) or 0); _fail = int(e.get("fail", 0) or 0)
+        total = _ok + _fail
+        if total: s += (_ok / total) * 60 - (_fail / total) * 30
+        if e.get("ms") is not None: s -= min(e["ms"], 3000) * 0.01
         if e.get("lat"): s += max(-20.0, min(20.0, (110.0 - e["lat"]) * 0.2))  # 经隧道实测时延：±20 封顶，只做同档微调
-        if time.time() - e.get("last_ok", 0) > 86400 and e["ok"]: s -= 10
+        if time.time() - float(e.get("last_ok", 0) or 0) > 86400 and _ok: s -= 10
     if vstat is not None:
         _v = vstat.get(n["ip"]) or {}
         try:

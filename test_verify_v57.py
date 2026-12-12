@@ -77,7 +77,7 @@ import base64
 import importlib.util
 import json
 import os
-import sys
+import sys, pathlib
 import tempfile
 import threading
 import time
@@ -1377,7 +1377,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.36" in _data53.get("ticker", "")
+                     and "v5.37" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -2837,6 +2837,61 @@ results.append(check("W105 panel shows abnormal on health fail, ticker escaped, 
                      and "信号质量" not in _html105 and "后台最近验证" in _html105,
                      str((_data105.get("health"), _data105.get("ticker")))))
 
+
+
+# ---------------- W106: v5.37 — terminal switch banner expires ----------------
+_st106 = dict(_st105)
+_st106["fail_count"] = 0
+_st106["health"] = {"status": "ok", "fail_count": 0, "t": "12:00:00"}
+_st106["current"] = _cur("203.0.113.21", "US", "United States")
+_st106["switch"] = {"target": "198.51.100.9", "cc": "US", "status": "success",
+                    "msg": "已连接 198.51.100.9（US），切换成功", "t": "01:02:03",
+                    "ts": time.time() - 3600}
+_data106 = render_api(_st106, pool=[US1, US2, JP])
+_html106 = render_panel(_st106, pool=[US1, US2, JP])
+_st106b = dict(_st106)
+_st106b["switch"] = dict(_st106["switch"], ts=time.time())
+_data106b = render_api(_st106b, pool=[US1, US2, JP])
+results.append(check("W106 stale terminal banner expires, fresh banner shows",
+                     not _data106.get("switch")
+                     and "198.51.100.9（US），切换成功" not in _html106
+                     and (_data106b.get("switch") or {}).get("status") == "success",
+                     str((_data106.get("switch"), _data106b.get("switch")))))
+
+# ---------------- W107: v5.37 — ip-change debounce + read caps guards ----------------
+import gc_nodes as _gcn107
+_src107 = pathlib.Path(_gcn107.__file__).read_text()
+results.append(check("W107 ip-change debounce and fetch/isp read caps present",
+                     "ip_change_notify" in _src107 and "期间抖动" in _src107
+                     and "32 * 1024 * 1024" in _src107 and "4 * 1024 * 1024" in _src107,
+                     "source guard"))
+
+# ---------------- W108: v5.37 — history prune + poison guards ----------------
+_old108 = time.time() - 100 * 86400
+_h108 = _gcn107._hist_prune({
+    "old|1": {"ok": 5, "fail": 0, "ms": 100, "last_ok": _old108},
+    "new|1": {"ok": 5, "fail": 0, "ms": 100, "last_ok": time.time()},
+    "bad|1": "poison",
+    "never|1": {"ok": 0, "fail": 3, "ms": None, "last_ok": 0},
+})
+_rank108 = _gcn107.rank_score({"score": 100, "speed": 1000000, "ping": 10,
+                               "ip": "203.0.113.1", "hostname": "vpn1", "port": 1},
+                              {"vpn1|1": {"ok": "bad"}})
+results.append(check("W108 history pruned, poison history does not crash rank",
+                     "old|1" not in _h108 and "bad|1" not in _h108
+                     and "new|1" in _h108 and "never|1" in _h108
+                     and isinstance(_rank108, float),
+                     str((_h108, _rank108))))
+
+# ---------------- W109: v5.37 — fixed_fallback in API + polling element ----------------
+_st109 = dict(_st106)
+_st109["fixed_fallback"] = {"fixed_ip": "203.0.113.99", "t": time.time()}
+_data109 = render_api(_st109, pool=[US1, US2, JP])
+_html109 = render_panel(_st109, pool=[US1, US2, JP])
+results.append(check("W109 fixed_fallback exposed to polling and rendered with id",
+                     (_data109.get("fixed_fallback") or {}).get("fixed_ip") == "203.0.113.99"
+                     and "id=m-fixedfb" in _html109 and "203.0.113.99" in _html109,
+                     str(_data109.get("fixed_fallback"))))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

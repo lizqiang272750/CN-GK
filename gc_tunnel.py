@@ -1507,8 +1507,13 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                 add_event("切换超时（%d 秒预算耗尽），停止尝试" % SWITCH_BUDGET_SEC)
                 break
             if try_one(n):
-                if track_switch and target is not None:
-                    set_switch(n, "success", "已连接 %s（%s），切换成功" % (n["ip"], n["cc"]))
+                # v5.37：自动切换也更新横幅——以前只有手动切换写横幅，
+                # 自动切完面板还顶着昨天的手动记录误导人。
+                if target is not None:
+                    if track_switch:
+                        set_switch(n, "success", "已连接 %s（%s），切换成功" % (n["ip"], n["cc"]))
+                else:
+                    set_switch(n, "success", "自动切换已连接 %s（%s）" % (n["ip"], n["cc"]))
                 return True
             if target is not None and n["ip"] == target["ip"]:
                 _target_fail_text = _fail["text"]
@@ -1574,6 +1579,8 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                             set_switch(target, "failed", "%s %s，已自动切换到冷备节点 %s（%s），当前连接保持" % (target["ip"], _target_fail_text, cand["ip"], cand["cc"]))
                     return True
         add_event("全部候选失败")
+        if target is None:
+            set_switch({"ip": "", "cc": ""}, "failed", "自动切换全部候选失败，当前无可用出口")
         if track_switch and target is not None:
             if _dual_kept:
                 set_switch(target, "failed", "%s %s，当前连接保持（未断网）" % (target["ip"], _target_fail_text))

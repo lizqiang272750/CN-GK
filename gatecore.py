@@ -357,6 +357,13 @@ document.querySelectorAll("[data-count]").forEach(function(el){
       setText("m-stability",stxt);
     }
     if(d.inbound&&d.inbound.text){setText("m-inbound",d.inbound.text);}
+    var fb=document.getElementById("m-fixedfb");
+    if(fb){
+      if(d.fixed_fallback&&d.fixed_fallback.fixed_ip){
+        fb.style.display="";
+        fb.textContent="⚠ fixed IP "+d.fixed_fallback.fixed_ip+" 不可用，当前为临时回落节点保网，恢复后自动切回";
+      }else{fb.style.display="none";}
+    }
     // v5.36：健康检查失败时立刻显示连接异常，不顶着过期“已连接”。
     if(d.health){
       var _failing=d.health.status==="failing";
@@ -591,6 +598,10 @@ def _api_state():
     # 切换横幅（与 do_GET 同样的状态判定：已是目标即成功，超 15 秒即超时）。
     sw = st.get("switch") or {}
     _sw_out = None
+    # v5.37：终态横幅 10 分钟过期——成功/失败记录不再永久顶在面板上。
+    if sw.get("status") and sw.get("status") != "connecting" \
+            and time.time() - float(sw.get("ts", 0) or 0) > 600:
+        sw = {}
     if sw.get("status"):
         _status = sw["status"]; _msg = sw.get("msg", ""); _t = sw.get("t", "")
         _target = sw.get("target", "")
@@ -618,7 +629,7 @@ def _api_state():
             esc(("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"))
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.36</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.37</b>" % (
         esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -683,6 +694,9 @@ def _api_state():
         "conn_failed": ({"t": _cf.get("t", ""), "reason": _cf.get("reason", "")} if _cf.get("t") else None),
         "health": {"status": (st.get("health") or {}).get("status", "ok"),
                    "fail_count": int((st.get("health") or {}).get("fail_count", 0) or 0)},
+        # v5.37：fixed-ip 临时回落进轮询，刷新与轮询同口径。
+        "fixed_fallback": ({"fixed_ip": (st.get("fixed_fallback") or {}).get("fixed_ip", "")}
+                           if (st.get("fixed_fallback") or {}).get("fixed_ip") else None),
         "current": ({
             "ip": cur.get("ip", ""), "cc": cur.get("cc", ""), "isp": ex.get("isp", ""),
             "since": cur.get("since", ""), "exit_ip": ex.get("ip", "—"),
@@ -892,7 +906,7 @@ class Panel(BaseHTTPRequestHandler):
                     or (st.get("inbound") or {}).get("ok") is False
                     or bool((st.get("conn_failed") or {}).get("t")))
         _sys_txt = "异常" if _sys_bad else "在线"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.36</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.37</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1012,9 +1026,9 @@ class Panel(BaseHTTPRequestHandler):
             # v5.36：fixed-ip 临时回落明确显示（fixed IP 不可用、当前是回落节点）。
             _fb = st.get("fixed_fallback") or {}
             if _fb.get("fixed_ip"):
-                _fb_html = "<div class=disc>⚠ fixed IP %s 不可用，当前为临时回落节点保网，恢复后自动切回</div>" % esc(_fb.get("fixed_ip"))
+                _fb_html = "<div class=disc id=m-fixedfb>⚠ fixed IP %s 不可用，当前为临时回落节点保网，恢复后自动切回</div>" % esc(_fb.get("fixed_ip"))
             else:
-                _fb_html = ""
+                _fb_html = "<div class=disc id=m-fixedfb style='display:none'></div>"
             status = status.replace("<div class=actions>", _disc_html + _exitwarn_html + _fb_html + _stab_html + _inb_html + "<div class=actions>", 1)
             # v5.36：健康检查失败时面板立刻显示异常，不顶着过期“已连接”。
             if (st.get("health") or {}).get("status") == "failing" or int(st.get("fail_count", 0) or 0) > 0:
@@ -1105,7 +1119,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.36</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.37</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1285,6 +1299,9 @@ class Panel(BaseHTTPRequestHandler):
         sw = st.get("switch") or {}
         sw_html = ""
         head_extra = ""
+        if sw.get("status") and sw.get("status") != "connecting" \
+                and time.time() - float(sw.get("ts", 0) or 0) > 600:
+            sw = {}  # v5.37：终态横幅 10 分钟过期，与 _api_state 同口径
         if sw.get("status"):
             _status = sw["status"]; _msg = sw.get("msg", ""); _t = sw.get("t", "")
             _target = sw.get("target", "")
@@ -1387,7 +1404,9 @@ class Panel(BaseHTTPRequestHandler):
                             ex["speed_t"] = time.strftime("%H:%M:%S")
                         cur["exit"] = ex; st["current"] = cur; set_state(st)
             bg(_spd)
-        elif action == "/auto": bg(connect_node, cfg, None, val("cc").upper())
+        elif action == "/auto":
+            _acc = val("cc").upper()
+            bg(connect_node, cfg, None, _acc if re.fullmatch(r"[A-Z]{2}", _acc) else "")
         elif action == "/switch":
             ip = val("ip")
             nodes = enriched_pool()
@@ -1398,7 +1417,12 @@ class Panel(BaseHTTPRequestHandler):
             else:
                 self.send_response(303); self.send_header("Location", base + "/"); self.end_headers()
         elif action == "/mode":
-            st = get_state(); st["mode"] = val("mode") or "manual"; st["cc"] = val("cc").upper()
+            # v5.37：mode/cc 白名单校验，非法值不落盘。
+            _mode = val("mode")
+            _mcc = val("cc").upper()
+            st = get_state()
+            st["mode"] = _mode if _mode in ("manual", "auto", "fixed-country", "fixed-ip") else "manual"
+            st["cc"] = _mcc if re.fullmatch(r"[A-Z]{2}", _mcc) else ""
             # v5.22：模式表单改国家时，链首同步为新国家（与 /country、/chain 一致）——
             # 链首就是主国家。之前只改 cc 不动 chain，自动回切还按旧链首（US）找节点，
             # 新国家明明已验证一堆也不切，只能等主节点死透才靠重连过去（2026-12-02 16 分钟教训）。
