@@ -5,7 +5,7 @@ import base64, csv, hashlib, io, ipaddress, json, math, os, random, re
 import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, PROBE_CC_INTERVAL_SEC, PROBE_UP_ALPHA, PROBE_MSA_ALPHA, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json, is_oracle_exit, register_mode
+from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, PROBE_CC_INTERVAL_SEC, PROBE_UP_ALPHA, PROBE_MSA_ALPHA, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json, is_oracle_exit, register_mode, IPQC_MIN_SCORE, IPQC_CACHE_TTL_SEC, IPQC_FAIL_CACHE_SEC, IPQC_TIMEOUT_SEC, IPQC_MAX_BYTES, IPQC_CACHE_MAX
 try:
     from gc_archive import ARCHIVE_BATCH, ARCHIVE_BATCH_DOWN, ARCHIVE_STEP_GAP_SEC
 except Exception:
@@ -63,14 +63,22 @@ WHY_TEXT = {
     "exit_timeout": "出口太慢",
     "exit_service": "验出口服务故障",
     "route_flip": "换路后出口不符",
+    # v5.39：ipqc 第二关不通过（隧道本身通，只是出口身份/信誉不合格）。
+    "ipqc_dc": "ipqc 非家宽（机房/骨干）",
+    "ipqc_broadcast": "ipqc 广播 IP（登记≠定位）",
+    "ipqc_lowscore": "ipqc 纯净度低分",
+    "ipqc_country": "ipqc 国家不一致",
 }
+# v5.39：ipqc 不通过不是隧道故障——不累计连续失败、不淘汰出池（节点还能用，
+# 只是不配“已验证可切换”徽标；淘汰+dead 48 小时会把选定国池子误杀空）。
+IPQC_WHYS = {"ipqc_dc", "ipqc_broadcast", "ipqc_lowscore", "ipqc_country"}
 # 不是节点的错：不累计连续失败次数，不淘汰。
 LOCAL_WHYS = {"local_dev", "local_resource", "exit_service", "route_flip"}
 # v5.10：按原因的处置分组（方案第 3 节）。
 TRANSIENT_WHYS = {"node_noresponse", "exit_dns", "exit_tcp"}  # 暂时不行：连续 2 次才淘汰，TTL 缩到 30 分钟
 PERMANENT_WHYS = {"node_auth", "node_config"}  # 永久不行：1 次直接淘汰
 EVICT_AFTER_2_WHYS = {"node_refused"} | TRANSIENT_WHYS  # 连续 2 次失败才淘汰
-NEVER_EVICT_WHYS = LOCAL_WHYS | {"exit_timeout"}  # 永不淘汰（本机/服务问题 + 出口太慢只降级）
+NEVER_EVICT_WHYS = LOCAL_WHYS | {"exit_timeout"} | IPQC_WHYS  # 永不淘汰（本机/服务问题 + 出口太慢只降级 + ipqc 不合格只摘徽标）
 TRANSIENT_TTL_SEC = 1800  # 暂时失败重验 TTL（30 分钟）
 
 
@@ -106,7 +114,161 @@ def _build_why(slot, reason):
         return "local_dev" if reason == "dev" else "node_noresponse"
 
 
-def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None):
+# ---------------------------------------------------------------- v5.39 ipqc 第二关
+def _ipqc_parse(text):
+    """解析 ipqc.cc 中文文本报告。返回 dict（score/net_type/reg_cc/loc_cc/
+    location）或 None（关键字段缺失=解析失败，调用方降级“未核验”，不淘汰）。
+    国家一致用登记/定位国码比对（可靠口径），不用归属地中文名猜。"""
+    if not text or not isinstance(text, str):
+        return None
+    m = re.search(r"纯净度评分\s*:\s*(\d{1,3})\s*/\s*100", text)
+    if not m:
+        return None
+    score = int(m.group(1))
+    if score < 0 or score > 100:
+        return None
+    m = re.search(r"网络类型\s*:\s*(.+)", text)
+    if not m:
+        return None
+    net_type = m.group(1).strip()
+    m = re.search(r"原生/广播\s*:\s*(.+)", text)
+    if not m:
+        return None
+    native_line = m.group(1).strip()
+    m2 = re.search(r"登记\s*([A-Z]{2})\s*/\s*定位\s*([A-Z]{2})", native_line)
+    if not m2:
+        return None
+    m = re.search(r"归属地\s*:\s*(.+)", text)
+    location = m.group(1).strip() if m else ""
+    return {"score": score, "net_type": net_type, "native_line": native_line,
+            "reg_cc": m2.group(1), "loc_cc": m2.group(2), "location": location}
+
+
+def _ipqc_fetch(exit_ip):
+    """GET ipqc.cc 指定 IP 报告（文本）。响应封顶、超时封顶；失败抛异常，
+    调用方降级。单独成函数供测试打补丁（经 gc_common._bind 取用）。"""
+    url = "https://ipqc.cc/?ip=%s" % urllib.request.quote(str(exit_ip))
+    req = urllib.request.Request(url, headers={"User-Agent": "gatecore/1.0"})
+    body = urllib.request.urlopen(req, timeout=IPQC_TIMEOUT_SEC).read(IPQC_MAX_BYTES + 1)
+    if len(body) > IPQC_MAX_BYTES:
+        raise RuntimeError("ipqc 返回过大")
+    return body.decode("utf-8", "replace")
+
+
+def _ipqc_cache_load(now=None):
+    """读 ipqc.json 缓存：毒记录剔除、过期修剪（成功 7 天/失败 1 小时）、
+    封顶留最新。文件坏了当空缓存，绝不崩验证循环。"""
+    now = time.time() if now is None else now
+    cache = load_json(p("ipqc.json"), {})
+    if not isinstance(cache, dict):
+        return {}
+    out = {}
+    for k, v in cache.items():
+        if not isinstance(v, dict):
+            continue
+        try:
+            ts = float(v.get("ts", 0) or 0)
+        except Exception:
+            continue
+        ttl = IPQC_FAIL_CACHE_SEC if v.get("status") == "unknown" else IPQC_CACHE_TTL_SEC
+        if now - ts <= ttl:
+            out[k] = v
+    if len(out) > IPQC_CACHE_MAX:
+        out = dict(sorted(out.items(), key=lambda kv: float(kv[1].get("ts", 0) or 0),
+                          reverse=True)[:IPQC_CACHE_MAX])
+    return out
+
+
+def _ipqc_evaluate(parsed, cc):
+    """四条标准判定：住宅家宽 + 国家一致（定位=选定国）+ 原生（登记=定位）
+    + 纯净度≥90。返回 (status, why)：pass/fail。"""
+    if "住宅家宽" not in (parsed.get("net_type") or ""):
+        return ("fail", "ipqc_dc")
+    if (parsed.get("loc_cc") or "") != cc:
+        return ("fail", "ipqc_country")
+    if (parsed.get("reg_cc") or "") != (parsed.get("loc_cc") or ""):
+        return ("fail", "ipqc_broadcast")
+    try:
+        if int(parsed.get("score", 0)) < IPQC_MIN_SCORE:
+            return ("fail", "ipqc_lowscore")
+    except Exception:
+        return ("fail", "ipqc_lowscore")
+    return ("pass", None)
+
+
+def ipqc_check(exit_ip, cc):
+    """v5.39：核验一个出口 IP（选定国 cc）。返回 info dict：
+    {status: pass/fail/unknown, score, why, why_text, net_type, reg_cc,
+     loc_cc, exit_ip, ts, cached}。
+    缓存命中（7 天内）不重复请求；换选定国时用缓存的原始字段重新判定，
+    同样不发请求。请求/解析失败：status=unknown（降级未核验、照常给徽标），
+    短缓存 1 小时防重试风暴——ipqc 挂了不能拖垮验证。"""
+    cc = (cc or "").upper()
+    now = time.time()
+    cache = _ipqc_cache_load(now)
+    ent = cache.get(exit_ip)
+    if isinstance(ent, dict) and ent.get("status") in ("pass", "fail"):
+        # 原始字段齐全：按当前选定国重新判定（缓存的是事实，判定随 cc 变）。
+        if ent.get("net_type") and ent.get("reg_cc") and ent.get("loc_cc")                 and isinstance(ent.get("score"), int):
+            status, why = _ipqc_evaluate(ent, cc)
+            return {"status": status, "score": ent.get("score"), "why": why,
+                    "why_text": WHY_TEXT.get(why) if why else None,
+                    "net_type": ent.get("net_type"), "reg_cc": ent.get("reg_cc"),
+                    "loc_cc": ent.get("loc_cc"), "exit_ip": exit_ip,
+                    "ts": ent.get("ts"), "cached": True}
+    if isinstance(ent, dict) and ent.get("status") == "unknown":
+        return {"status": "unknown", "score": None, "why": None, "why_text": None,
+                "net_type": None, "reg_cc": None, "loc_cc": None,
+                "exit_ip": exit_ip, "ts": ent.get("ts"), "cached": True}
+    try:
+        fetch, = gc_common._bind("_ipqc_fetch")
+        parsed = _ipqc_parse(fetch(exit_ip))
+        if parsed is None:
+            raise RuntimeError("ipqc 解析失败")
+    except Exception as ex:
+        print("[ipqc] 核验 %s 失败，降级未核验：%s" % (exit_ip, ex), flush=True)
+        cache[exit_ip] = {"status": "unknown", "ts": now}
+        try: save_json(p("ipqc.json"), cache)
+        except Exception: pass
+        return {"status": "unknown", "score": None, "why": None, "why_text": None,
+                "net_type": None, "reg_cc": None, "loc_cc": None,
+                "exit_ip": exit_ip, "ts": now, "cached": False}
+    status, why = _ipqc_evaluate(parsed, cc)
+    cache[exit_ip] = {"status": status, "score": parsed["score"],
+                      "net_type": parsed["net_type"], "reg_cc": parsed["reg_cc"],
+                      "loc_cc": parsed["loc_cc"], "location": parsed.get("location", ""),
+                      "ts": now}
+    if len(cache) > IPQC_CACHE_MAX:
+        cache = dict(sorted(cache.items(), key=lambda kv: float(kv[1].get("ts", 0) or 0),
+                            reverse=True)[:IPQC_CACHE_MAX])
+    try: save_json(p("ipqc.json"), cache)
+    except Exception: pass
+    return {"status": status, "score": parsed["score"], "why": why,
+            "why_text": WHY_TEXT.get(why) if why else None,
+            "net_type": parsed["net_type"], "reg_cc": parsed["reg_cc"],
+            "loc_cc": parsed["loc_cc"], "exit_ip": exit_ip, "ts": now, "cached": False}
+
+
+def _ipqc_gate(verified, exit_ip, node_cc, cc_cfg):
+    """v5.39：验证通过后、给徽标前的第二关。只核验选定国家候选；
+    非选定国/未通过隧道验证/无出口 IP 时原样返回 (verified, None, None)，
+    行为与 v5.38 一致。ipqc 不通过 → (False, why, info) 摘徽标；
+    ipqc 未核验（网站挂/超时）→ 照常给徽标，info 标记 unknown 供面板注明。"""
+    if not verified or not exit_ip or not cc_cfg:
+        return (verified, None, None)
+    if (node_cc or "").upper() != cc_cfg.upper():
+        return (verified, None, None)
+    try:
+        info = ipqc_check(exit_ip, cc_cfg)
+    except Exception:
+        return (verified, None, {"status": "unknown", "score": None, "why": None,
+                                  "why_text": None, "exit_ip": exit_ip})
+    if info.get("status") == "fail":
+        return (False, info.get("why") or "ipqc_lowscore", info)
+    return (verified, None, info)
+
+
+def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None, ipqc=None):
     """写通用验证记录 state['verify_status'][ip]（全部节点，不只收藏）：
     {verified: bool, vt: 时间戳, vms: 毫秒, vexit: 出口 IP, why: 原因码,
     why_text: 中文原因, fails: 连续失败次数, last_ok: 上次成功时间,
@@ -122,7 +284,8 @@ def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None):
         _fails = 0; _last_ok = time.time()
         _ok_count = (prev.get("ok_count", 0) or 0) + 1  # v5.33：验证成功次数（档案认“活过”用）
         _mbps = mbps if mbps is not None else prev.get("mbps")
-    elif why in LOCAL_WHYS:
+    elif why in LOCAL_WHYS or why in IPQC_WHYS:
+        # v5.39：ipqc 不合格不累计连续失败（隧道是通的，身份问题不是故障）。
         _fails = prev.get("fails", 0) or 0; _last_ok = prev.get("last_ok")
         _ok_count = prev.get("ok_count", 0) or 0
         _mbps = prev.get("mbps")
@@ -130,9 +293,13 @@ def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None):
         _fails = (prev.get("fails", 0) or 0) + 1; _last_ok = prev.get("last_ok")
         _ok_count = prev.get("ok_count", 0) or 0
         _mbps = prev.get("mbps")
+    # v5.39：ipqc 核验结果随验证记录走（面板显示纯净度分/未核验/不通过原因）；
+    # 本次没核验（非选定国/隧道失败）时沿用上次的，不拿 None 覆盖。
+    _ipqc = ipqc if ipqc is not None else prev.get("ipqc")
     vs[ip] = {"verified": bool(verified), "vt": time.time(), "vms": ms, "vexit": exit_ip,
               "why": why, "why_text": WHY_TEXT.get(why, "原因未知") if why else None,
-              "fails": _fails, "last_ok": _last_ok, "mbps": _mbps, "ok_count": _ok_count}
+              "fails": _fails, "last_ok": _last_ok, "mbps": _mbps, "ok_count": _ok_count,
+              "ipqc": _ipqc}
     # v5.37：verify_status 修剪——7 天前的记录删（徽标 TTL 最长 2 小时，
     # 旧记录只剩占 state.json 体积、拖慢每次状态读写）。
     _cut = time.time() - 7 * 86400
@@ -142,7 +309,7 @@ def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None):
     set_state(st)
 
 
-def _fav_verify_write(ip, verified, ms, exit_ip, why=None):
+def _fav_verify_write(ip, verified, ms, exit_ip, why=None, ipqc=None):
     """只更新 fav_status[ip] 里的验证字段，不动轻探字段（ok/ms/inpool/t）。
     v5.7：同时写一份到 verify_status（通用验证记录），冷备队列与主节点表
     都以 verify_status 为准、fav_status 为兼容，两处对收藏节点永远一致。
@@ -158,10 +325,12 @@ def _fav_verify_write(ip, verified, ms, exit_ip, why=None):
     ent["vexit"] = exit_ip
     ent["why"] = why
     ent["why_text"] = WHY_TEXT.get(why, "原因未知") if why else None
+    if ipqc is not None:
+        ent["ipqc"] = ipqc  # v5.39：ipqc 核验结果（面板显示用）
     if verified:
         ent["fails"] = 0; ent["last_ok"] = ent["vt"]
         ent["ok_count"] = (ent.get("ok_count", 0) or 0) + 1  # v5.33：验证成功次数（档案认“活过”用）
-    elif why in LOCAL_WHYS:
+    elif why in LOCAL_WHYS or why in IPQC_WHYS:
         ent["fails"] = prev_fails
         ent["ok_count"] = ent.get("ok_count", 0) or 0
     else:
@@ -175,7 +344,8 @@ def _fav_verify_write(ip, verified, ms, exit_ip, why=None):
     vs = st.get("verify_status", {})
     vs[ip] = {"verified": bool(verified), "vt": ent["vt"], "vms": ms, "vexit": exit_ip,
               "why": why, "why_text": ent["why_text"], "fails": ent["fails"],
-              "last_ok": ent.get("last_ok"), "ok_count": ent.get("ok_count", 0) or 0}
+              "last_ok": ent.get("last_ok"), "ok_count": ent.get("ok_count", 0) or 0,
+              "ipqc": ent.get("ipqc")}
     st["verify_status"] = vs
     set_state(st)
 
@@ -287,7 +457,10 @@ def fav_verify(cfg=None):
         info, why = TUNNEL.verify_slot(slot, cfg)
         ms = round((time.time() - t0) * 1000)
         if info and info.get("status") == "success":
-            _fav_verify_write(target_ip, True, ms, info.get("query"))
+            # v5.39：ipqc 第二关（只核验选定国；不通过摘徽标，未核验降级照常）。
+            _cc_cfg = ((get_state() or {}).get("cc") or "").upper()
+            _v, _w, _iq = _ipqc_gate(True, info.get("query"), n.get("cc"), _cc_cfg)
+            _fav_verify_write(target_ip, _v, ms, info.get("query"), _w, _iq)
         else:
             _fav_verify_write(target_ip, False, ms, None, why or "exit_tcp")
     except Exception:
@@ -383,7 +556,12 @@ def _prewarm_top(cfg):
         return False
     try:
         verified, ms, exit_ip, why, mbps = _verify_tunnel(top["ip"], top, cfg, keep_up=True)
-        _verify_write(top["ip"], verified, ms, exit_ip, why, mbps)
+        # v5.39：预热复验同样过 ipqc 第二关（队首本就是选定国已验证节点，
+        # 出口身份变质时摘徽标、不再预热它）。
+        verified, _iq_why, _iq = _ipqc_gate(verified, exit_ip, top.get("cc"), cc_cfg)
+        if _iq_why:
+            why = _iq_why
+        _verify_write(top["ip"], verified, ms, exit_ip, why, mbps, _iq)
         if verified:
             _st = get_state()
             _idle = TUNNEL.idle_slot()
@@ -528,8 +706,13 @@ def _archive_probe_step(cfg, t_start=None):
         finally:
             TUNNEL.lock.release()
         probed += 1
+        # v5.39：档案复活同样过 ipqc 第二关（选定国候选；不通过不复活、
+        # 不累计档案失败——隧道是通的，只是出口身份不合格）。
+        verified, _iq_why, _iq = _ipqc_gate(verified, exit_ip, entry.get("cc"), cc_cfg)
+        if _iq_why:
+            why = _iq_why
         try:
-            _verify_write(ip, verified, ms, exit_ip, why, mbps)
+            _verify_write(ip, verified, ms, exit_ip, why, mbps, _iq)
         except Exception:
             pass
         if verified:
@@ -560,7 +743,8 @@ def _archive_probe_step(cfg, t_start=None):
                 pass
         else:
             # 失败：本机/服务类原因不是节点的错，不累计连续失败（与 _verify_write 同口径）。
-            if why not in LOCAL_WHYS:
+            # v5.39：ipqc 不合格同样不累计（隧道通、身份不合格，不该被档案淘汰）。
+            if why not in LOCAL_WHYS and why not in IPQC_WHYS:
                 try:
                     entry["fails"] = int(entry.get("fails") or 0) + 1
                 except Exception:
@@ -840,12 +1024,23 @@ def verify_round(cfg=None, limit=None):
         finally:
             TUNNEL.lock.release()
         attempted += 1
+        # v5.39：ipqc 第二关——选定国候选隧道验证通过后、给徽标前核验出口
+        # 身份（家宽+原生+纯净度≥90+国家一致）。不通过摘徽标记原因（不淘汰、
+        # 不计熔断失败）；ipqc 未核验降级照常给徽标、面板注明。
+        verified, _iq_why, _iq = _ipqc_gate(verified, exit_ip, n.get("cc"), cc_cfg)
+        if _iq_why:
+            why = _iq_why
         if not verified:
-            failed += 1
-            if target_ip != cur_ip:
-                failed_ips.append((target_ip, why))
+            if _iq_why:
+                # ipqc 不合格：隧道其实通，不算本轮失败（熔断口径不变），不进淘汰名单。
+                if target_ip != cur_ip:
+                    failed_ips.append((target_ip, why))
+            else:
+                failed += 1
+                if target_ip != cur_ip:
+                    failed_ips.append((target_ip, why))
         # v5.12：全部写 verify_status（fav_status 只留作兼容读，不再写）。
-        _verify_write(target_ip, verified, ms, exit_ip, why, mbps)
+        _verify_write(target_ip, verified, ms, exit_ip, why, mbps, _iq)
         _mark_last(target_ip, verified)
         done += 1
     # v5.8：验证不通过的节点出池（数量不重要，必须是真实能连的）。熔断：一轮里

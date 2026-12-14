@@ -151,6 +151,20 @@ EXIT_CHECK_URL = "http://ip-api.com/json/?fields=status,query,country,countryCod
 # 面板可延长。普通模式行为与 v5.37 完全一致，本模式代码只在开启时生效。
 REGISTER_MODE_TTL_SEC = 7200  # 注册模式默认时长（秒）：2 小时，过期自动退出恢复原模式
 
+# v5.39：ipqc 第二关核验——现有验证只查隧道通不通、出口国家对不对（ip-api
+# 口径），查不出机房 IP、广播 IP（登记国≠定位国）、黑名单脏 IP。选定国家
+# 节点通过现有验证后、给“已验证可切换”徽标前，再拿出口 IP 查 ipqc.cc
+# 纯净度报告：住宅家宽 + 原生（登记=定位=选定国）+ 纯净度≥90 + 国家一致
+# 四条全过才给徽标。结果按出口 IP 缓存 7 天（ipqc.json），只核验选定国
+# 候选（量小），不新增后台循环；ipqc 挂了降级“未核验”照常给徽标，
+# 不让第三方网站变成单点故障（失败短缓存 1 小时防重试风暴）。
+IPQC_MIN_SCORE = 90            # 纯净度门槛（满分 100）
+IPQC_CACHE_TTL_SEC = 7 * 86400 # 核验结果缓存（秒）：7 天，同一出口 IP 不重复查
+IPQC_FAIL_CACHE_SEC = 3600     # 请求/解析失败的短缓存（秒）：1 小时后才重试
+IPQC_TIMEOUT_SEC = 8           # 单次请求超时（秒）
+IPQC_MAX_BYTES = 256 * 1024    # 响应读取封顶（字节）：超限判失败降级
+IPQC_CACHE_MAX = 2000          # ipqc.json 条目封顶（按时间留最新）
+
 
 def register_mode(st=None, now=None):
     """v5.38：当前生效的注册模式记录（dict）或 None。

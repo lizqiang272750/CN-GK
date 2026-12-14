@@ -306,6 +306,12 @@ class Env:
         gc.set_state = lambda st: self.state.update(st) or None
         gc.add_event = lambda msg: self.events.append(msg)
         gc.switch_busy = lambda: False
+        # v5.39：ipqc 默认桩为请求失败（降级未核验、徽标照常=v5.38 行为）；
+        # ipqc 专项测试再改写 gc._ipqc_fetch 返回录制样本。缓存每轮清掉。
+        def _ipqc_stub(ip):
+            raise RuntimeError("ipqc stub: no network in tests")
+        gc._ipqc_fetch = _ipqc_stub
+        write_json("ipqc.json", {})
         # v5.34：入站探测桩——默认入站正常；要模拟入站失败时在测试里改写
         # gc.inbound_probe（_health_tick 经 gc_common._bind 取它）。
         gc.inbound_probe = lambda cfg, do_e2e=True: (True, "ok")
@@ -1377,7 +1383,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.38" in _data53.get("ticker", "")
+                     and "v5.39" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -3051,6 +3057,128 @@ results.append(check("W116 POST register on pins exit, mode change refused, exte
                      and _st116.get("mode") == "auto"
                      and len(_connect116) == 1,
                      str((_on116, _mode116, _exp116, _connect116, _ev116))))
+
+# ---------------- W117: v5.39 — ipqc parse + four-rule evaluation ----------------
+import gc_probe as _gcp117
+_IPQC_GOOD = """  纯净度评分 : 100 / 100  [████████████████████]  【极度纯净】
+  网络类型   : 住宅家宽
+  归属地     : 美国 · New York · New York
+  原生/广播  : 疑似原生 (登记 US / 定位 US)"""
+_IPQC_DC = """  纯净度评分 : 80 / 100  [████████████████░░░░]  【纯净】
+  网络类型   : 数据中心/机房 (Oracle Cloud)
+  归属地     : 新加坡 · Singapore (Jurong East)
+  原生/广播  : 广播 IP (登记 SE / 定位 SG)"""
+_IPQC_LOW = _IPQC_GOOD.replace("100 / 100", "72 / 100")
+_IPQC_BCAST = _IPQC_GOOD.replace("疑似原生 (登记 US / 定位 US)", "广播 IP (登记 CA / 定位 US)")
+_p117 = gc._ipqc_parse(_IPQC_GOOD)
+results.append(check("W117 ipqc parse+evaluate: residential native 100 passes, dc/broadcast/low/country fail",
+                     _p117 == {"score": 100, "net_type": "住宅家宽", "native_line": "疑似原生 (登记 US / 定位 US)",
+                               "reg_cc": "US", "loc_cc": "US", "location": "美国 · New York · New York"}
+                     and _gcp117._ipqc_evaluate(_p117, "US") == ("pass", None)
+                     and _gcp117._ipqc_evaluate(gc._ipqc_parse(_IPQC_DC), "SG") == ("fail", "ipqc_dc")
+                     and _gcp117._ipqc_evaluate(gc._ipqc_parse(_IPQC_BCAST), "US") == ("fail", "ipqc_broadcast")
+                     and _gcp117._ipqc_evaluate(gc._ipqc_parse(_IPQC_LOW), "US") == ("fail", "ipqc_lowscore")
+                     and _gcp117._ipqc_evaluate(_p117, "JP") == ("fail", "ipqc_country")
+                     and gc._ipqc_parse("garbage without fields") is None
+                     and gc._ipqc_parse("") is None,
+                     str(_p117)))
+
+# ---------------- W118: v5.39 — selected-cc verify passes ipqc gate, badge + score recorded ----------------
+e = Env(dual=True); e.install(); e.set_current(JP)
+e.state["cc"] = "US"
+_probe_ok("203.0.113.21")
+e.tun.ok_ips = {"203.0.113.21"}; e.tun.exit_ok_ips = {"203.0.113.21"}
+_fetch118 = []
+gc._ipqc_fetch = lambda ip: _fetch118.append(ip) or _IPQC_GOOD
+gc.verify_round({})
+_vs118 = e.state["verify_status"].get("203.0.113.21", {})
+results.append(check("W118 ipqc pass: badge granted with score recorded, fetched once for exit IP",
+                     _vs118.get("verified") is True
+                     and (_vs118.get("ipqc") or {}).get("status") == "pass"
+                     and (_vs118.get("ipqc") or {}).get("score") == 100
+                     and _fetch118 == ["203.0.113.21"],
+                     str((_vs118, _fetch118))))
+
+# ---------------- W119: v5.39 — ipqc fail strips badge, no eviction, no fail-count ----------------
+e = Env(dual=True); e.install(); e.set_current(JP)
+e.state["cc"] = "US"
+_probe_ok("203.0.113.21")
+e.tun.ok_ips = {"203.0.113.21"}; e.tun.exit_ok_ips = {"203.0.113.21"}
+gc._ipqc_fetch = lambda ip: _IPQC_DC
+gc.verify_round({})
+_vs119 = e.state["verify_status"].get("203.0.113.21", {})
+_dead119 = {}
+try:
+    with open(os.path.join(DATA, "dead.json"), encoding="utf-8") as _f119:
+        _dead119 = json.load(_f119)
+except Exception:
+    _dead119 = {}
+results.append(check("W119 ipqc dc fail: no badge, why recorded, not evicted, fails not counted",
+                     _vs119.get("verified") is False
+                     and _vs119.get("why") == "ipqc_dc"
+                     and "ipqc" in (_vs119.get("why_text") or "")
+                     and (_vs119.get("ipqc") or {}).get("status") == "fail"
+                     and (_vs119.get("fails") or 0) == 0
+                     and "203.0.113.21" not in _dead119,
+                     str((_vs119, _dead119))))
+
+# ---------------- W120: v5.39 — ipqc fetch failure degrades to unverified, badge kept, short cache ----------------
+e = Env(dual=True); e.install(); e.set_current(JP)
+e.state["cc"] = "US"
+_probe_ok("203.0.113.21")
+e.tun.ok_ips = {"203.0.113.21"}; e.tun.exit_ok_ips = {"203.0.113.21"}
+_fetch120 = []
+def _fetch_fail120(ip):
+    _fetch120.append(ip)
+    raise RuntimeError("ipqc down")
+gc._ipqc_fetch = _fetch_fail120
+gc.verify_round({})
+_vs120 = e.state["verify_status"].get("203.0.113.21", {})
+_again120 = gc.ipqc_check("203.0.113.21", "US")
+results.append(check("W120 ipqc down: badge kept as unverified, failure short-cached (no retry storm)",
+                     _vs120.get("verified") is True
+                     and (_vs120.get("ipqc") or {}).get("status") == "unknown"
+                     and _again120.get("status") == "unknown"
+                     and _again120.get("cached") is True
+                     and _fetch120 == ["203.0.113.21"],
+                     str((_vs120, _again120, _fetch120))))
+
+# ---------------- W121: v5.39 — cache hit skips fetch; cc change re-evaluates from cache ----------------
+write_json("ipqc.json", {})
+_fetch121 = []
+gc._ipqc_fetch = lambda ip: _fetch121.append(ip) or _IPQC_GOOD
+_first121 = gc.ipqc_check("198.51.100.99", "US")
+_second121 = gc.ipqc_check("198.51.100.99", "US")
+_third121 = gc.ipqc_check("198.51.100.99", "JP")
+results.append(check("W121 ipqc cache: second check cached, other-cc verdict from cache without fetch",
+                     _first121.get("status") == "pass" and _first121.get("cached") is False
+                     and _second121.get("status") == "pass" and _second121.get("cached") is True
+                     and _third121.get("status") == "fail" and _third121.get("why") == "ipqc_country"
+                     and _fetch121 == ["198.51.100.99"],
+                     str((_first121, _second121, _third121, _fetch121))))
+
+# ---------------- W122: v5.39 — non-selected cc untouched; panel/api show ipqc score ----------------
+_fetch122 = []
+gc._ipqc_fetch = lambda ip: _fetch122.append(ip) or _IPQC_GOOD
+_gate122 = _gcp117._ipqc_gate(True, "203.0.113.21", "US", "JP")
+_now122 = time.time()
+_st122 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"],
+          "current": _cur("138.64.209.183", "JP", "Japan"),
+          "favorites": [], "fav_status": {},
+          "verify_status": {"203.0.113.21": {"verified": True, "vt": _now122, "vms": 120,
+                                             "vexit": "203.0.113.21",
+                                             "ipqc": {"status": "pass", "score": 100}}},
+          "fail_count": 0, "events": [], "watch": [], "watch_interval": 900,
+          "watch_hits": [], "likes": []}
+_data122 = render_api(_st122, pool=[US1, JP])
+_html122 = render_panel(_st122, pool=[US1, JP])
+results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel show ipqc score + v5.39",
+                     _gate122 == (True, None, None) and _fetch122 == []
+                     and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
+                     and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
+                     and "ipqc 100分" in _html122 and "v5.39" in _html122,
+                     str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
+
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

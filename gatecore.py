@@ -23,9 +23,9 @@ import gc_probe
 import gc_tunnel
 import gc_panel
 import gc_archive
-from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed
+from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, IPQC_MIN_SCORE
 from gc_nodes import _fetch_one, fetch_nodes, evict_node, pool_add, parse_remote, node_key, hist_get, enrich, enriched_pool, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
-from gc_probe import probe_node, _dev_table, _dev_mark, fav_verify, verify_round, verify_loop, wake_verify, _prewarm_top, get_probe, probe_sweep, probe_loop
+from gc_probe import probe_node, _dev_table, _dev_mark, fav_verify, verify_round, verify_loop, wake_verify, _prewarm_top, get_probe, probe_sweep, probe_loop, _ipqc_fetch, _ipqc_parse, ipqc_check
 from gc_tunnel import Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, slot_exit_check, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, auto_chain, inbound_probe
 from gc_panel import esc, flag
 # v5.33：节点档案（进入口名空间，供 gc_nodes/gc_probe 经 gc_common._bind 取用）。
@@ -250,7 +250,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
   var swLbl={"connecting":"切换中","success":"切换成功","failed":"切换失败","refused":"未切换","timeout":"切换超时"};
   function badge(v){
     if(!v)return "";
-    if(v.s==="ok")return "<span class='badge verified'>✓ 已验证可切换</span>";
+    if(v.s==="ok"){var h="<span class='badge verified'>✓ 已验证可切换</span>";if(v.ipqc)h+=" <span class=mut>"+esc(v.ipqc)+"</span>";return h;}
     if(v.s==="verifying")return "<span class='badge verifying'>验证中…</span>";
     if(v.s==="bad"){
       var h="<span class='badge bad'>隧道验证失败</span>";
@@ -273,6 +273,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
       if(r.vms!=null)live+=" <span class=mut>验证 "+r.vms+" ms</span>";
       if(r.mbps!=null)live+=" <span class=mut>速度 "+r.mbps+" Mbps</span>";
       if(r.stability!=null)live+=" <span class=mut>稳定 "+Math.round(r.stability*100)+"%</span>";
+      if(r.ipqc)live+=" <span class=mut>"+esc(r.ipqc)+"</span>";
       bts=swf;
     }
     return "<div class='qrow"+(r.is_cur?" cur":"")+"'><div><div class=qip>"+esc(r.ip)+"<small>"+sub+"</small></div></div><div class=qstat>"+dot+live+"<div class=qbtns>"+bts+"</div></div></div>";
@@ -318,7 +319,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
       setText("st-res",s.res.toLocaleString());
       setText("st-cc",s.countries.toLocaleString());
       setText("st-ver",s.verified_n+" / "+s.cc_n);
-      setText("st-cause","池子验证：已验证 "+s.cause[0]+" · 节点无响应 "+s.cause[1]+" · 出口不通 "+s.cause[2]+" · 连接被拒/认证 "+s.cause[3]+" · 本机问题 "+s.cause[4]+" · 待验证 "+s.cause[5]+(s.harvest?" · "+s.harvest:"")+(s.archive?" · "+s.archive:""));
+      setText("st-cause","池子验证：已验证 "+s.cause[0]+" · 节点无响应 "+s.cause[1]+" · 出口不通 "+s.cause[2]+" · 连接被拒/认证 "+s.cause[3]+" · 本机问题 "+s.cause[4]+" · ipqc 不合格 "+(s.cause[6]||0)+" · 待验证 "+s.cause[5]+(s.harvest?" · "+s.harvest:"")+(s.archive?" · "+s.archive:""));
     }
     var tk=document.getElementById("ticker-track");
     if(tk&&d.ticker)tk.innerHTML=d.ticker+" &nbsp;·&nbsp; "+d.ticker;
@@ -447,6 +448,22 @@ def _register_banner_text(r):
             % (r.get("exit_ip", ""), r.get("cc", ""),
                int(r.get("elapsed_sec", 0)) // 60,
                -(-int(r.get("remain_sec", 0)) // 60)))
+
+
+def _ipqc_text(rec):
+    """v5.39：ipqc 核验状态一行文本（队列/节点表/轮询共用同一口径）。
+    已核验通过显纯净度分；ipqc 挂了降级显“未核验”；不通过显原因；
+    没核验过（非选定国/旧记录）返回空串，不显示。"""
+    iq = (rec or {}).get("ipqc") if isinstance(rec, dict) else None
+    if not isinstance(iq, dict) or not iq.get("status"):
+        return ""
+    if iq.get("status") == "pass":
+        return "ipqc %s分" % iq.get("score")
+    if iq.get("status") == "unknown":
+        return "ipqc 未核验"
+    if iq.get("status") == "fail":
+        return "ipqc 不通过 · %s" % (iq.get("why_text") or "不合格")
+    return ""
 
 
 def _api_state():
@@ -596,6 +613,7 @@ def _api_state():
                        "probe_ms": _pe.get("ms") if _pe and _pe.get("ok") is True else None,
                        "vms": _vrec(ip).get("vms"),
                        "mbps": _vrec(ip).get("mbps"),
+                       "ipqc": _ipqc_text(_vrec(ip)),
                        "stability": _pe.get("up") if _pe else None})
     _cc_nodes = [n for n in nodes if (not _cc_cfg or (n.get("cc") or "").upper() == _cc_cfg)]
     _verified_n = sum(1 for n in _cc_nodes if _verified(n["ip"]))
@@ -612,7 +630,7 @@ def _api_state():
     # 统计 + 原因统计（与 do_GET 同口径）。
     res_all = sum(1 for n in nodes if n.get("residential") is True)
     cc_all = len(set(n["cc"] for n in nodes))
-    _cause_n = {"verified": 0, "noresponse": 0, "exit": 0, "refused": 0, "local": 0, "pending": 0}
+    _cause_n = {"verified": 0, "noresponse": 0, "exit": 0, "refused": 0, "local": 0, "pending": 0, "ipqc": 0}
     for _n in nodes:
         _v = _vrec(_n["ip"])
         _fresh = False
@@ -634,6 +652,8 @@ def _api_state():
                 _cause_n["refused"] += 1
             elif _w in ("local_dev", "local_resource", "exit_service"):
                 _cause_n["local"] += 1
+            elif _w.startswith("ipqc_"):
+                _cause_n["ipqc"] += 1  # v5.39：隧道通但 ipqc 身份不合格，单独计数不混进待验证
             else:
                 _cause_n["pending"] += 1
     # 切换横幅（与 do_GET 同样的状态判定：已是目标即成功，超 15 秒即超时）。
@@ -670,16 +690,17 @@ def _api_state():
             esc(("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"))
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.38</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.39</b>" % (
         esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
     for _n in nodes:
         _ip = _n["ip"]
         if _verified(_ip):
-            vmap[_ip] = {"s": "ok", "why": "", "fails": 0}
+            vmap[_ip] = {"s": "ok", "why": "", "fails": 0, "ipqc": _ipqc_text(_vrec(_ip))}
         elif _verify_failed(_ip):
-            vmap[_ip] = {"s": "bad", "why": _vwhy(_ip), "fails": _vfails(_ip)}
+            vmap[_ip] = {"s": "bad", "why": _vwhy(_ip), "fails": _vfails(_ip),
+                         "ipqc": _ipqc_text(_vrec(_ip))}
     if _verifying_ip:
         vmap[_verifying_ip] = {"s": "verifying", "why": "", "fails": 0}
     # 断开信息（结构化，JS 拼 HTML）。
@@ -764,7 +785,8 @@ def _api_state():
                   "harvest": _harvest_txt,
                   "archive": _arc_txt,
                   "cause": [_cause_n["verified"], _cause_n["noresponse"], _cause_n["exit"],
-                            _cause_n["refused"], _cause_n["local"], _cause_n["pending"]]},
+                            _cause_n["refused"], _cause_n["local"], _cause_n["pending"],
+                            _cause_n["ipqc"]]},
         "source_down": {"down": bool(_arc.get("source_down")),
                         "since": _arc.get("source_since")},
         "switch": _sw_out,
@@ -954,7 +976,7 @@ class Panel(BaseHTTPRequestHandler):
                     or register_mode_failed(st)
                     or bool((st.get("conn_failed") or {}).get("t")))
         _sys_txt = "异常" if _sys_bad else "在线"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.38</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.39</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1117,7 +1139,7 @@ class Panel(BaseHTTPRequestHandler):
         stats = """<div class=stats><div class=stat><b id=st-pool>%d</b><span>节点池</span></div><div class=stat><b class=g id=st-res>%d</b><span>家宽节点</span></div><div class=stat><b class=c id=st-cc>%d</b><span>覆盖国家</span></div><div class=stat><b class=g id=st-ver>%d / %d</b><span>已验证可切换</span></div></div>""" % (
             len(nodes), res_all, cc_all, _verified_n, _cc_n)
         # v5.10：池子按原因统计（已验证 / 节点无响应 / 出口不通 / 连接被拒·认证 / 本机问题 / 待验证）。
-        _cause_n = {"verified": 0, "noresponse": 0, "exit": 0, "refused": 0, "local": 0, "pending": 0}
+        _cause_n = {"verified": 0, "noresponse": 0, "exit": 0, "refused": 0, "local": 0, "pending": 0, "ipqc": 0}
         for _n in nodes:
             _v = _vrec(_n["ip"])
             _fresh = False
@@ -1139,6 +1161,8 @@ class Panel(BaseHTTPRequestHandler):
                     _cause_n["refused"] += 1
                 elif _w in ("local_dev", "local_resource", "exit_service"):
                     _cause_n["local"] += 1
+                elif _w.startswith("ipqc_"):
+                    _cause_n["ipqc"] += 1  # v5.39：隧道通但 ipqc 身份不合格，单独计数不混进待验证
                 else:
                     _cause_n["pending"] += 1
         # v5.17：池子动态——上次抓取的新增/移出 + 最近一次淘汰，数字动没动一眼可见。
@@ -1149,9 +1173,9 @@ class Panel(BaseHTTPRequestHandler):
             _harvest_txt = "抓取 %s 新增 %d 移出 %d" % (_hv.get("t", ""), _hv.get("added", 0) or 0, _hv.get("removed", 0) or 0)
         if _ev.get("t"):
             _harvest_txt += (" · " if _harvest_txt else "") + "淘汰 %d（%s）" % (_ev.get("n", 0) or 0, _ev.get("t", ""))
-        _cause_txt = "池子验证：已验证 %d · 节点无响应 %d · 出口不通 %d · 连接被拒/认证 %d · 本机问题 %d · 待验证 %d" % (
+        _cause_txt = "池子验证：已验证 %d · 节点无响应 %d · 出口不通 %d · 连接被拒/认证 %d · 本机问题 %d · ipqc 不合格 %d · 待验证 %d" % (
             _cause_n["verified"], _cause_n["noresponse"], _cause_n["exit"],
-            _cause_n["refused"], _cause_n["local"], _cause_n["pending"])
+            _cause_n["refused"], _cause_n["local"], _cause_n["ipqc"], _cause_n["pending"])
         if _harvest_txt:
             _cause_txt += " · " + _harvest_txt
         # v5.33：档案摘要（与 _api_state 同口径，只读内存计数器，不读档案文件）。
@@ -1167,7 +1191,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.38</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.39</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1240,6 +1264,9 @@ class Panel(BaseHTTPRequestHandler):
                         live += " <span class=mut>速度 %s Mbps</span>" % _mb2
                     if _pe and isinstance(_pe.get("up"), (int, float)):
                         live += " <span class=mut>稳定 %s%%</span>" % int(round(_pe.get("up") * 100))
+                    _iqt = _ipqc_text(_vrec(ip))
+                    if _iqt:
+                        live += " <span class=mut>%s</span>" % esc(_iqt)
                     btns = _sw
                     dot_html = "<span class=pdot style='background:#00ffa3'></span>"
                 qrows.append("<div class='qrow%s'><div><div class=qip>%s<small>%s</small></div></div><div class=qstat>%s%s<div class=qbtns>%s</div></div></div>" % (
@@ -1253,7 +1280,7 @@ class Panel(BaseHTTPRequestHandler):
             <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
             <div class=mut style='margin-bottom:10px' id=q-sum>%s</div>
             <div id=q-rows>%s</div>
-            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其余按速度从高到低排，越快越靠前，再按验证延时从低到高；速度是验证通过后在隧道上下载测出来的，10 分钟复验时刷新；稳定是轮探历史通的比例，越高越不容易掉线）；切国家后队列立刻清空、只显示新国家，验出一个进一个。智能自动 / 固定国家模式下，主节点断开时先按此队列顺延，队列为空或都不可用时回落他国已验证节点、再回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。</div></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
+            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其余按速度从高到低排，越快越靠前，再按验证延时从低到高；速度是验证通过后在隧道上下载测出来的，10 分钟复验时刷新；稳定是轮探历史通的比例，越高越不容易掉线）；切国家后队列立刻清空、只显示新国家，验出一个进一个。智能自动 / 固定国家模式下，主节点断开时先按此队列顺延，队列为空或都不可用时回落他国已验证节点、再回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。选定国节点还要过 ipqc 第二关（住宅家宽+原生 IP+纯净度≥90+国家一致）才给徽标，卡片上标纯净度分；ipqc 网站不可用时降级标“ipqc 未核验”，徽标照常。</div></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
         else:
             _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
@@ -1295,6 +1322,9 @@ class Panel(BaseHTTPRequestHandler):
                 _vrest = ""
             elif _verified(n["ip"]):
                 _vb = "<span class='badge verified'>✓ 已验证可切换</span>"
+                _iqt = _ipqc_text(_vrec(n["ip"]))
+                if _iqt:
+                    _vb += " <span class=mut>%s</span>" % esc(_iqt)
                 _vrest = ""
                 if pe and pe.get("ok") is True:
                     _vrest += " <span class=mut>轮探 %s ms</span>" % pe.get("ms")
