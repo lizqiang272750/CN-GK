@@ -148,7 +148,8 @@ def _ipqc_fetch(exit_ip):
     """GET ipqc.cc 指定 IP 报告（文本）。响应封顶、超时封顶；失败抛异常，
     调用方降级。单独成函数供测试打补丁（经 gc_common._bind 取用）。"""
     url = "https://ipqc.cc/?ip=%s" % urllib.request.quote(str(exit_ip))
-    req = urllib.request.Request(url, headers={"User-Agent": "gatecore/1.0"})
+    # ipqc 按 UA 分流：curl UA 给文本报告，其他 UA 给网页 HTML（2026-12-14 实测）
+    req = urllib.request.Request(url, headers={"User-Agent": "curl/8.5.0"})
     body = urllib.request.urlopen(req, timeout=IPQC_TIMEOUT_SEC).read(IPQC_MAX_BYTES + 1)
     if len(body) > IPQC_MAX_BYTES:
         raise RuntimeError("ipqc 返回过大")

@@ -451,7 +451,7 @@ def _register_banner_text(r):
 
 
 def _ipqc_text(rec):
-    """v5.39：ipqc 核验状态一行文本（队列/节点表/轮询共用同一口径）。
+    """v5.40：ipqc 核验状态一行文本（队列/节点表/轮询共用同一口径）。
     已核验通过显纯净度分；ipqc 挂了降级显“未核验”；不通过显原因；
     没核验过（非选定国/旧记录）返回空串，不显示。"""
     iq = (rec or {}).get("ipqc") if isinstance(rec, dict) else None
@@ -653,7 +653,7 @@ def _api_state():
             elif _w in ("local_dev", "local_resource", "exit_service"):
                 _cause_n["local"] += 1
             elif _w.startswith("ipqc_"):
-                _cause_n["ipqc"] += 1  # v5.39：隧道通但 ipqc 身份不合格，单独计数不混进待验证
+                _cause_n["ipqc"] += 1  # v5.40：隧道通但 ipqc 身份不合格，单独计数不混进待验证
             else:
                 _cause_n["pending"] += 1
     # 切换横幅（与 do_GET 同样的状态判定：已是目标即成功，超 15 秒即超时）。
@@ -690,7 +690,7 @@ def _api_state():
             esc(("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"))
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.39</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.40</b>" % (
         esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -976,7 +976,7 @@ class Panel(BaseHTTPRequestHandler):
                     or register_mode_failed(st)
                     or bool((st.get("conn_failed") or {}).get("t")))
         _sys_txt = "异常" if _sys_bad else "在线"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.39</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.40</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1162,7 +1162,7 @@ class Panel(BaseHTTPRequestHandler):
                 elif _w in ("local_dev", "local_resource", "exit_service"):
                     _cause_n["local"] += 1
                 elif _w.startswith("ipqc_"):
-                    _cause_n["ipqc"] += 1  # v5.39：隧道通但 ipqc 身份不合格，单独计数不混进待验证
+                    _cause_n["ipqc"] += 1  # v5.40：隧道通但 ipqc 身份不合格，单独计数不混进待验证
                 else:
                     _cause_n["pending"] += 1
         # v5.17：池子动态——上次抓取的新增/移出 + 最近一次淘汰，数字动没动一眼可见。
@@ -1191,7 +1191,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.39</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.40</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
