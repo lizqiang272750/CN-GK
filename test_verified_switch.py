@@ -506,7 +506,7 @@ _html = render_panel(st, pool=[JP2, JP3], path="/x/?meas=0")
 results.append(check("V8 queue shows verified badge", "✓ 已验证可切换" in _html))
 results.append(check("V8 queue is driven by verified nodes, not likes",
                      "已验证驱动" in _html, _html[_html.find("冷备队列"):][:1500]))
-results.append(check("V8 queue summary counts verified", "已验证可切换：1 个" in _html))
+results.append(check("V8 queue summary counts verified", "已验证 1 个" in _html))
 results.append(check("V8 no 'no verified' line when one is verified", "暂无已验证可切换节点" not in _html))
 st2 = dict(st, verify_status={}, likes=[])
 _html2 = render_panel(st2, pool=[JP2, JP3], path="/x/?meas=0")

@@ -265,7 +265,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
     var dot=r.verifying?"<span class=pdot style='background:#ffb020'></span>":"<span class=pdot style='background:#00ffa3'></span>";
     var live,bts;
     var swf="<form method=post action='"+BASE+"/switch'><input type=hidden name=ip value='"+esc(r.ip)+"'><button class=sm>切换</button></form>";
-    if(r.is_cur){live="<span class='badge main'>主节点</span>";bts="<span class='badge idle'>当前连接</span>";}
+    if(r.is_cur){live="<span class='badge main'>主节点</span>";if(r.ipqc)live+=" <span class=mut>"+esc(r.ipqc)+"</span>";bts="<span class='badge idle'>当前连接</span>";}
     else if(r.verifying){live="<span class='badge verifying'>验证中…</span>";bts=swf;}
     else{
       live="<span class='badge verified'>✓ 已验证可切换</span>";
@@ -451,7 +451,7 @@ def _register_banner_text(r):
 
 
 def _ipqc_text(rec):
-    """v5.40：ipqc 核验状态一行文本（队列/节点表/轮询共用同一口径）。
+    """v5.41：ipqc 核验状态一行文本（队列/节点表/轮询共用同一口径）。
     已核验通过显纯净度分；ipqc 挂了降级显“未核验”；不通过显原因；
     没核验过（非选定国/旧记录）返回空串，不显示。"""
     iq = (rec or {}).get("ipqc") if isinstance(rec, dict) else None
@@ -464,6 +464,38 @@ def _ipqc_text(rec):
     if iq.get("status") == "fail":
         return "ipqc 不通过 · %s" % (iq.get("why_text") or "不合格")
     return ""
+
+
+def _queue_with_current(queue_nodes, nodes, cur, cc_cfg=""):
+    """v5.41：冷备队列强制包含当前节点（置顶）。当前节点徽标被 ipqc 摘掉/
+    过期时也不能从队列消失——用户要一眼看到全部节点、哪个在用、哪两个能切。"""
+    if not cur or not cur.get("ip"):
+        return queue_nodes
+    if cc_cfg and (cur.get("cc") or "").upper() != cc_cfg:
+        return queue_nodes  # 当前是他国兜底节点时不进选定国队列（v5.23 口径不变）
+    _cip = cur.get("ip")
+    _rest = [n for n in queue_nodes if n.get("ip") != _cip]
+    _curn = next((n for n in queue_nodes if n.get("ip") == _cip), None) \
+        or next((n for n in nodes if n.get("ip") == _cip), None) \
+        or {"ip": _cip, "cc": cur.get("cc", ""), "isp": (cur.get("exit") or {}).get("isp", "")}
+    return [_curn] + _rest
+
+
+def _ipqc_register_block(st, ex):
+    """v5.41：注册模式开启前 ipqc 必须通过。选定国出口不合格→拒绝并记事件；
+    未核验（ipqc 不可用降级）→允许但记事件注明；非选定国不拦。"""
+    _cc = (st.get("cc") or "").upper()
+    _ecc = (ex.get("cc") or "").upper()
+    if not _cc or _ecc != _cc:
+        return False
+    _iq = ipqc_check(ex.get("ip"), _cc)
+    if _iq.get("status") == "fail":
+        add_event("注册模式开启失败：当前出口 %s ipqc 不合格（%s），先切到冷备队列 ipqc 通过的节点再开"
+                  % (ex.get("ip"), _iq.get("why_text") or "不合格"))
+        return True
+    if _iq.get("status") == "unknown":
+        add_event("注册模式：当前出口 ipqc 未核验（ipqc 不可用降级），照常开启，请自行确认出口质量")
+    return False
 
 
 def _api_state():
@@ -594,6 +626,7 @@ def _api_state():
         queue_nodes = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
     else:
         queue_nodes = sorted(_verified_nodes, key=_qkey)
+    queue_nodes = _queue_with_current(queue_nodes, nodes, cur, _cc_cfg)
     prb_q = get_probe()
     _qrows = []
     _pos = 0
@@ -618,7 +651,8 @@ def _api_state():
     _cc_nodes = [n for n in nodes if (not _cc_cfg or (n.get("cc") or "").upper() == _cc_cfg)]
     _verified_n = sum(1 for n in _cc_nodes if _verified(n["ip"]))
     if _verified_n:
-        qsum = "已验证可切换：%d 个（点切换基本秒连）" % _verified_n
+        qsum = "已验证 %d 个 · 当前 %d + 冷备 %d（点切换基本秒连）" % (
+            _verified_n, 1 if cur else 0, max(0, len(queue_nodes) - (1 if cur else 0)))
     else:
         # v5.23：选定国暂无已验证——说清正在验证（第几个），并说明断开仍会兜底。
         _vprog = ""
@@ -653,7 +687,7 @@ def _api_state():
             elif _w in ("local_dev", "local_resource", "exit_service"):
                 _cause_n["local"] += 1
             elif _w.startswith("ipqc_"):
-                _cause_n["ipqc"] += 1  # v5.40：隧道通但 ipqc 身份不合格，单独计数不混进待验证
+                _cause_n["ipqc"] += 1  # v5.41：隧道通但 ipqc 身份不合格，单独计数不混进待验证
             else:
                 _cause_n["pending"] += 1
     # 切换横幅（与 do_GET 同样的状态判定：已是目标即成功，超 15 秒即超时）。
@@ -690,7 +724,7 @@ def _api_state():
             esc(("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"))
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.40</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.41</b>" % (
         esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -976,7 +1010,7 @@ class Panel(BaseHTTPRequestHandler):
                     or register_mode_failed(st)
                     or bool((st.get("conn_failed") or {}).get("t")))
         _sys_txt = "异常" if _sys_bad else "在线"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.40</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.41</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1162,7 +1196,7 @@ class Panel(BaseHTTPRequestHandler):
                 elif _w in ("local_dev", "local_resource", "exit_service"):
                     _cause_n["local"] += 1
                 elif _w.startswith("ipqc_"):
-                    _cause_n["ipqc"] += 1  # v5.40：隧道通但 ipqc 身份不合格，单独计数不混进待验证
+                    _cause_n["ipqc"] += 1  # v5.41：隧道通但 ipqc 身份不合格，单独计数不混进待验证
                 else:
                     _cause_n["pending"] += 1
         # v5.17：池子动态——上次抓取的新增/移出 + 最近一次淘汰，数字动没动一眼可见。
@@ -1191,7 +1225,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.40</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.41</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1226,6 +1260,7 @@ class Panel(BaseHTTPRequestHandler):
             queue_nodes = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
         else:
             queue_nodes = sorted(_verified_nodes, key=_qkey)
+        queue_nodes = _queue_with_current(queue_nodes, nodes, cur, _cc_cfg)
         queue_card = ""
         if queue_nodes:
             qrows = []
@@ -1245,6 +1280,9 @@ class Panel(BaseHTTPRequestHandler):
                 _sw = "<form method=post action='%s/switch'><input type=hidden name=ip value='%s'><button class=sm>切换</button></form>" % (base, esc(ip))
                 if is_cur:
                     live = "<span class='badge main'>主节点</span>"
+                    _iqt_cur = _ipqc_text(_vrec(ip))
+                    if _iqt_cur:
+                        live += " <span class=mut>%s</span>" % esc(_iqt_cur)
                     btns = "<span class='badge idle'>当前连接</span>"
                     dot_html = "<span class=pdot style='background:#00ffa3'></span>"
                 elif _verifying_ip and ip == _verifying_ip:
@@ -1272,7 +1310,8 @@ class Panel(BaseHTTPRequestHandler):
                 qrows.append("<div class='qrow%s'><div><div class=qip>%s<small>%s</small></div></div><div class=qstat>%s%s<div class=qbtns>%s</div></div></div>" % (
                     " cur" if is_cur else "", esc(ip), sub, dot_html, live, btns))
             if _verified_n:
-                qsum = "已验证可切换：%d 个（点切换基本秒连）" % _verified_n
+                qsum = "已验证 %d 个 · 当前 %d + 冷备 %d（点切换基本秒连）" % (
+                    _verified_n, 1 if cur else 0, max(0, len(queue_nodes) - (1 if cur else 0)))
             else:
                 qsum = "%s 暂无已验证节点；主节点断开时仍会自动切到其他国家已验证节点兜底，不断网" % (_cc_cfg or "全局")
             _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
@@ -1505,6 +1544,8 @@ class Panel(BaseHTTPRequestHandler):
                     or st.get("exit_direct"):
                 # 只能在当前出口已验证（有实测出口、健康正常、非 E2 直连）时开启。
                 add_event("注册模式开启失败：当前出口未验证（无连接/健康异常/E2 直连），先连上已验证节点再开")
+            elif _ipqc_register_block(st, _ex):
+                pass  # v5.41：ipqc 不合格拒绝钉死，事件已在函数内记。
             else:
                 _now = time.time()
                 st["register_mode"] = {

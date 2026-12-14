@@ -8,7 +8,7 @@ import shutil
 import gc_common
 from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed
 from gc_nodes import rank_score, hist_get
-from gc_probe import _dev_mark, _dev_table, _verify_write, fav_verify, WHY_TEXT
+from gc_probe import _dev_mark, _dev_table, _verify_write, fav_verify, WHY_TEXT, ipqc_check
 
 class Router:
     """封装 ip rule/route 操作；所有方法失败返回 False，绝不抛异常。"""
@@ -2180,6 +2180,42 @@ def _health_tick(cfg, ctx):
                         # 全部候选失败——停隧道清状态，面板与流量一致。
                         _mark_conn_failed("全部候选失败")
                         add_event("全部候选失败，当前连接已失效（面板显示未连接）")
+    # v5.41：当前出口 ipqc 不合格（未确认家宽/机房/广播/低分）且冷备里有
+    # 已验证合格节点时，自动切过去——ipqc 关不能只拦新徽标、放任已连上的
+    # 不合格节点一直坐着。走 7 天缓存不增加请求；10 分钟冷却防反复切；
+    # 手动/fixed-ip 模式只记事件不切；没有合格冷备不乱切（保网优先）。
+    if info and info.get("status") == "success" and not _drift and not _unstable:
+        try:
+            _st_q = get_state(); _cur_q = _st_q.get("current") or {}
+            _cc_q = (_st_q.get("cc") or "").upper()
+            _ex_q = _cur_q.get("exit") or {}
+            if (_cc_q and (_ex_q.get("cc") or "").upper() == _cc_q
+                    and _cur_q.get("ip") == cur.get("ip") and _ex_q.get("ip")
+                    and time.time() - float(_st_q.get("last_ipqc_switch", 0) or 0) >= 600):
+                _iq_q = ipqc_check(_ex_q.get("ip"), _cc_q)
+                if _iq_q.get("status") == "fail":
+                    _vs_q = _st_q.get("verify_status", {}) or {}
+                    _has_ready = any(
+                        isinstance(v, dict) and v.get("verified") is True
+                        and ip != _cur_q.get("ip")
+                        and time.time() - float(v.get("vt", 0) or 0) < VERIFY_TTL_SEC
+                        for ip, v in _vs_q.items())
+                    _mode_q = _st_q.get("mode", "manual")
+                    if _has_ready and _mode_q not in ("manual", "fixed-ip"):
+                        _st_q["last_ipqc_switch"] = time.time(); set_state(_st_q)
+                        add_event("当前出口 %s ipqc 不合格（%s），自动切到冷备合格节点"
+                                  % (_ex_q.get("ip"), _iq_q.get("why_text") or "不合格"))
+                        _health_reswitch(cfg, _cur_q, _mode_q, "ipqc 不合格")
+                    elif not _st_q.get("ipqc_cur_noted"):
+                        _st_q["ipqc_cur_noted"] = _ex_q.get("ip"); set_state(_st_q)
+                        add_event("当前出口 %s ipqc 不合格（%s），%s"
+                                  % (_ex_q.get("ip"), _iq_q.get("why_text") or "不合格",
+                                     "手动模式不自动切换" if _mode_q in ("manual", "fixed-ip")
+                                     else "暂无合格冷备，保网不切"))
+                elif _st_q.get("ipqc_cur_noted"):
+                    _st_q["ipqc_cur_noted"] = None; set_state(_st_q)
+        except Exception as _ex_qq:
+            print("[health] ipqc current check error:", _ex_qq, flush=True)
     # v5.36：fixed-ip 临时回落后自动切回——回落保网期间每 5 分钟试一次
     # fixed IP，恢复了就切回并清标记；没恢复继续用回落节点保网。
     if info and info.get("status") == "success":

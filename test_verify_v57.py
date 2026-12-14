@@ -306,7 +306,7 @@ class Env:
         gc.set_state = lambda st: self.state.update(st) or None
         gc.add_event = lambda msg: self.events.append(msg)
         gc.switch_busy = lambda: False
-        # v5.40：ipqc 默认桩为请求失败（降级未核验、徽标照常=v5.38 行为）；
+        # v5.41：ipqc 默认桩为请求失败（降级未核验、徽标照常=v5.38 行为）；
         # ipqc 专项测试再改写 gc._ipqc_fetch 返回录制样本。缓存每轮清掉。
         def _ipqc_stub(ip):
             raise RuntimeError("ipqc stub: no network in tests")
@@ -1316,8 +1316,8 @@ _st49 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"], "current": _cur("203
          "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
 _html49 = render_panel(_st49, pool=[US1, US2, JP], path="/x/?meas=0")
 results.append(check("W49 queue is empty (no JP fallback) when the selected country has no verified node",
-                     "已回落" not in _html49 and '<div id=q-rows></div>' in _html49
-                     and "暂无已验证可切换节点" in _html49, _html49[:2000]))
+                     "已回落" not in _html49 and "当前连接" in _html49
+                     and "暂无已验证节点" in _html49, _html49[:2000]))
 
 # ---------------- W50: v5.14 — panel queue shows only the selected country when it has verified nodes ----------------
 _now50 = time.time()
@@ -1328,7 +1328,7 @@ _st50 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"], "current": _cur("203
          "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": []}
 _html50 = render_panel(_st50, pool=[US1, US2, JP], path="/x/?meas=0")
 results.append(check("W50 queue shows only the selected country when it has verified nodes",
-                     "已验证可切换：1 个" in _html50 and "已回落" not in _html50, _html50[:2000]))
+                     "已验证 1 个 · 当前 1 + 冷备 0" in _html50 and "已回落" not in _html50, _html50[:2000]))
 
 # ---------------- W51: v5.14 — country selector shows per-country total/verified and the two links ----------------
 _now51 = time.time()
@@ -1383,7 +1383,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.40" in _data53.get("ticker", "")
+                     and "v5.41" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -1527,8 +1527,8 @@ _data61 = render_api(_st61, pool=_pool61)
 _rows61 = [r["ip"] for r in _data61.get("queue", {}).get("rows", [])]
 _vms61 = [r.get("vms") for r in _data61.get("queue", {}).get("rows", [])]
 results.append(check("W61 queue sorted by verification latency (fastest first, rank ignored)",
-                     _rows61 == ["203.0.113.42", "203.0.113.43", "203.0.113.41", "203.0.113.44"]
-                     and _vms61 == [150, 300, 500, None],
+                     _rows61 == ["203.0.113.44", "203.0.113.42", "203.0.113.43", "203.0.113.41"]
+                     and _vms61 == [None, 150, 300, 500],
                      str((_rows61, _vms61))))
 
 # ---------------- W62: v5.23 — cold queue shows only the selected country, no fallback display ----------------
@@ -3058,7 +3058,7 @@ results.append(check("W116 POST register on pins exit, mode change refused, exte
                      and len(_connect116) == 1,
                      str((_on116, _mode116, _exp116, _connect116, _ev116))))
 
-# ---------------- W117: v5.40 — ipqc parse + four-rule evaluation ----------------
+# ---------------- W117: v5.41 — ipqc parse + four-rule evaluation ----------------
 import gc_probe as _gcp117
 _IPQC_GOOD = """  纯净度评分 : 100 / 100  [████████████████████]  【极度纯净】
   网络类型   : 住宅家宽
@@ -3083,7 +3083,7 @@ results.append(check("W117 ipqc parse+evaluate: residential native 100 passes, d
                      and gc._ipqc_parse("") is None,
                      str(_p117)))
 
-# ---------------- W118: v5.40 — selected-cc verify passes ipqc gate, badge + score recorded ----------------
+# ---------------- W118: v5.41 — selected-cc verify passes ipqc gate, badge + score recorded ----------------
 e = Env(dual=True); e.install(); e.set_current(JP)
 e.state["cc"] = "US"
 _probe_ok("203.0.113.21")
@@ -3099,7 +3099,7 @@ results.append(check("W118 ipqc pass: badge granted with score recorded, fetched
                      and _fetch118 == ["203.0.113.21"],
                      str((_vs118, _fetch118))))
 
-# ---------------- W119: v5.40 — ipqc fail strips badge, no eviction, no fail-count ----------------
+# ---------------- W119: v5.41 — ipqc fail strips badge, no eviction, no fail-count ----------------
 e = Env(dual=True); e.install(); e.set_current(JP)
 e.state["cc"] = "US"
 _probe_ok("203.0.113.21")
@@ -3122,7 +3122,7 @@ results.append(check("W119 ipqc dc fail: no badge, why recorded, not evicted, fa
                      and "203.0.113.21" not in _dead119,
                      str((_vs119, _dead119))))
 
-# ---------------- W120: v5.40 — ipqc fetch failure degrades to unverified, badge kept, short cache ----------------
+# ---------------- W120: v5.41 — ipqc fetch failure degrades to unverified, badge kept, short cache ----------------
 e = Env(dual=True); e.install(); e.set_current(JP)
 e.state["cc"] = "US"
 _probe_ok("203.0.113.21")
@@ -3143,7 +3143,7 @@ results.append(check("W120 ipqc down: badge kept as unverified, failure short-ca
                      and _fetch120 == ["203.0.113.21"],
                      str((_vs120, _again120, _fetch120))))
 
-# ---------------- W121: v5.40 — cache hit skips fetch; cc change re-evaluates from cache ----------------
+# ---------------- W121: v5.41 — cache hit skips fetch; cc change re-evaluates from cache ----------------
 write_json("ipqc.json", {})
 _fetch121 = []
 gc._ipqc_fetch = lambda ip: _fetch121.append(ip) or _IPQC_GOOD
@@ -3157,7 +3157,7 @@ results.append(check("W121 ipqc cache: second check cached, other-cc verdict fro
                      and _fetch121 == ["198.51.100.99"],
                      str((_first121, _second121, _third121, _fetch121))))
 
-# ---------------- W122: v5.40 — non-selected cc untouched; panel/api show ipqc score ----------------
+# ---------------- W122: v5.41 — non-selected cc untouched; panel/api show ipqc score ----------------
 _fetch122 = []
 gc._ipqc_fetch = lambda ip: _fetch122.append(ip) or _IPQC_GOOD
 _gate122 = _gcp117._ipqc_gate(True, "203.0.113.21", "US", "JP")
@@ -3172,12 +3172,45 @@ _st122 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"],
           "watch_hits": [], "likes": []}
 _data122 = render_api(_st122, pool=[US1, JP])
 _html122 = render_panel(_st122, pool=[US1, JP])
-results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel show ipqc score + v5.40",
+results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel show ipqc score + v5.41",
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.40" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.41" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
+
+
+# ---------------- W123: v5.41 — current node always in queue; register ipqc gate ----------------
+_now123 = time.time()
+_st123 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"],
+          "current": _cur("203.0.113.22", "US", "United States"),
+          "favorites": [], "fav_status": {},
+          "verify_status": {
+              "203.0.113.21": {"verified": True, "vt": _now123, "vms": 120,
+                               "vexit": "203.0.113.21",
+                               "ipqc": {"status": "pass", "score": 100}},
+              "203.0.113.22": {"verified": False, "vt": _now123, "why": "ipqc_dc",
+                               "why_text": "ipqc 不合格",
+                               "ipqc": {"status": "fail", "score": 96,
+                                        "why_text": "非住宅家宽"}}},
+          "fail_count": 0, "events": [], "watch": [], "watch_interval": 900,
+          "watch_hits": [], "likes": []}
+_data123 = render_api(_st123, pool=[US1, US2])
+_rows123 = _data123.get("queue", {}).get("rows") or []
+_html123 = render_panel(_st123, pool=[US1, US2])
+_gc123 = gc
+_orig_iq123 = _gc123.ipqc_check
+_gc123.ipqc_check = lambda ip, cc: {"status": "fail", "why_text": "非住宅家宽"}
+_block123 = _gc123._ipqc_register_block({"cc": "US"}, {"ip": "203.0.113.22", "cc": "US"})
+_gc123.ipqc_check = _orig_iq123
+results.append(check("W123 current node pinned in queue with ipqc fail shown; register blocked",
+                     len(_rows123) == 2 and _rows123[0].get("ip") == "203.0.113.22"
+                     and _rows123[0].get("is_cur") is True
+                     and "不通过" in (_rows123[0].get("ipqc") or "")
+                     and "当前 1 + 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
+                     and "203.0.113.22" in _html123 and "当前连接" in _html123
+                     and _block123 is True and "v5.41" in _html123,
+                     str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
 print()
