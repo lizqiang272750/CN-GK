@@ -6,7 +6,7 @@ import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit
+from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed
 from gc_nodes import rank_score, hist_get
 from gc_probe import _dev_mark, _dev_table, _verify_write, fav_verify, WHY_TEXT
 
@@ -488,6 +488,35 @@ def _recv_exact(conn, n):
     return buf
 
 
+# v5.38：注册模式 fail-closed 的网关判定。状态读文件有成本，2 秒缓存一次
+# （面板/健康检查写入后最多 2 秒生效）；普通模式恒为 False、零行为变化。
+_REG_FAILED_CACHE = {"t": 0.0, "v": False}
+_REG_FAILED_LOCK = threading.Lock()
+
+def _register_failed_cached():
+    _now = time.time()
+    with _REG_FAILED_LOCK:
+        if _now - _REG_FAILED_CACHE["t"] < 2.0:
+            return _REG_FAILED_CACHE["v"]
+    try:
+        get_state, = gc_common._bind("get_state")
+        _v = register_mode_failed(get_state())
+    except Exception:
+        _v = False
+    with _REG_FAILED_LOCK:
+        _REG_FAILED_CACHE["t"] = _now; _REG_FAILED_CACHE["v"] = _v
+    return _v
+
+def _gateway_blocked(host):
+    """v5.38：注册模式失效时网关拒绝转发——钉死节点死了宁可断网，
+    绝不自动切新 IP、绝不降级 E2 直连。唯一放行 ip-api.com：健康检查
+    经网关探活靠它，节点恢复（出口 IP 重新对上）才能自动解除 fail-closed；
+    用户流量去 ip-api 只是查个 IP，无注册风控含义。"""
+    if (host or "").lower() == "ip-api.com":
+        return False
+    return _register_failed_cached()
+
+
 def handle_udp_associate(conn):
     """SOCKS5 UDP ASSOCIATE：为本条控制连接开专属 UDP 中继口，出站 UDP 绑定
     tun 设备（与 TCP 同一条隧道）；控制连接断开即销毁关联。
@@ -574,6 +603,10 @@ def handle_socks(conn, cfg):
         elif atyp == 4: host = socket.inet_ntop(socket.AF_INET6, _recv_exact(conn, 16))
         else: return
         port = struct.unpack(">H", _recv_exact(conn, 2))[0]
+        # v5.38：注册模式失效 fail-closed——SOCKS（含 UDP 关联）一律拒绝
+        # （回复 0x02 不允许），只放行 ip-api 健康探活（见 _gateway_blocked）。
+        if _gateway_blocked(host):
+            conn.sendall(b"\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00"); return
         if cmd == 3:
             handle_udp_associate(conn); return
         if cmd != 1: conn.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00"); return
@@ -600,6 +633,9 @@ def handle_http(conn, first):
         method, target, version = lines[0].split(" ", 2)
         if method.upper() == "CONNECT":
             host, _, prt = target.partition(":")
+            # v5.38：注册模式失效 fail-closed，HTTP CONNECT 同样拒绝。
+            if _gateway_blocked(host):
+                conn.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n"); return
             remote = bound_socket(host, int(prt or 443))
             conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             if rest: remote.sendall(rest)
@@ -607,6 +643,9 @@ def handle_http(conn, first):
         m = re.match(r"http://([^/:]+)(?::(\d+))?(/.*)?$", target)
         if not m: conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n"); return
         host, prt, path = m.group(1), int(m.group(2) or 80), m.group(3) or "/"
+        # v5.38：注册模式失效 fail-closed，普通 HTTP 代理同样拒绝。
+        if _gateway_blocked(host):
+            conn.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n"); return
         remote = bound_socket(host, prt)
         out = ["%s %s %s" % (method, path, version)]
         for ln in lines[1:]:
@@ -1089,6 +1128,14 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
     绝不能又选中当前节点（否则等于原地重连，不稳/已断的节点永远切不走）。
     面板手动点名、固定 IP 重连（target 明确）不受影响。"""
     TUNNEL, _preprobe, add_event, dns_query_a, enrich, enriched_pool, exit_check, fetch_nodes, get_history, get_state, hist_latency, hist_update, node_key, probe_node, rank, set_state, set_switch = gc_common._bind("TUNNEL", "_preprobe", "add_event", "dns_query_a", "enrich", "enriched_pool", "exit_check", "fetch_nodes", "get_history", "get_state", "hist_latency", "hist_update", "node_key", "probe_node", "rank", "set_state", "set_switch")
+    # v5.38：注册模式守卫——钉死期间一切切换（手动/自动/回切/回落）全部拒绝，
+    # 出口 IP 绝不许动；退出注册模式时先清记录再走正常切换，不受此守卫影响。
+    _reg = register_mode(get_state())
+    if _reg:
+        add_event("注册模式中（钉死 %s），拒绝切换；请先退出注册模式" % _reg.get("exit_ip", ""))
+        if track_switch and target is not None:
+            set_switch(target, "refused", "注册模式中（钉死 %s），未切换，请先退出注册模式" % _reg.get("exit_ip", ""))
+        return False
     # v5.6：切换总预算 + 已验证判断。预算从本轮第一个候选开始计时，超时即停，
     # 横幅不再一直“切换中”；已验证 = 节点在有效期内真实建通过隧道并验过出口。
     # v5.12：收藏改点赞后，改查 verify_status（不再查 fav_status）。
@@ -1591,6 +1638,10 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
 
 def disconnect():
     TUNNEL, add_event, get_state, set_state = gc_common._bind("TUNNEL", "add_event", "get_state", "set_state")
+    # v5.38：注册模式期间拒绝断开——断开等于亲手杀掉钉死出口，先退出注册模式。
+    if register_mode(get_state()):
+        add_event("注册模式中，拒绝断开；请先退出注册模式")
+        return
     with TUNNEL.lock:
         TUNNEL.stop()
         st = get_state(); st["current"] = None; st["standby"] = None
@@ -1869,6 +1920,84 @@ def _health_reswitch(cfg, cur, mode, note):
     return True
 
 
+def _register_health_tick(cfg, st):
+    """v5.38：注册模式下的健康检查——只监测、绝不切换。
+    每轮经网关核对实际出口 IP 是否仍等于钉死 IP：对上=正常（失效后恢复也
+    在这里解除 fail-closed）；对不上（换 IP/漂移到 E2 直连）或检查失败
+    （含 5 秒复查）= 标记失效，网关随即拒绝转发（fail-closed），面板红色
+    报警。智能自动回切、fixed-ip 回落、空闲槽预热在本模式下全部暂停
+    （预热在 gc_probe._prewarm_top 守卫）；后台验证循环照常养池。"""
+    add_event, exit_check, get_state, set_state = gc_common._bind(
+        "add_event", "exit_check", "get_state", "set_state")
+    reg = register_mode(st)
+    if not reg:
+        return
+    cur = st.get("current")
+
+    def _fail(reason):
+        _st = get_state(); _reg = register_mode(_st)
+        if not _reg:
+            return
+        _was = _reg.get("status") == "failed"
+        _reg["status"] = "failed"; _reg["fail_reason"] = reason
+        _reg["fail_t"] = time.strftime("%H:%M:%S")
+        _st["register_mode"] = _reg
+        _st["health"] = {"status": "failing", "fail_count": 1,
+                         "t": time.strftime("%H:%M:%S")}
+        set_state(_st)
+        if not _was:
+            add_event("⚠ 注册模式出口已失效（%s），未自动切换，网关已拒绝转发（fail-closed）" % reason)
+
+    def _ok(info, lat_ms):
+        _st = get_state(); _reg = register_mode(_st); _cur = _st.get("current")
+        if not _reg or not _cur or _cur.get("ip") != reg.get("node_ip"):
+            return
+        _was = _reg.get("status") == "failed"
+        _reg["status"] = "ok"; _reg["fail_reason"] = ""; _reg["fail_t"] = ""
+        _st["register_mode"] = _reg
+        _old_ex = _cur.get("exit") or {}
+        _new_ex = {"ip": info.get("query"), "cc": info.get("countryCode"),
+                   "country": info.get("country"),
+                   "isp": info.get("isp") or info.get("org"),
+                   "checked": time.strftime("%H:%M:%S"), "web_ms": lat_ms}
+        if _old_ex.get("speed_mbps") is not None:
+            _new_ex["speed_mbps"] = _old_ex["speed_mbps"]
+            _new_ex["speed_t"] = _old_ex.get("speed_t")
+        _cur["exit"] = _new_ex; _st["current"] = _cur
+        _st["fail_count"] = 0
+        _st["health"] = {"status": "ok", "fail_count": 0,
+                         "t": time.strftime("%H:%M:%S")}
+        _st["exit_direct"] = None
+        set_state(_st)
+        if _was:
+            add_event("注册模式出口已恢复（钉死 %s），网关恢复转发" % reg.get("exit_ip", ""))
+
+    if not cur or cur.get("ip") != reg.get("node_ip"):
+        _fail("钉死节点无连接")
+        return
+    t_h = time.time()
+    info = exit_check(cfg)
+    _lat_ms = int((time.time() - t_h) * 1000)
+    if info and info.get("status") == "success" \
+            and info.get("query") == reg.get("exit_ip") and not is_oracle_exit(info):
+        _ok(info, _lat_ms)
+        return
+    # 失败或出口不符：短超时复查一次防 ip-api 瞬时抖动误杀，复查仍不对才失效。
+    try:
+        _re = exit_check(cfg, timeout=5)
+    except Exception:
+        _re = None
+    if _re and _re.get("status") == "success" \
+            and _re.get("query") == reg.get("exit_ip") and not is_oracle_exit(_re):
+        _ok(_re, _lat_ms)
+        return
+    _bad = _re if (_re and _re.get("status") == "success") else info
+    if _bad and _bad.get("status") == "success":
+        _fail("实际出口 %s 与钉死 %s 不一致" % (_bad.get("query"), reg.get("exit_ip")))
+    else:
+        _fail("健康检查失败（复查亦失败）")
+
+
 def _health_tick(cfg, ctx):
     """健康检查单轮（供 health_loop 每 30 秒调用，也供测试直接调用）。
     ctx 记 last_watch/last_fav/last_switchback_check。失败累计 2 次后按模式自动重连——双隧道下
@@ -1888,7 +2017,25 @@ def _health_tick(cfg, ctx):
     # v5.21：验证改由 verify_loop 常驻循环负责（备用隧道不停工），健康检查
     # 不再每 3 分钟调一轮；改国家/模式时 /mode 调 wake_verify() 立刻叫醒循环，
     # 下一轮马上按新国家排队。
-    st = get_state(); cur = st.get("current")
+    st = get_state()
+    # v5.38：注册模式过期处理——到点自动退出、恢复开启前模式，然后走正常
+    # 健康逻辑（节点已死就按原模式自动切）。过期后用户已改过模式的不覆盖。
+    _reg_raw = st.get("register_mode") if isinstance(st.get("register_mode"), dict) else None
+    if _reg_raw and _reg_raw.get("exit_ip") and not register_mode(st):
+        _prev_mode = _reg_raw.get("prev_mode")
+        st["register_mode"] = None
+        if _prev_mode in ("manual", "auto", "fixed-country", "fixed-ip") \
+                and st.get("mode") == _prev_mode:
+            st["mode"] = _prev_mode
+        set_state(st)
+        add_event("注册模式已过期（%d 小时），自动退出，恢复%s"
+                  % (REGISTER_MODE_TTL_SEC // 3600, st.get("mode", "manual")))
+        st = get_state()
+    # v5.38：注册模式中——健康检查只监测不切换（回切/回落/预热全暂停）。
+    if register_mode(st):
+        _register_health_tick(cfg, st)
+        return
+    cur = st.get("current")
     if not cur:
         if st.get("mode") == "auto": connect_node(cfg, None, "")
         return

@@ -143,6 +143,40 @@ FW_MARK_MAIN, FW_MARK_A, FW_MARK_B = 0x1, 0x2, 0x3
 
 EXIT_CHECK_URL = "http://ip-api.com/json/?fields=status,query,country,countryCode,isp,org"
 
+# v5.38：注册模式——注册/登录账号时钉死当前已验证出口，IP 全程不变。
+# 平时保不断线优先（自动切换、空队列 E2 直连）是优点，注册时是风控雷区：
+# 中途跳 IP（哪怕同为 US，城市/运营商/IP 信誉全变）或降级机房 IP 都会被标记。
+# 注册模式反过来：健康检查只监测不切换，钉死节点失效或出口 IP 不符时网关
+# fail-closed 拒绝转发，绝不自动切、绝不降级直连。默认 2 小时过期防忘记，
+# 面板可延长。普通模式行为与 v5.37 完全一致，本模式代码只在开启时生效。
+REGISTER_MODE_TTL_SEC = 7200  # 注册模式默认时长（秒）：2 小时，过期自动退出恢复原模式
+
+
+def register_mode(st=None, now=None):
+    """v5.38：当前生效的注册模式记录（dict）或 None。
+    st 不给时读 state；记录缺失/类型不对/已过期都算未开启（过期清理与
+    恢复原模式由健康检查做，这里纯判断、不写状态，面板/网关/守卫共用）。"""
+    if st is None:
+        get_state, = _bind("get_state")
+        st = get_state()
+    if not isinstance(st, dict):
+        return None
+    reg = st.get("register_mode")
+    if not isinstance(reg, dict) or not reg.get("exit_ip"):
+        return None
+    try:
+        if float(reg.get("expires_at") or 0) <= (time.time() if now is None else now):
+            return None
+    except Exception:
+        return None
+    return reg
+
+
+def register_mode_failed(st=None, now=None):
+    """v5.38：注册模式是否已失效（fail-closed 中）——网关据此拒绝转发。"""
+    reg = register_mode(st, now)
+    return bool(reg and reg.get("status") == "failed")
+
 
 def p(*names): return os.path.join(DATA, *names)
 
@@ -223,7 +257,7 @@ _STATE_DEFAULT = {"mode": "manual", "cc": "", "current": None,
                   "watch": [], "watch_interval": 900, "watch_hits": [],
                   "likes": [],
                   "dual": {"available": False, "active_dev": None, "standby_dev": None},
-                  "standby": None}
+                  "standby": None, "register_mode": None}
 
 def _heal_state(st):
     """v5.36：state 结构自愈——根/字段类型不对时补默认值，不让所有调用方一起崩。"""
@@ -242,6 +276,8 @@ def _heal_state(st):
     if not isinstance(st.get("likes"), list): st["likes"] = []
     if not isinstance(st.get("dual"), dict):
         st["dual"] = {"available": False, "active_dev": None, "standby_dev": None}
+    if st.get("register_mode") is not None and not isinstance(st.get("register_mode"), dict):
+        st["register_mode"] = None
     return st
 
 def get_state():

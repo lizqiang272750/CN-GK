@@ -23,7 +23,7 @@ import gc_probe
 import gc_tunnel
 import gc_panel
 import gc_archive
-from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit
+from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed
 from gc_nodes import _fetch_one, fetch_nodes, evict_node, pool_add, parse_remote, node_key, hist_get, enrich, enriched_pool, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
 from gc_probe import probe_node, _dev_table, _dev_mark, fav_verify, verify_round, verify_loop, wake_verify, _prewarm_top, get_probe, probe_sweep, probe_loop
 from gc_tunnel import Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, slot_exit_check, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, auto_chain, inbound_probe
@@ -243,7 +243,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
   var BASE=window.GC_BASE||"";
   if(!BASE){var m=location.pathname.match(/^[/][0-9a-f]{10}/);if(m)BASE=m[0];}
   if(BASE.charAt(BASE.length-1)==="/")BASE=BASE.slice(0,-1);
-  var last=window.GC_INIT||{connected:false,ip:""};
+  var last=window.GC_INIT||{connected:false,ip:"",reg:false};
   var esc=function(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");};
   var setText=function(id,v){var el=document.getElementById(id);if(el&&v!=null)el.textContent=v;};
   var swCls={"connecting":"sw-ing","success":"sw-ok","failed":"sw-bad","refused":"sw-bad","timeout":"sw-bad"};
@@ -280,8 +280,9 @@ document.querySelectorAll("[data-count]").forEach(function(el){
   function update(d){
     if(!d||d.error)return;
     var curIp=d.current?d.current.ip:"";
-    if(d.connected!==last.connected||curIp!==last.ip){location.reload();return;}
-    last={connected:d.connected,ip:curIp};
+    // v5.38：注册模式开/关改变按钮结构，整页刷新一次；期间只更新横幅文字。
+    if(d.connected!==last.connected||curIp!==last.ip||!!d.register_mode!==!!last.reg){location.reload();return;}
+    last={connected:d.connected,ip:curIp,reg:!!d.register_mode};
     setText("mode-chip",d.mode_chip);
     if(d.current){
       var c=d.current;
@@ -364,6 +365,19 @@ document.querySelectorAll("[data-count]").forEach(function(el){
         fb.textContent="⚠ fixed IP "+d.fixed_fallback.fixed_ip+" 不可用，当前为临时回落节点保网，恢复后自动切回";
       }else{fb.style.display="none";}
     }
+    // v5.38：注册模式横幅（钉死 IP/国家/已持续/剩余，失效红色报警）。
+    var rg=document.getElementById("m-regmode");
+    if(rg){
+      if(d.register_mode){
+        var r=d.register_mode;
+        rg.style.display="";
+        rg.className="alert sw "+(r.status==="failed"?"sw-bad":"sw-ok");
+        var rt=document.getElementById("m-regmode-txt");
+        if(rt)rt.textContent=r.status==="failed"
+          ?("⚠ 注册模式出口已失效，未自动切换（fail-closed）· 钉死 "+r.exit_ip+"（"+r.cc+"）"+(r.fail_reason?" · "+r.fail_reason:""))
+          :("注册模式中 · 钉死 "+r.exit_ip+"（"+r.cc+"）· 已持续 "+Math.floor(r.elapsed_sec/60)+" 分钟 · 剩余 "+Math.ceil(r.remain_sec/60)+" 分钟");
+      }else{rg.style.display="none";}
+    }
     // v5.36：健康检查失败时立刻显示连接异常，不顶着过期“已连接”。
     if(d.health){
       var _failing=d.health.status==="failing";
@@ -406,6 +420,33 @@ def _inbound_text(inb):
         return "入站入口：正常" + (" · 上次成功 %s" % _last if _last else "")
     return "入站入口：不通（%s）· 失败 %d 次" % (
         INBOUND_DETAIL_TEXT.get(_d, _d), int(inb.get("fail_count", 0) or 0))
+
+
+def _register_api(st):
+    """v5.38：注册模式状态（_api_state 与面板横幅共用同一口径）。未开启/已过期返回 None。"""
+    reg = register_mode(st)
+    if not reg:
+        return None
+    _now = time.time()
+    return {"node_ip": reg.get("node_ip", ""), "exit_ip": reg.get("exit_ip", ""),
+            "cc": reg.get("cc", ""), "status": reg.get("status", "ok"),
+            "fail_reason": reg.get("fail_reason", ""),
+            "started_at": reg.get("started_at", 0),
+            "expires_at": reg.get("expires_at", 0),
+            "elapsed_sec": max(0, int(_now - float(reg.get("started_at") or _now))),
+            "remain_sec": max(0, int(float(reg.get("expires_at") or _now) - _now))}
+
+
+def _register_banner_text(r):
+    """v5.38：注册模式横幅一行文本（服务端渲染，与轮询 JS 同文案）。"""
+    if r.get("status") == "failed":
+        return ("⚠ 注册模式出口已失效，未自动切换（fail-closed）· 钉死 %s（%s）%s"
+                % (r.get("exit_ip", ""), r.get("cc", ""),
+                   (" · " + r["fail_reason"]) if r.get("fail_reason") else ""))
+    return ("注册模式中 · 钉死 %s（%s）· 已持续 %d 分钟 · 剩余 %d 分钟"
+            % (r.get("exit_ip", ""), r.get("cc", ""),
+               int(r.get("elapsed_sec", 0)) // 60,
+               -(-int(r.get("remain_sec", 0)) // 60)))
 
 
 def _api_state():
@@ -629,7 +670,7 @@ def _api_state():
             esc(("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"))
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.37</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.38</b>" % (
         esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -656,6 +697,8 @@ def _api_state():
         mode_chip = "固定 IP"
     else:
         mode_chip = "手动模式"
+    if register_mode(st):
+        mode_chip = "注册模式 · " + mode_chip
     # v5.17：池子动态（与 do_GET 同口径，供轮询更新 st-cause 行）。
     _hv = st.get("last_harvest") or {}
     _ev = st.get("last_evict") or {}
@@ -697,6 +740,8 @@ def _api_state():
         # v5.37：fixed-ip 临时回落进轮询，刷新与轮询同口径。
         "fixed_fallback": ({"fixed_ip": (st.get("fixed_fallback") or {}).get("fixed_ip", "")}
                            if (st.get("fixed_fallback") or {}).get("fixed_ip") else None),
+        # v5.38：注册模式进轮询（横幅显隐/时长/失效报警，刷新与轮询同口径）。
+        "register_mode": _register_api(st),
         "current": ({
             "ip": cur.get("ip", ""), "cc": cur.get("cc", ""), "isp": ex.get("isp", ""),
             "since": cur.get("since", ""), "exit_ip": ex.get("ip", "—"),
@@ -901,12 +946,15 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "固定 IP"
         else:
             mode_chip = "手动模式"
+        if register_mode(st):
+            mode_chip = "注册模式 · " + mode_chip
         # v5.36：系统状态如实显示——健康失败/入口不通/连接失效时不写死“在线”。
         _sys_bad = ((st.get("health") or {}).get("status") in ("failing", "failed")
                     or (st.get("inbound") or {}).get("ok") is False
+                    or register_mode_failed(st)
                     or bool((st.get("conn_failed") or {}).get("t")))
         _sys_txt = "异常" if _sys_bad else "在线"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.37</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.38</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1119,7 +1167,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.37</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.38</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1127,8 +1175,10 @@ class Panel(BaseHTTPRequestHandler):
         ctrl = """<div class=card><h2>控制</h2>
         <div class=frow><form method=post action='%s/mode'><label>模式</label> <select name=mode>%s</select>
         <label>国家</label> <input name=cc size=3 value='%s' placeholder='JP'> <button>保存模式</button></form>
-        <form method=post action='%s/refresh'><button class=gray>刷新节点列表</button></form></div>
-        </div>""" % (base, modes, esc(st.get("cc", "")), base)
+        <form method=post action='%s/refresh'><button class=gray>刷新节点列表</button></form>
+        <form method=post action='%s/register/on'><button class=gray>开启注册模式（钉死当前出口）</button></form></div>
+        <div class=note>注册模式：注册/登录账号时钉死当前已验证出口 IP，期间不自动切换、手动切换与改模式被拒绝；钉死节点失效或出口 IP 变化时网关拒绝转发（fail-closed），绝不跳 IP、绝不降级直连。默认 2 小时过期，横幅上可延长或退出。</div>
+        </div>""" % (base, modes, esc(st.get("cc", "")), base, base)
         table = ""
         # v5.12：冷备队列 = 本国已验证可切换的节点（点赞优先、评分排序），不再由
         # 收藏驱动。收藏的节点流动性太大（今天通、明天不一定通），队列只认实测：
@@ -1344,6 +1394,17 @@ class Panel(BaseHTTPRequestHandler):
             inbounddown_html = "<div class='alert sw sw-bad' id=m-inbound-down>⚠ %s</div>" % esc(_inb_txt)
         else:
             inbounddown_html = "<div id=m-inbound-down style='display:none'></div>"
+        # v5.38：注册模式横幅（始终渲染，轮询同步显隐/时长/失效报警；
+        # 开启按钮在控制卡，退出/延长按钮随横幅渲染）。
+        _reg_api = _register_api(st)
+        if _reg_api:
+            _reg_cls = "sw-bad" if _reg_api.get("status") == "failed" else "sw-ok"
+            regmode_html = ("<div class='alert sw %s' id=m-regmode><div id=m-regmode-txt>%s</div>"
+                            "<form method=post action='%s/register/extend'><button class=sm>延长 2 小时</button></form>"
+                            "<form method=post action='%s/register/off'><button class=sm>退出注册模式</button></form></div>"
+                            % (_reg_cls, esc(_register_banner_text(_reg_api)), base, base))
+        else:
+            regmode_html = "<div id=m-regmode style='display:none'><div id=m-regmode-txt></div></div>"
         # v5.14：国家选择器——每国两数（共收集 / 实时可切换），点选即切换主国家。
         _cc_list = sorted(_cc_stats.items(), key=lambda kv: (-kv[1]["total"], kv[0]))
         _chips = []
@@ -1360,7 +1421,7 @@ class Panel(BaseHTTPRequestHandler):
             "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
         foot = "<div class=foot>CN-GK <span>//</span> RESIDENTIAL EXIT CORE <span>//</span> 黑科技面板 v3</div>"
-        self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s'};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", ""))) + SCRIPTS, head_extra))
+        self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
 
     def do_POST(self):
         base = "/" + self.cfg["panel_path"]
@@ -1388,7 +1449,75 @@ class Panel(BaseHTTPRequestHandler):
         def bg(fn, *a):
             threading.Thread(target=fn, args=a, daemon=True).start()
             self.send_response(303); self.send_header("Location", base + "/"); self.end_headers()
-        if action == "/disconnect": bg(disconnect)
+        def _redir():
+            self.send_response(303); self.send_header("Location", base + "/"); self.end_headers()
+        # v5.38：注册模式期间手动切换/改模式/改国家/断开一律拒绝并提示先退出
+        # （connect_node/disconnect 函数层另有守卫，这里是面板层先行拒绝）。
+        if action in ("/disconnect", "/auto", "/switch", "/mode", "/country", "/chain") \
+                and register_mode(get_state()):
+            _reg = register_mode(get_state())
+            add_event("注册模式中（钉死 %s），拒绝%s；请先退出注册模式"
+                      % (_reg.get("exit_ip", ""), {"disconnect": "断开", "auto": "自动连接",
+                         "switch": "切换", "mode": "改模式", "country": "改国家",
+                         "chain": "改国家链"}.get(action[1:], action)))
+            if action == "/switch":
+                _tgt = next((n for n in enriched_pool() if n["ip"] == val("ip")), None)
+                if _tgt:
+                    set_switch(_tgt, "refused", "注册模式中（钉死 %s），未切换，请先退出注册模式" % _reg.get("exit_ip", ""))
+            _redir(); return
+        if action == "/register/on":
+            st = get_state(); cur = st.get("current") or {}
+            _ex = cur.get("exit") or {}
+            if register_mode(st):
+                add_event("注册模式已在开启中（钉死 %s）" % register_mode(st).get("exit_ip", ""))
+            elif not cur.get("ip") or not _ex.get("ip") \
+                    or (st.get("health") or {}).get("status") in ("failing", "failed") \
+                    or st.get("exit_direct"):
+                # 只能在当前出口已验证（有实测出口、健康正常、非 E2 直连）时开启。
+                add_event("注册模式开启失败：当前出口未验证（无连接/健康异常/E2 直连），先连上已验证节点再开")
+            else:
+                _now = time.time()
+                st["register_mode"] = {
+                    "node_ip": cur.get("ip"), "exit_ip": _ex.get("ip"),
+                    "cc": _ex.get("cc") or cur.get("cc", ""),
+                    "started_at": _now, "started_t": time.strftime("%H:%M:%S"),
+                    "expires_at": _now + REGISTER_MODE_TTL_SEC,
+                    "prev_mode": st.get("mode", "manual"),
+                    "status": "ok", "fail_reason": "", "fail_t": ""}
+                set_state(st)
+                add_event("注册模式已开启：钉死出口 %s（%s），%d 小时后过期；期间不自动切换，失效则 fail-closed"
+                          % (_ex.get("ip"), _ex.get("cc") or cur.get("cc", ""),
+                             REGISTER_MODE_TTL_SEC // 3600))
+            _redir()
+        elif action == "/register/off":
+            st = get_state(); _reg = register_mode(st)
+            if not _reg:
+                _redir(); return
+            _prev_mode = _reg.get("prev_mode")
+            _was_failed = _reg.get("status") == "failed"
+            _no_cur = not (st.get("current") or {}).get("ip")
+            st["register_mode"] = None
+            if _prev_mode in ("manual", "auto", "fixed-country", "fixed-ip"):
+                st["mode"] = _prev_mode
+            set_state(st)
+            add_event("注册模式已退出，恢复%s" % st.get("mode", "manual"))
+            if _was_failed or _no_cur:
+                # 钉死节点已死：退出后按正常逻辑自动切已验证节点恢复上网。
+                add_event("钉死节点已失效，正在自动切换到已验证节点")
+                bg(connect_node, cfg, None,
+                   (st.get("cc") or "") if st.get("mode") == "fixed-country" else "")
+            else:
+                _redir()
+        elif action == "/register/extend":
+            st = get_state(); _reg = register_mode(st)
+            if _reg:
+                _reg["expires_at"] = max(time.time(), float(_reg.get("expires_at") or 0)) \
+                    + REGISTER_MODE_TTL_SEC
+                st["register_mode"] = _reg; set_state(st)
+                add_event("注册模式已延长 %d 小时（钉死 %s）"
+                          % (REGISTER_MODE_TTL_SEC // 3600, _reg.get("exit_ip", "")))
+            _redir()
+        elif action == "/disconnect": bg(disconnect)
         elif action == "/refresh": bg(lambda: fetch_nodes(force=True));
         elif action == "/speed":
             # 手动测速：后台经隧道实测一次速度/网页延时，写进 state.current.exit（同 speed_loop）
@@ -1702,13 +1831,31 @@ def main():
         # 启动对账：state 记着已连接、但两条 tun 设备都不在 = 关机/重启前的残影连接，
         # 清掉让面板与状态如实显示未连接（手动模式下也不会因此自动连接）
         st0 = get_state()
+        # v5.38：注册模式重启保留——已过期的清掉恢复原模式；未过期的保留，
+        # 隧道已死则标记失效 fail-closed，绝不因重启自动切走钉死 IP。
+        _reg0 = st0.get("register_mode") if isinstance(st0.get("register_mode"), dict) else None
+        if _reg0 and _reg0.get("exit_ip") and not register_mode(st0):
+            _prev0 = _reg0.get("prev_mode")
+            st0["register_mode"] = None
+            if _prev0 in ("manual", "auto", "fixed-country", "fixed-ip") \
+                    and st0.get("mode") == _prev0:
+                st0["mode"] = _prev0
+            set_state(st0)
+            add_event("启动对账：注册模式已过期，已退出并恢复%s" % st0.get("mode", "manual"))
+            st0 = get_state()
         if st0.get("current") and not (os.path.exists("/sys/class/net/" + TUN_DEV_A)
                                        or os.path.exists("/sys/class/net/" + TUN_DEV_B)):
             st0["current"] = None; st0["standby"] = None; st0["fail_count"] = 0
             st0["conn_failed"] = None  # v5.34：残留连接清掉时失效标记与稳定窗口一起清
             st0["exit_stability"] = {"ip": "", "window": [], "lat_window": [], "rate": 1.0, "samples": 0, "avg_latency_ms": None, "latency_samples": 0, "unstable": False, "unstable_reason": None}
+            _reg1 = register_mode(st0)
+            if _reg1:
+                _reg1["status"] = "failed"; _reg1["fail_reason"] = "服务重启后钉死隧道已死"
+                _reg1["fail_t"] = time.strftime("%H:%M:%S")
+                st0["register_mode"] = _reg1
             set_state(st0)
-            add_event("启动对账：无隧道设备，已清除残留的连接状态")
+            add_event("启动对账：无隧道设备，已清除残留的连接状态"
+                      + ("；注册模式保留并 fail-closed，未自动切换" if _reg1 else ""))
         # v5.36：启动日志不打印面板路径（路径本身是凭据的一部分）。
         print("[gatecore] 面板 http://%s:%d/ （路径与账号见 config.json）" % (
             cfg["panel_bind"], cfg["panel_port"]), flush=True)

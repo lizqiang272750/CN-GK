@@ -1377,7 +1377,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.37" in _data53.get("ticker", "")
+                     and "v5.38" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -2892,6 +2892,165 @@ results.append(check("W109 fixed_fallback exposed to polling and rendered with i
                      (_data109.get("fixed_fallback") or {}).get("fixed_ip") == "203.0.113.99"
                      and "id=m-fixedfb" in _html109 and "203.0.113.99" in _html109,
                      str(_data109.get("fixed_fallback"))))
+
+# ---------------- W110: v5.38 — register mode: health failure does not switch, fail-closed ----------------
+import gc_tunnel as _gct110
+def _reg110(expires=None, status="ok"):
+    _now = time.time()
+    return {"node_ip": "203.0.113.21", "exit_ip": "203.0.113.21", "cc": "US",
+            "started_at": _now - 600, "started_t": "12:00:00",
+            "expires_at": expires if expires is not None else _now + 7200,
+            "prev_mode": "auto", "status": status, "fail_reason": "", "fail_t": ""}
+e = Env(pool=[US1, US2, JP], dual=True); e.install()
+e.set_current(US1)
+e.state["mode"] = "auto"
+e.state["register_mode"] = _reg110()
+e.exit_map["default"] = {"status": "error"}
+_ctx110 = {"last_watch": time.time(), "last_fav": time.time(),
+           "last_switchback_check": time.time()}
+gc._health_tick({}, _ctx110)
+_gct110._REG_FAILED_CACHE["t"] = 0
+results.append(check("W110 register mode health failure: no switch, marked failed, gateway blocked",
+                     e.state["current"]["ip"] == "203.0.113.21"
+                     and e.state["register_mode"]["status"] == "failed"
+                     and not any(x[0] == "start_idle" for x in e.tun.log)
+                     and _gct110._gateway_blocked("example.com") is True
+                     and _gct110._gateway_blocked("ip-api.com") is False
+                     and any("注册模式出口已失效" in m for m in e.events),
+                     str((e.state.get("register_mode"), e.tun.log, e.events))))
+results.append(check("W110 register mode pauses idle-slot prewarm",
+                     gc._prewarm_top({}) is False, "prewarm not paused"))
+
+# ---------------- W111: v5.38 — register mode: exit IP mismatch fail-closed, match recovers ----------------
+e = Env(pool=[US1, US2, JP], dual=True); e.install()
+e.set_current(US1)
+e.state["mode"] = "auto"
+e.state["register_mode"] = _reg110()
+e.exit_map["default"] = {"status": "success", "query": "198.51.100.77",
+                         "countryCode": "US", "country": "United States",
+                         "isp": "Other ISP"}
+gc._health_tick({}, dict(_ctx110))
+_ok111a = (e.state["register_mode"]["status"] == "failed"
+           and "不一致" in e.state["register_mode"]["fail_reason"]
+           and e.state["current"]["ip"] == "203.0.113.21")
+e.exit_map["default"] = {"status": "success", "query": "203.0.113.21",
+                         "countryCode": "US", "country": "United States",
+                         "isp": "Test ISP"}
+gc._health_tick({}, dict(_ctx110))
+results.append(check("W111 exit mismatch fail-closed without switching; match recovers",
+                     _ok111a and e.state["register_mode"]["status"] == "ok",
+                     str(e.state.get("register_mode"))))
+
+# ---------------- W112: v5.38 — register mode: manual switch and disconnect refused ----------------
+e = Env(pool=[US1, US2, JP], dual=True); e.install()
+e.set_current(US1)
+e.state["mode"] = "auto"
+e.state["register_mode"] = _reg110()
+_sw112 = gc.connect_node({}, US2, track_switch=True)
+gc.disconnect()
+results.append(check("W112 manual switch and disconnect refused in register mode",
+                     _sw112 is False
+                     and e.state["current"]["ip"] == "203.0.113.21"
+                     and (e.state.get("switch") or {}).get("status") == "refused"
+                     and any("拒绝切换" in m for m in e.events)
+                     and any("拒绝断开" in m for m in e.events),
+                     str((e.state.get("switch"), e.events))))
+
+# ---------------- W113: v5.38 — register mode expiry restores previous mode ----------------
+e = Env(pool=[US1, US2, JP], dual=True); e.install()
+e.set_current(US1)
+e.state["mode"] = "auto"
+e.state["register_mode"] = _reg110(expires=time.time() - 10)
+e.exit_map["default"] = {"status": "success", "query": "203.0.113.21",
+                         "countryCode": "US", "country": "United States",
+                         "isp": "Test ISP"}
+gc._health_tick({}, dict(_ctx110))
+results.append(check("W113 expired register mode auto-exits and restores mode",
+                     e.state.get("register_mode") is None
+                     and e.state.get("mode") == "auto"
+                     and any("注册模式已过期" in m for m in e.events),
+                     str((e.state.get("register_mode"), e.events))))
+
+# ---------------- W114: v5.38 — register mode in panel banner and /api/state ----------------
+_st114 = dict(_st109)
+_st114["current"] = _cur("203.0.113.21", "US", "United States")
+_st114["register_mode"] = _reg110()
+_st114["fixed_fallback"] = None
+_data114 = render_api(_st114, pool=[US1, US2, JP])
+_html114 = render_panel(_st114, pool=[US1, US2, JP])
+results.append(check("W114 register mode exposed to polling and banner rendered",
+                     (_data114.get("register_mode") or {}).get("exit_ip") == "203.0.113.21"
+                     and (_data114.get("register_mode") or {}).get("cc") == "US"
+                     and "注册模式" in _data114.get("mode_chip", "")
+                     and "id=m-regmode" in _html114 and "钉死 203.0.113.21" in _html114
+                     and "退出注册模式" in _html114 and "延长 2 小时" in _html114
+                     and "开启注册模式" in _html114,
+                     str(_data114.get("register_mode"))))
+
+# ---------------- W115: v5.38 — register mode survives state reload (restart) ----------------
+import gc_common as _gcc115
+_st115 = json.loads(json.dumps({"mode": "auto", "cc": "US",
+                                "current": _cur("203.0.113.21", "US", "United States"),
+                                "register_mode": _reg110(status="failed")}))
+_healed115 = _gcc115._heal_state(_st115)
+_src115 = pathlib.Path(gc.__file__).read_text()
+results.append(check("W115 register mode retained after reload; startup keeps fail-closed",
+                     (_gcc115.register_mode(_healed115) or {}).get("exit_ip") == "203.0.113.21"
+                     and _gcc115.register_mode_failed(_healed115) is True
+                     and "注册模式保留并 fail-closed" in _src115,
+                     str(_healed115.get("register_mode"))))
+
+# ---------------- W116: v5.38 — panel POST register on/extend/off + mode change refused ----------------
+import io as _io116
+_st116 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"],
+          "current": _cur("203.0.113.21", "US", "United States"),
+          "health": {"status": "ok", "fail_count": 0, "t": "12:00:00"},
+          "favorites": [], "fav_status": {}, "verify_status": {},
+          "fail_count": 0, "events": [], "watch": [], "watch_interval": 900,
+          "watch_hits": [], "likes": []}
+_ev116 = []
+_connect116 = []
+_old116 = (gc.get_state, gc.set_state, gc.add_event, gc.connect_node)
+gc.get_state = lambda: _st116
+gc.set_state = lambda st: _st116.update(st) or None
+gc.add_event = lambda msg: _ev116.append(msg)
+gc.connect_node = lambda cfg, target, cc_hint="", **kw: _connect116.append((target, cc_hint)) or True
+def _post116(path, body=""):
+    panel = gc.Panel.__new__(gc.Panel)
+    panel.cfg = {"panel_path": "x", "panel_user": "admin"}
+    panel.path = path
+    panel._auth_ok = lambda: True
+    panel.rfile = _io116.BytesIO(body.encode("utf-8"))
+    panel.headers = {"Content-Length": str(len(body.encode("utf-8")))}
+    panel.send_response = lambda code: None
+    panel.send_header = lambda k, v: None
+    panel.end_headers = lambda: None
+    gc.Panel.do_POST(panel)
+try:
+    _post116("/x/register/on")
+    _on116 = dict(_st116.get("register_mode") or {})
+    _post116("/x/mode", "mode=manual&cc=JP")
+    _mode116 = (_st116.get("mode"), _st116.get("cc"))
+    _post116("/x/register/extend")
+    _exp116 = (_st116.get("register_mode") or {}).get("expires_at", 0)
+    _st116["register_mode"]["status"] = "failed"
+    _post116("/x/register/off")
+    # bg 线程异步调 connect_node，等它落账
+    for _ in range(50):
+        if _connect116:
+            break
+        time.sleep(0.02)
+finally:
+    gc.get_state, gc.set_state, gc.add_event, gc.connect_node = _old116
+results.append(check("W116 POST register on pins exit, mode change refused, extend, off restores+reswitches",
+                     _on116.get("exit_ip") == "203.0.113.21"
+                     and _on116.get("prev_mode") == "auto"
+                     and _mode116 == ("auto", "US")
+                     and _exp116 > _on116.get("expires_at", 0) + 3600
+                     and _st116.get("register_mode") is None
+                     and _st116.get("mode") == "auto"
+                     and len(_connect116) == 1,
+                     str((_on116, _mode116, _exp116, _connect116, _ev116))))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))
