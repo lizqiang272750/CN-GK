@@ -23,7 +23,7 @@ import gc_probe
 import gc_tunnel
 import gc_panel
 import gc_archive
-from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, IPQC_MIN_SCORE
+from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, IPQC_MIN_SCORE, blacklist_entries, blacklist_add, blacklist_remove, is_blacklisted
 from gc_nodes import _fetch_one, fetch_nodes, evict_node, pool_add, parse_remote, node_key, hist_get, enrich, enriched_pool, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
 from gc_probe import probe_node, _dev_table, _dev_mark, fav_verify, verify_round, verify_loop, wake_verify, _prewarm_top, get_probe, probe_sweep, probe_loop, _ipqc_fetch, _ipqc_parse, ipqc_check
 from gc_tunnel import Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, slot_exit_check, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, auto_chain, inbound_probe
@@ -251,6 +251,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
   function badge(v){
     if(!v)return "";
     if(v.s==="ok"){var h="<span class='badge verified'>✓ 已验证可切换</span>";if(v.ipqc)h+=" <span class=mut>"+esc(v.ipqc)+"</span>";return h;}
+    if(v.s==="blacklisted")return "<span class='badge bad'>已拉黑</span>";
     if(v.s==="verifying")return "<span class='badge verifying'>验证中…</span>";
     if(v.s==="bad"){
       var h="<span class='badge bad'>隧道验证失败</span>";
@@ -265,7 +266,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
     var dot=r.verifying?"<span class=pdot style='background:#ffb020'></span>":"<span class=pdot style='background:#00ffa3'></span>";
     var live,bts;
     var swf="<form method=post action='"+BASE+"/switch'><input type=hidden name=ip value='"+esc(r.ip)+"'><button class=sm>切换</button></form>";
-    if(r.is_cur){live="<span class='badge main'>主节点</span>";if(r.ipqc)live+=" <span class=mut>"+esc(r.ipqc)+"</span>";bts="<span class='badge idle'>当前连接</span>";}
+    if(r.is_cur){live="<span class='badge main'>主节点</span>";if(r.blacklisted)live+=" <span class='badge bad'>已拉黑</span>";else if(r.ipqc)live+=" <span class=mut>"+esc(r.ipqc)+"</span>";bts="<span class='badge idle'>当前连接</span>";}
     else if(r.verifying){live="<span class='badge verifying'>验证中…</span>";bts=swf;}
     else{
       live="<span class='badge verified'>✓ 已验证可切换</span>";
@@ -484,6 +485,9 @@ def _queue_with_current(queue_nodes, nodes, cur, cc_cfg=""):
 def _ipqc_register_block(st, ex):
     """v5.41：注册模式开启前 ipqc 必须通过。选定国出口不合格→拒绝并记事件；
     未核验（ipqc 不可用降级）→允许但记事件注明；非选定国不拦。"""
+    if is_blacklisted((st.get("current") or {}).get("ip"), ex.get("ip")):
+        add_event("注册模式开启失败：当前出口 %s 已拉黑，先切到冷备队列合格节点再开" % ex.get("ip"))
+        return True
     _cc = (st.get("cc") or "").upper()
     _ecc = (ex.get("cc") or "").upper()
     if not _cc or _ecc != _cc:
@@ -529,6 +533,8 @@ def _api_state():
         return best or {}
     def _verified(ip):
         v = _vrec(ip)
+        if is_blacklisted(ip, v.get("vexit")):
+            return False  # v5.42：拉黑节点/出口不算已验证、不进冷备队列
         try:
             return v.get("verified") is True and (time.time() - float(v.get("vt", 0) or 0)) < _vttl(ip)
         except Exception:
@@ -647,6 +653,7 @@ def _api_state():
                        "vms": _vrec(ip).get("vms"),
                        "mbps": _vrec(ip).get("mbps"),
                        "ipqc": _ipqc_text(_vrec(ip)),
+                       "blacklisted": is_blacklisted(ip, _vrec(ip).get("vexit")),
                        "stability": _pe.get("up") if _pe else None})
     _cc_nodes = [n for n in nodes if (not _cc_cfg or (n.get("cc") or "").upper() == _cc_cfg)]
     _verified_n = sum(1 for n in _cc_nodes if _verified(n["ip"]))
@@ -724,13 +731,15 @@ def _api_state():
             esc(("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"))
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.41</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.42</b>" % (
         esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
     for _n in nodes:
         _ip = _n["ip"]
-        if _verified(_ip):
+        if is_blacklisted(_ip, _vrec(_ip).get("vexit")):
+            vmap[_ip] = {"s": "blacklisted", "why": "已拉黑出口", "fails": 0, "ipqc": ""}
+        elif _verified(_ip):
             vmap[_ip] = {"s": "ok", "why": "", "fails": 0, "ipqc": _ipqc_text(_vrec(_ip))}
         elif _verify_failed(_ip):
             vmap[_ip] = {"s": "bad", "why": _vwhy(_ip), "fails": _vfails(_ip),
@@ -823,6 +832,10 @@ def _api_state():
                             _cause_n["ipqc"]]},
         "source_down": {"down": bool(_arc.get("source_down")),
                         "since": _arc.get("source_since")},
+        "blacklist": [{"exit_ip": e.get("exit_ip", ""), "node_ip": e.get("node_ip", ""),
+                       "cc": e.get("cc", ""),
+                       "t": time.strftime("%Y-%m-%d %H:%M", time.localtime(e.get("ts") or 0))}
+                      for e in blacklist_entries()],
         "switch": _sw_out,
         "events": ["%s  %s" % (e["t"], e["msg"]) for e in st.get("events", [])[-15:][::-1]],
         "ticker": _tick,
@@ -1010,7 +1023,7 @@ class Panel(BaseHTTPRequestHandler):
                     or register_mode_failed(st)
                     or bool((st.get("conn_failed") or {}).get("t")))
         _sys_txt = "异常" if _sys_bad else "在线"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.41</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.42</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1085,12 +1098,12 @@ class Panel(BaseHTTPRequestHandler):
             <div class=exitip id=m-exitip>%s</div>
             <div class=chips><span class='chip green' id=m-livechip>已连接</span>%s<span class=chip>%s %s</span><span class=chip>%s</span></div>
             <div class=metrics><div class=metric><span>连接自</span><b id=m-since>%s</b></div><div class=metric><span>后台最近验证</span><b id=m-verified>%s</b></div><div class=metric><span>实测速度</span><b class=c id=m-speed>%s</b></div><div class=metric><span>网页延时</span><b class=c id=m-web>%s</b></div><div class=metric><span>当前隧道</span><b class=g id=m-tun>%s</b></div><div class=metric><span>备用隧道</span><b id=m-standby>%s</b></div></div>
-            <div class=actions><form method=post action='%s/speed'><button class=ghost>测速</button></form><form method=post action='%s/disconnect'><button class=red>断开</button></form></div>
+            <div class=actions><form method=post action='%s/speed'><button class=ghost>测速</button></form><form method=post action='%s/blacklist/add'><button class=red>拉黑当前出口</button></form><form method=post action='%s/disconnect'><button class=red>断开</button></form></div>
             </div></div>""" % (
                 esc(ex.get("ip", "—")), layer_chip, flag(cur.get("country", "")), esc(ex.get("country", "")),
                 esc(ex.get("isp", "")),
                 esc(cur.get("since", "")), esc(_lv.get("t", "")), esc(speed_s), esc(web_s),
-                esc(_act), esc(_sb_txt), base, base)
+                esc(_act), esc(_sb_txt), base, base, base)
             # v5.10：当前卡片显示上次断开（时间 + 原因 + 处置；换 IP 时附新 IP）。
             # v5.14：始终渲染（没有时隐藏），实时轮询才能在断开后把它填出来。
             _disc = st.get("last_disconnect") or {}
@@ -1225,7 +1238,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.41</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.42</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1237,6 +1250,20 @@ class Panel(BaseHTTPRequestHandler):
         <form method=post action='%s/register/on'><button class=gray>开启注册模式（钉死当前出口）</button></form></div>
         <div class=note>注册模式：注册/登录账号时钉死当前已验证出口 IP，期间不自动切换、手动切换与改模式被拒绝；钉死节点失效或出口 IP 变化时网关拒绝转发（fail-closed），绝不跳 IP、绝不降级直连。默认 2 小时过期，横幅上可延长或退出。</div>
         </div>""" % (base, modes, esc(st.get("cc", "")), base, base)
+        # v5.42：拉黑名单卡（IP + 时间，可解除）。
+        _bl_rows = []
+        for _e in blacklist_entries():
+            _bl_rows.append("<div class=qrow><div><div class=qip>%s<small>节点 %s · %s · 拉黑于 %s</small></div></div>"
+                            "<div class=qstat><span class='badge bad'>已拉黑</span><div class=qbtns>"
+                            "<form method=post action='%s/blacklist/remove'>"
+                            "<input type=hidden name=exit_ip value='%s'><input type=hidden name=node_ip value='%s'>"
+                            "<button class=sm>解除</button></form></div></div></div>" % (
+                                esc(_e.get("exit_ip") or "—"), esc(_e.get("node_ip") or "—"),
+                                esc(_e.get("cc") or ""), esc(time.strftime("%Y-%m-%d %H:%M", time.localtime(_e.get("ts") or 0))),
+                                base, esc(_e.get("exit_ip") or ""), esc(_e.get("node_ip") or "")))
+        blacklist_card = ("<div class=card><h2>拉黑出口 <span class=tag>%d 条</span></h2>%s"
+                          "<div class=note>拉黑的出口/节点不再给已验证徽标、不进冷备队列、自动切换与预热不选、注册模式不能钉、档案不复活。误拉黑点解除即可恢复。</div></div>"
+                          % (len(_bl_rows), "".join(_bl_rows) or "<div class=mut>暂无拉黑记录。在当前出口卡片点「拉黑当前出口」添加。</div>"))
         table = ""
         # v5.12：冷备队列 = 本国已验证可切换的节点（点赞优先、评分排序），不再由
         # 收藏驱动。收藏的节点流动性太大（今天通、明天不一定通），队列只认实测：
@@ -1281,7 +1308,9 @@ class Panel(BaseHTTPRequestHandler):
                 if is_cur:
                     live = "<span class='badge main'>主节点</span>"
                     _iqt_cur = _ipqc_text(_vrec(ip))
-                    if _iqt_cur:
+                    if is_blacklisted(ip, _vrec(ip).get("vexit")):
+                        live += " <span class='badge bad'>已拉黑</span>"
+                    elif _iqt_cur:
                         live += " <span class=mut>%s</span>" % esc(_iqt_cur)
                     btns = "<span class='badge idle'>当前连接</span>"
                     dot_html = "<span class=pdot style='background:#00ffa3'></span>"
@@ -1358,6 +1387,9 @@ class Panel(BaseHTTPRequestHandler):
             # 它，整行不动；轮探 ms / 成功率放外面（变化慢，不用实时换）。
             if _verifying_ip and n["ip"] == _verifying_ip:
                 _vb = "<span class='badge verifying'>验证中…</span>"
+                _vrest = ""
+            elif is_blacklisted(n["ip"], _vrec(n["ip"]).get("vexit")):
+                _vb = "<span class='badge bad'>已拉黑</span>"
                 _vrest = ""
             elif _verified(n["ip"]):
                 _vb = "<span class='badge verified'>✓ 已验证可切换</span>"
@@ -1490,7 +1522,7 @@ class Panel(BaseHTTPRequestHandler):
             "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
         foot = "<div class=foot>CN-GK <span>//</span> RESIDENTIAL EXIT CORE <span>//</span> 黑科技面板 v3</div>"
-        self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
+        self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
 
     def do_POST(self):
         base = "/" + self.cfg["panel_path"]
@@ -1587,6 +1619,36 @@ class Panel(BaseHTTPRequestHandler):
                 st["register_mode"] = _reg; set_state(st)
                 add_event("注册模式已延长 %d 小时（钉死 %s）"
                           % (REGISTER_MODE_TTL_SEC // 3600, _reg.get("exit_ip", "")))
+            _redir()
+        elif action == "/blacklist/add":
+            st = get_state(); cur = st.get("current") or {}
+            _ex = cur.get("exit") or {}
+            if register_mode(st):
+                add_event("注册模式中，拒绝拉黑当前出口；请先退出注册模式")
+                _redir()
+            elif not cur.get("ip") or not _ex.get("ip"):
+                add_event("拉黑失败：当前无已验证出口")
+                _redir()
+            else:
+                blacklist_add(_ex.get("ip"), cur.get("ip"), _ex.get("cc") or cur.get("cc", ""),
+                              cur.get("hostname", ""))
+                # 立刻摘徽标（验证/队列/自动切换随后都跳过它）。
+                for _store in ("verify_status", "fav_status"):
+                    _vs = st.get(_store) or {}
+                    if isinstance(_vs.get(cur.get("ip")), dict):
+                        _vs[cur.get("ip")]["verified"] = False
+                        _vs[cur.get("ip")]["why"] = "blacklisted"
+                        _vs[cur.get("ip")]["why_text"] = "已拉黑出口"
+                    st[_store] = _vs
+                set_state(st)
+                add_event("已拉黑出口 %s（节点 %s），正在自动切到冷备合格节点"
+                          % (_ex.get("ip"), cur.get("ip")))
+                bg(lambda: connect_node(cfg, None,
+                   (st.get("cc") or "") if st.get("mode") == "fixed-country" else "",
+                   exclude_ip=cur.get("ip")))
+        elif action == "/blacklist/remove":
+            if blacklist_remove(val("exit_ip"), val("node_ip")):
+                add_event("已解除拉黑：出口 %s（节点 %s）" % (val("exit_ip"), val("node_ip")))
             _redir()
         elif action == "/disconnect": bg(disconnect)
         elif action == "/refresh": bg(lambda: fetch_nodes(force=True));

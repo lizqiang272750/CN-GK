@@ -5,7 +5,7 @@ import base64, csv, hashlib, io, ipaddress, json, math, os, random, re
 import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, PROBE_CC_INTERVAL_SEC, PROBE_UP_ALPHA, PROBE_MSA_ALPHA, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json, is_oracle_exit, register_mode, IPQC_MIN_SCORE, IPQC_CACHE_TTL_SEC, IPQC_FAIL_CACHE_SEC, IPQC_TIMEOUT_SEC, IPQC_MAX_BYTES, IPQC_CACHE_MAX
+from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, PROBE_CC_INTERVAL_SEC, PROBE_UP_ALPHA, PROBE_MSA_ALPHA, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json, is_oracle_exit, register_mode, is_blacklisted, IPQC_MIN_SCORE, IPQC_CACHE_TTL_SEC, IPQC_FAIL_CACHE_SEC, IPQC_TIMEOUT_SEC, IPQC_MAX_BYTES, IPQC_CACHE_MAX
 try:
     from gc_archive import ARCHIVE_BATCH, ARCHIVE_BATCH_DOWN, ARCHIVE_STEP_GAP_SEC
 except Exception:
@@ -68,6 +68,7 @@ WHY_TEXT = {
     "ipqc_broadcast": "ipqc 广播 IP（登记≠定位）",
     "ipqc_lowscore": "ipqc 纯净度低分",
     "ipqc_country": "ipqc 国家不一致",
+    "blacklisted": "已拉黑出口",
 }
 # v5.39：ipqc 不通过不是隧道故障——不累计连续失败、不淘汰出池（节点还能用，
 # 只是不配“已验证可切换”徽标；淘汰+dead 48 小时会把选定国池子误杀空）。
@@ -78,7 +79,7 @@ LOCAL_WHYS = {"local_dev", "local_resource", "exit_service", "route_flip"}
 TRANSIENT_WHYS = {"node_noresponse", "exit_dns", "exit_tcp"}  # 暂时不行：连续 2 次才淘汰，TTL 缩到 30 分钟
 PERMANENT_WHYS = {"node_auth", "node_config"}  # 永久不行：1 次直接淘汰
 EVICT_AFTER_2_WHYS = {"node_refused"} | TRANSIENT_WHYS  # 连续 2 次失败才淘汰
-NEVER_EVICT_WHYS = LOCAL_WHYS | {"exit_timeout"} | IPQC_WHYS  # 永不淘汰（本机/服务问题 + 出口太慢只降级 + ipqc 不合格只摘徽标）
+NEVER_EVICT_WHYS = LOCAL_WHYS | {"exit_timeout", "blacklisted"} | IPQC_WHYS  # 永不淘汰（本机/服务问题 + 出口太慢只降级 + ipqc 不合格只摘徽标）
 TRANSIENT_TTL_SEC = 1800  # 暂时失败重验 TTL（30 分钟）
 
 
@@ -277,6 +278,9 @@ def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None, ipqc=None):
     沿用上次的，不拿 None 覆盖）。}
     面板主节点表据此标“✓ 已验证可切换”/“隧道验证失败 · 原因”。失败也写，
     过期前不重复验。v5.9：本机/服务类原因不是节点的错，不累计失败次数。"""
+    # v5.42：拉黑出口永不给徽标（所有给徽标路径的最后一道闸）。
+    if verified and is_blacklisted(ip, exit_ip):
+        verified = False; why = "blacklisted"
     get_state, set_state = gc_common._bind("get_state", "set_state")
     st = get_state()
     vs = st.get("verify_status", {})
@@ -285,7 +289,7 @@ def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None, ipqc=None):
         _fails = 0; _last_ok = time.time()
         _ok_count = (prev.get("ok_count", 0) or 0) + 1  # v5.33：验证成功次数（档案认“活过”用）
         _mbps = mbps if mbps is not None else prev.get("mbps")
-    elif why in LOCAL_WHYS or why in IPQC_WHYS:
+    elif why in LOCAL_WHYS or why in IPQC_WHYS or why == "blacklisted":
         # v5.39：ipqc 不合格不累计连续失败（隧道是通的，身份问题不是故障）。
         _fails = prev.get("fails", 0) or 0; _last_ok = prev.get("last_ok")
         _ok_count = prev.get("ok_count", 0) or 0
@@ -315,6 +319,8 @@ def _fav_verify_write(ip, verified, ms, exit_ip, why=None, ipqc=None):
     v5.7：同时写一份到 verify_status（通用验证记录），冷备队列与主节点表
     都以 verify_status 为准、fav_status 为兼容，两处对收藏节点永远一致。
     v5.9：附失败原因码 why（见 _verify_write）。"""
+    if verified and is_blacklisted(ip, exit_ip):
+        verified = False; why = "blacklisted"
     get_state, set_state = gc_common._bind("get_state", "set_state")
     st = get_state()
     fs = st.get("fav_status", {})
@@ -331,7 +337,7 @@ def _fav_verify_write(ip, verified, ms, exit_ip, why=None, ipqc=None):
     if verified:
         ent["fails"] = 0; ent["last_ok"] = ent["vt"]
         ent["ok_count"] = (ent.get("ok_count", 0) or 0) + 1  # v5.33：验证成功次数（档案认“活过”用）
-    elif why in LOCAL_WHYS or why in IPQC_WHYS:
+    elif why in LOCAL_WHYS or why in IPQC_WHYS or why == "blacklisted":
         ent["fails"] = prev_fails
         ent["ok_count"] = ent.get("ok_count", 0) or 0
     else:
@@ -434,7 +440,7 @@ def fav_verify(cfg=None):
             return not (v.get("verified") is True and (now - float(v.get("vt", 0) or 0)) < FAV_VERIFY_TTL_SEC)
         except Exception:
             return True
-    cands = [ip for ip in favs if _stale(ip)]
+    cands = [ip for ip in favs if _stale(ip) and not is_blacklisted(ip)]
     if not cands: return
     # 最久未验证的先；当前节点本身不用另建隧道——正在跑的隧道就是证明。
     cands.sort(key=lambda ip: float((fav_status.get(ip) or {}).get("vt", 0) or 0))
@@ -539,6 +545,7 @@ def _prewarm_top(cfg):
         return False
     # 队首：选定国已验证节点，按队列同一顺序（点赞优先、速度从高到低、验证延时从低到高、评分平局）。
     cands = [n for n in nodes if _verified(n["ip"]) and n["ip"] != cur_ip
+             and not is_blacklisted(n["ip"], (vstat.get(n["ip"]) or {}).get("vexit"))
              and (not cc_cfg or (n.get("cc") or "").upper() == cc_cfg)]
     if not cands:
         return False
@@ -692,8 +699,8 @@ def _archive_probe_step(cfg, t_start=None):
         if t_start is None and time.time() - now > 240:
             break
         ip = entry.get("ip")
-        if not ip:
-            continue
+        if not ip or is_blacklisted(ip):
+            continue  # v5.42：拉黑节点不重测、不复活
         entry["last_probe"] = now
         try:
             if switch_busy():
@@ -712,6 +719,8 @@ def _archive_probe_step(cfg, t_start=None):
         verified, _iq_why, _iq = _ipqc_gate(verified, exit_ip, entry.get("cc"), cc_cfg)
         if _iq_why:
             why = _iq_why
+        if verified and is_blacklisted(ip, exit_ip):
+            verified = False; why = "blacklisted"  # v5.42：出口命中拉黑，不复活
         try:
             _verify_write(ip, verified, ms, exit_ip, why, mbps, _iq)
         except Exception:
@@ -745,7 +754,7 @@ def _archive_probe_step(cfg, t_start=None):
         else:
             # 失败：本机/服务类原因不是节点的错，不累计连续失败（与 _verify_write 同口径）。
             # v5.39：ipqc 不合格同样不累计（隧道通、身份不合格，不该被档案淘汰）。
-            if why not in LOCAL_WHYS and why not in IPQC_WHYS:
+            if why not in LOCAL_WHYS and why not in IPQC_WHYS and why != "blacklisted":
                 try:
                     entry["fails"] = int(entry.get("fails") or 0) + 1
                 except Exception:
@@ -914,6 +923,7 @@ def verify_round(cfg=None, limit=None):
         return bool(cc_cfg and (n.get("cc") or "").upper() == cc_cfg)
     cands = [n for n in nodes
              if n["ip"] in probe_ok and _stale(n["ip"], _ttl_for(n))
+             and not is_blacklisted(n["ip"])
              and (not cc_cfg or _in_cc(n))]
     _fallback_cc = None
     if not cands and cc_cfg:
@@ -924,10 +934,13 @@ def verify_round(cfg=None, limit=None):
                 return _e.get("verified") is True and (now - _vt(_e)) < FAV_VERIFY_TTL_SEC
             except Exception:
                 return False
-        _has_usable = any(_in_cc(n) and _fresh_verified(n["ip"]) for n in nodes)
+        _has_usable = any(_in_cc(n) and _fresh_verified(n["ip"])
+                          and not is_blacklisted(n["ip"], _last_entry(n["ip"]).get("vexit"))
+                          for n in nodes)
         if not _has_usable:
             _fb = [n for n in nodes
                    if n["ip"] in probe_ok and _stale(n["ip"], _ttl_for(n))
+                   and not is_blacklisted(n["ip"])
                    and not _in_cc(n)]
             if _fb:
                 # 国家实力：可达节点数多优先、最高评分高优先。
@@ -1031,6 +1044,8 @@ def verify_round(cfg=None, limit=None):
         verified, _iq_why, _iq = _ipqc_gate(verified, exit_ip, n.get("cc"), cc_cfg)
         if _iq_why:
             why = _iq_why
+        if verified and is_blacklisted(target_ip, exit_ip):
+            verified = False; why = "blacklisted"; _iq_why = "blacklisted"
         if not verified:
             if _iq_why:
                 # ipqc 不合格：隧道其实通，不算本轮失败（熔断口径不变），不进淘汰名单。

@@ -192,6 +192,88 @@ def register_mode_failed(st=None, now=None):
     return bool(reg and reg.get("status") == "failed")
 
 
+# v5.42：拉黑出口——某个出口 IP 本身有问题（ipqc 100 分、所有门槛都过，
+# 但实际用起来断连）时，用户在面板一键拉黑。记录出口 IP + 节点标识到
+# blacklist.json（重启不丢，上限 200 条 FIFO）；验证/冷备/自动切换/预热/
+# 注册模式/档案复活全部跳过。名单小、内存缓存 + mtime 检查，不每请求读盘。
+BLACKLIST_MAX = 200
+_BLACKLIST_LOCK = threading.RLock()
+_BLACKLIST_CACHE = {"mtime": None, "entries": []}
+
+def _blacklist_sanitize(raw):
+    out = []
+    if isinstance(raw, list):
+        for e in raw:
+            if not isinstance(e, dict):
+                continue
+            ent = {"exit_ip": str(e.get("exit_ip") or ""), "node_ip": str(e.get("node_ip") or ""),
+                   "cc": str(e.get("cc") or ""), "hostname": str(e.get("hostname") or ""),
+                   "ts": float(e.get("ts") or 0)}
+            if ent["exit_ip"] or ent["node_ip"]:
+                out.append(ent)
+    return out[-BLACKLIST_MAX:]
+
+def blacklist_entries():
+    """拉黑名单（内存缓存，文件 mtime 变了才重读）。返回副本。"""
+    path = p("blacklist.json")
+    with _BLACKLIST_LOCK:
+        try:
+            mt = os.path.getmtime(path)
+        except Exception:
+            mt = None
+        if mt != _BLACKLIST_CACHE["mtime"]:
+            _BLACKLIST_CACHE["entries"] = _blacklist_sanitize(load_json(path, []))
+            _BLACKLIST_CACHE["mtime"] = mt
+        return [dict(e) for e in _BLACKLIST_CACHE["entries"]]
+
+def _blacklist_save(entries):
+    entries = _blacklist_sanitize(entries)
+    save_json(p("blacklist.json"), entries)
+    with _BLACKLIST_LOCK:
+        _BLACKLIST_CACHE["entries"] = entries
+        try:
+            _BLACKLIST_CACHE["mtime"] = os.path.getmtime(p("blacklist.json"))
+        except Exception:
+            _BLACKLIST_CACHE["mtime"] = None
+    return entries
+
+def is_blacklisted(node_ip=None, exit_ip=None):
+    """节点 IP 或出口 IP 任一命中名单即算拉黑（同一节点换出口、同一出口换节点都挡）。"""
+    node_ip = str(node_ip or ""); exit_ip = str(exit_ip or "")
+    if not node_ip and not exit_ip:
+        return False
+    for e in blacklist_entries():
+        if exit_ip and e.get("exit_ip") == exit_ip:
+            return True
+        if node_ip and e.get("node_ip") == node_ip:
+            return True
+    return False
+
+def blacklist_add(exit_ip, node_ip, cc="", hostname=""):
+    """加一条拉黑记录（同出口+同节点去重刷新时间）。返回该条目。"""
+    exit_ip = str(exit_ip or ""); node_ip = str(node_ip or "")
+    with _BLACKLIST_LOCK:
+        entries = [e for e in blacklist_entries()
+                   if not (e.get("exit_ip") == exit_ip and e.get("node_ip") == node_ip)]
+        ent = {"exit_ip": exit_ip, "node_ip": node_ip, "cc": str(cc or ""),
+               "hostname": str(hostname or ""), "ts": time.time()}
+        entries.append(ent)
+        _blacklist_save(entries)
+        return ent
+
+def blacklist_remove(exit_ip, node_ip):
+    """解除一条拉黑。返回是否真的删掉了。"""
+    exit_ip = str(exit_ip or ""); node_ip = str(node_ip or "")
+    with _BLACKLIST_LOCK:
+        entries = blacklist_entries()
+        kept = [e for e in entries
+                if not (e.get("exit_ip") == exit_ip and e.get("node_ip") == node_ip)]
+        if len(kept) == len(entries):
+            return False
+        _blacklist_save(kept)
+        return True
+
+
 def p(*names): return os.path.join(DATA, *names)
 
 

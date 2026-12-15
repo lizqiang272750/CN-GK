@@ -1383,7 +1383,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.41" in _data53.get("ticker", "")
+                     and "v5.42" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -3176,7 +3176,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.41" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.42" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3209,8 +3209,67 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "当前 1 + 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.41" in _html123,
+                     and _block123 is True and "v5.42" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
+
+
+# ---------------- W124: v5.42 — blacklist store (dedupe/cap/remove/match) ----------------
+gc.blacklist_add("203.0.113.99", "203.0.113.21", "US")
+gc.blacklist_add("203.0.113.99", "203.0.113.21", "US")
+_bl124 = gc.blacklist_entries()
+results.append(check("W124 blacklist dedupe + node/exit match + remove",
+                     len(_bl124) == 1 and gc.is_blacklisted("203.0.113.21")
+                     and gc.is_blacklisted(None, "203.0.113.99")
+                     and gc.is_blacklisted("198.51.100.1", "203.0.113.99")
+                     and not gc.is_blacklisted("198.51.100.1", "198.51.100.2")
+                     and gc.blacklist_remove("203.0.113.99", "203.0.113.21") is True
+                     and not gc.is_blacklisted("203.0.113.21"),
+                     str(_bl124)))
+
+# ---------------- W125: v5.42 — badge stripped, queue/api/panel, register blocked ----------------
+gc.blacklist_add("203.0.113.21", "203.0.113.21", "US")
+import gc_probe as _gp125
+_gp125._verify_write("203.0.113.21", True, 100, "203.0.113.21")
+_st125 = gc.get_state()
+_v125 = (_st125.get("verify_status") or {}).get("203.0.113.21") or {}
+_now125 = time.time()
+_st125b = {"mode": "auto", "cc": "US", "chain": ["US"],
+           "current": _cur("203.0.113.22", "US", "United States"),
+           "favorites": [], "fav_status": {},
+           "verify_status": {
+               "203.0.113.21": {"verified": True, "vt": _now125, "vms": 100,
+                                 "vexit": "203.0.113.21"},
+               "203.0.113.22": {"verified": True, "vt": _now125, "vms": 110,
+                                 "vexit": "203.0.113.22"}},
+           "fail_count": 0, "events": [], "watch": [], "watch_interval": 900,
+           "watch_hits": [], "likes": []}
+_data125 = render_api(_st125b, pool=[US1, US2])
+_rows125 = _data125.get("queue", {}).get("rows") or []
+_html125 = render_panel(_st125b, pool=[US1, US2])
+_block125 = gc._ipqc_register_block(
+    {"cc": "US", "current": {"ip": "203.0.113.21"}},
+    {"ip": "203.0.113.21", "cc": "US"})
+results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, register blocked",
+                     _v125.get("verified") is False and _v125.get("why") == "blacklisted"
+                     and all(r.get("ip") != "203.0.113.21" for r in _rows125)
+                     and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
+                     and len(_data125.get("blacklist") or []) == 1
+                     and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
+                     and "解除" in _html125 and _block125 is True and "v5.42" in _html125,
+                     str((_v125, _rows125, _data125.get("blacklist")))))
+
+# ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
+_arc126 = {}
+import gc_archive as _ga126
+_added126 = _ga126.archive_add_entry(_arc126, US1, {"ok_count": 3, "last_ok": _now125}, 0.9, _now125)
+_pick126 = gc.archive_pick({"203.0.113.21:1194": {"ip": "203.0.113.21", "cc": "US",
+                                                    "fails": 0, "last_probe": 0}},
+                           4, "US", _now125)
+_manual126 = gc.connect_node({}, US1)
+results.append(check("W126 blacklisted not archived/picked; manual switch refused",
+                     _added126 is False and _pick126 == [] and _manual126 is False,
+                     str((_added126, _pick126, _manual126))))
+gc.blacklist_remove("203.0.113.21", "203.0.113.21")
 
 
 print()

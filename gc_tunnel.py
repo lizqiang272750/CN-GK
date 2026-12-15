@@ -6,7 +6,7 @@ import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed
+from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, is_blacklisted
 from gc_nodes import rank_score, hist_get
 from gc_probe import _dev_mark, _dev_table, _verify_write, fav_verify, WHY_TEXT, ipqc_check
 
@@ -1079,12 +1079,14 @@ def _primary_ready(chain):
     def _pvms(ip):
         _vm = (vstat.get(ip) or {}).get("vms")
         return float(_vm) if isinstance(_vm, (int, float)) else float("inf")
-    _ready = sorted([n for n in _cc_nodes if _fresh_verified(n)],
+    _ready = sorted([n for n in _cc_nodes if _fresh_verified(n)
+                     and not is_blacklisted(n["ip"], (vstat.get(n["ip"]) or {}).get("vexit"))],
                     key=lambda n: (0 if n["ip"] in likes else 1, _pvms(n["ip"]), -float(n.get("rank", 0) or 0)))
     if _ready:
         return _ready[0]
     hist = get_history()
-    cands = [n for n in nodes if n["cc"] == primary and n.get("residential") is True]
+    cands = [n for n in nodes if n["cc"] == primary and n.get("residential") is True
+             and not is_blacklisted(n["ip"])]
     def _measured(n):
         e = hist_get(hist, n) or {}
         return (e.get("ok", 0) + e.get("fail", 0)) >= 3 and e.get("ok", 0) > e.get("fail", 0)
@@ -1130,6 +1132,12 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
     TUNNEL, _preprobe, add_event, dns_query_a, enrich, enriched_pool, exit_check, fetch_nodes, get_history, get_state, hist_latency, hist_update, node_key, probe_node, rank, set_state, set_switch = gc_common._bind("TUNNEL", "_preprobe", "add_event", "dns_query_a", "enrich", "enriched_pool", "exit_check", "fetch_nodes", "get_history", "get_state", "hist_latency", "hist_update", "node_key", "probe_node", "rank", "set_state", "set_switch")
     # v5.38：注册模式守卫——钉死期间一切切换（手动/自动/回切/回落）全部拒绝，
     # 出口 IP 绝不许动；退出注册模式时先清记录再走正常切换，不受此守卫影响。
+    # v5.42：手动点名拉黑节点直接拒绝（先在面板解除拉黑再切）。
+    if target is not None and is_blacklisted(target.get("ip")):
+        add_event("节点 %s 已拉黑，未切换；请先在面板解除拉黑" % target.get("ip"))
+        if track_switch:
+            set_switch(target, "refused", "%s 已拉黑，未切换，请先解除拉黑" % target.get("ip"))
+        return False
     _reg = register_mode(get_state())
     if _reg:
         add_event("注册模式中（钉死 %s），拒绝切换；请先退出注册模式" % _reg.get("exit_ip", ""))
@@ -1177,6 +1185,11 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                 add_event("当前节点已变更（%s），取消本次自动切换" % _cur_now)
                 return True
         nodes = enriched_pool()
+        if target is None:
+            # v5.42：自动选节点全程跳过拉黑（节点 IP 或已知出口 IP 命中都跳）。
+            _vs_bl = get_state().get("verify_status", {}) or {}
+            nodes = [n for n in nodes
+                     if not is_blacklisted(n["ip"], (_vs_bl.get(n["ip"]) or {}).get("vexit"))]
         hist = get_history()
         likes = [ip for ip in get_state().get("likes", []) if ip]
         likeset = set(likes)
@@ -1401,6 +1414,12 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                 hist_update(node_key(n), False); add_event("✗ %s 隧道建立失败" % n["ip"])
                 _fail_note(None, "隧道建立失败", ms, stage="start"); return False
             info = exit_check(cfg)
+            if info and info.get("status") == "success" and is_blacklisted(n["ip"], info.get("query")):
+                hist_update(node_key(n), False)
+                add_event("✗ %s 出口 %s 已拉黑，未切换" % (n["ip"], info.get("query")))
+                TUNNEL.stop()
+                _fail_note("blacklisted", "出口已拉黑", round((time.time() - t0) * 1000), stage="exit")
+                return False
             if not info or info.get("status") != "success":
                 hist_update(node_key(n), False); add_event("✗ %s 出口验证失败" % n["ip"])
                 TUNNEL.stop()
@@ -1479,6 +1498,13 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
             _st["standby"] = {"dev": slot.dev, "ip": n["ip"], "cc": n["cc"], "status": "verifying"}
             set_state(_st)
             info, _why = TUNNEL.verify_slot(slot, cfg)
+            if info and info.get("status") == "success" and is_blacklisted(n["ip"], info.get("query")):
+                hist_update(node_key(n), False)
+                add_event("✗ %s 出口 %s 已拉黑，未切换（备用隧道，未影响当前连接）" % (n["ip"], info.get("query")))
+                TUNNEL.stop_slot(slot)
+                _st = get_state(); _st["standby"] = None; set_state(_st)
+                _fail_note("blacklisted", "出口已拉黑", round((time.time() - t0) * 1000), stage="exit")
+                return False
             if not info or info.get("status") != "success":
                 hist_update(node_key(n), False)
                 add_event("✗ %s 出口验证失败（%s，备用隧道，未影响当前连接）" % (n["ip"], WHY_TEXT.get(_why, "原因未知") if _why else "原因未知"))
@@ -2198,6 +2224,7 @@ def _health_tick(cfg, ctx):
                     _has_ready = any(
                         isinstance(v, dict) and v.get("verified") is True
                         and ip != _cur_q.get("ip")
+                        and not is_blacklisted(ip, v.get("vexit") if isinstance(v, dict) else None)
                         and time.time() - float(v.get("vt", 0) or 0) < VERIFY_TTL_SEC
                         for ip, v in _vs_q.items())
                     _mode_q = _st_q.get("mode", "manual")

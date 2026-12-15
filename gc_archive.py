@@ -47,7 +47,7 @@ import os
 import time
 
 import gc_common
-from gc_common import load_json, p, save_json
+from gc_common import load_json, p, save_json, is_blacklisted
 
 # --- 档案常量（v5.33 已确认方案，不要自行改数字）---
 ARCHIVE_ENABLED = True          # 总开关（关掉回到老行为：到期直接删）
@@ -180,6 +180,8 @@ def archive_add_entry(data, node, vrec, stability, now):
     国家代码存 "cc"（US 优先与淘汰保护都按 cc 认），长名存 "country"（展示用）。"""
     if not isinstance(node, dict) or not node.get("ip"):
         return False
+    if is_blacklisted(node.get("ip")):
+        return False  # v5.42：拉黑节点不进档案
     vrec = vrec or {}
     try:
         ok = int(vrec.get("ok_count") or 0)
@@ -306,6 +308,8 @@ def archive_pick(data, batch, cc, now):
     不再占名额。返回 [(key, entry), ...]，最多 batch 个。"""
     cands = []
     for k, e in data.items():
+        if is_blacklisted(e.get("ip")):
+            continue  # v5.42：拉黑节点不重测
         try:
             fails = int(e.get("fails") or 0)
         except Exception:
