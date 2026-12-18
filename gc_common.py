@@ -454,11 +454,25 @@ def conn_stats_score(ent):
 def stability_score(up):
     """v5.45：探针稳定分排序值（probe.json 的 up，0~1，轮探历史通的比例）。
     缺失/非法给中性 0.5，不惩罚没探过的新节点；超出范围夹回 0~1。
-    排序里独立排在连接时长分之后、速度之前：时长是真实连接证据，
-    稳定分是端口级旁证，两者不混算、面板上也分开标，用户看得懂顺序。"""
+    面板上分开标；排序时经 stable_long_score 与时长分合成（见下）。"""
     if isinstance(up, bool) or not isinstance(up, (int, float)):
         return 0.5
     return max(0.0, min(1.0, float(up)))
+
+
+def stable_long_score(dur_score, stab):
+    """v5.46：稳定长连综合分（分钟当量）= 连接时长分 + 20 × 探针稳定分。
+
+    为什么合成而不是先后排：旧口径时长分严格优先，两个节点时长只差
+    几十秒（显示都是“8分钟”）时，稳定 61% 的也能压过稳定 100% 的，
+    与用户“优先稳定评分高、尤其单次连接时间长”相悖。合成后稳定分
+    满格差（0→100%）值 20 分钟当量：时长微差（<约 8 分钟）时稳定
+    高者胜；小时级长连证据（时长分差几十上百）仍绝对优先，单次连
+    8 小时的节点不会被稳定分翻盘。无历史中性分 30 不变，探索位保留。"""
+    try:
+        return float(dur_score) + 20.0 * float(stab)
+    except Exception:
+        return CONN_STATS_NEUTRAL_MIN
 
 
 def conn_stats_text(ent):

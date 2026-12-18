@@ -1383,7 +1383,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.45" in _data53.get("ticker", "")
+                     and "v5.46" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -3176,7 +3176,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.45" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.46" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3209,7 +3209,7 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "当前 1 + 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.45" in _html123,
+                     and _block123 is True and "v5.46" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3255,7 +3255,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.45" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.46" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3348,7 +3348,7 @@ results.append(check("W129 queue: current pinned, then duration order (good>no-h
                      and "上次连接 2小时0分" in (_rows129[1].get("conn_text") or "")
                      and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
                      and "已连接时长" in _html129 and "未实际连接过" in _html129
-                     and "v5.45" in _html129,
+                     and "v5.46" in _html129,
                      str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
 
 # ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
@@ -3464,7 +3464,7 @@ results.append(check("W133 layout: country+note folded, queue 3-line tags, stati
                      and "已连接 · 隧道已连接" in _html133
                      and "TUNNEL ACTIVE" not in _html133 and ">LIVE<" not in _html133
                      and "id=st-cause" in _html133 and "class=cause" in _html133
-                     and "v5.45" in _html133 and "v5.45" in _data133.get("ticker", ""),
+                     and "v5.46" in _html133 and "v5.46" in _data133.get("ticker", ""),
                      _html133[:800]))
 
 
@@ -3513,7 +3513,7 @@ results.append(check("W134 current card: head state+duration, meta line, 4 metri
                      and "class=spacer" in _card134 and "拉黑当前出口" in _card134
                      and "radar" not in _html134 and "m-livechip" not in _html134
                      and "当前隧道</span>" in _card134 and "备用隧道" not in _card134
-                     and "v5.45" in _html134,
+                     and "v5.46" in _html134,
                      _card134[:1200]))
 
 
@@ -3583,6 +3583,143 @@ results.append(check("W135b auto-switch: stability-high verified first when dura
                      _ok135 is True
                      and (e.state.get("current") or {}).get("ip") == "203.0.113.21",
                      str((e.state.get("current"), e.events[-5:]))))
+
+
+# ---------------- W136: v5.46 — verified head never dropped by preprobe; stale badge not selected ----------------
+# 复现 2026-12-18 08:36：队首上次/最长 8 小时、稳定 100%，预探测一时无响应；
+# 旧代码 ver_in_trials 只留 resp/unk，队首被静默丢出名单，改连未实际连接过的。
+e = Env(pool=[US1, US2, US3], dual=True); e.install()
+_now136 = time.time()
+write_json("probe.json", {"203.0.113.21": {"ok": True, "ms": 40, "t": int(_now136), "up": 0.61},
+                          "203.0.113.23": {"ok": True, "ms": 40, "t": int(_now136), "up": 1.0}})
+e.state["mode"] = "auto"; e.state["cc"] = "US"; e.state["chain"] = ["US"]
+e.state["verify_status"] = {
+    "203.0.113.21": {"verified": True, "vt": _now136, "vms": 50, "mbps": 99,
+                     "vexit": "203.0.113.21"},
+    "203.0.113.22": {"verified": True, "vt": _now136, "vms": 60, "mbps": 50,
+                     "vexit": "203.0.113.22"},
+    "203.0.113.23": {"verified": True, "vt": _now136, "vms": 500, "mbps": 1,
+                     "vexit": "203.0.113.23"}}
+e.state["conn_stats"] = {
+    "203.0.113.23": {"n": 1, "total_sec": 28800, "max_sec": 28800, "last_sec": 28800,
+                     "last_end_ts": _now136, "last_reason": "manual_switch"}}
+e.set_current(US2)
+e.state["current"]["session_start_ts"] = _now136 - 600
+_preprobed136 = []
+def _preprobe_drop_head(pool, timeout=2.5):
+    _preprobed136.extend(n["ip"] for n in pool)
+    return ([(n, 10) for n in pool if n["ip"] != "203.0.113.23"], [])
+gc._preprobe = _preprobe_drop_head
+e.tun.ok_ips = {"203.0.113.21", "203.0.113.22", "203.0.113.23"}
+e.tun.exit_ok_ips = {"203.0.113.21", "203.0.113.22", "203.0.113.23"}
+e.exit_map["default"] = {"status": "success", "query": "203.0.113.23",
+                         "countryCode": "US", "country": "United States",
+                         "isp": "Test ISP"}
+_ok136 = gc.connect_node({}, None, "US", exclude_ip="203.0.113.22")
+results.append(check("W136 auto-switch tries queue head first despite preprobe no-response",
+                     _ok136 is True
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.23"
+                     and "203.0.113.23" not in _preprobed136
+                     and any("自动切换候选顺序：203.0.113.23" in ev for ev in e.events),
+                     str((e.state.get("current"), _preprobed136, e.events[-5:]))))
+# 徽标 TTL 与队列统一：选定国徽标过期（>30 分钟）的长连节点不再算已验证，
+# 自动切换选新鲜徽标节点，不跳队列顺序。
+e = Env(pool=[US1, US2, US3], dual=True); e.install()
+write_json("probe.json", {})
+e.state["mode"] = "auto"; e.state["cc"] = "US"; e.state["chain"] = ["US"]
+e.state["verify_status"] = {
+    "203.0.113.21": {"verified": True, "vt": time.time(), "vms": 50, "mbps": 99,
+                     "vexit": "203.0.113.21"},
+    "203.0.113.22": {"verified": True, "vt": time.time(), "vms": 60, "mbps": 50,
+                     "vexit": "203.0.113.22"},
+    "203.0.113.23": {"verified": True, "vt": time.time() - 3600, "vms": 50, "mbps": 99,
+                     "vexit": "203.0.113.23"}}
+e.state["conn_stats"] = {
+    "203.0.113.23": {"n": 1, "total_sec": 28800, "max_sec": 28800, "last_sec": 28800,
+                     "last_end_ts": time.time(), "last_reason": "manual_switch"}}
+e.set_current(US2)
+e.state["current"]["session_start_ts"] = time.time() - 600
+e.tun.ok_ips = {"203.0.113.21", "203.0.113.22", "203.0.113.23"}
+e.tun.exit_ok_ips = {"203.0.113.21", "203.0.113.22", "203.0.113.23"}
+e.exit_map["default"] = {"status": "success", "query": "203.0.113.21",
+                         "countryCode": "US", "country": "United States",
+                         "isp": "Test ISP"}
+_ok136b = gc.connect_node({}, None, "US", exclude_ip="203.0.113.22")
+results.append(check("W136b stale selected-country badge (1h) not treated as verified",
+                     _ok136b is True
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.21",
+                     str((e.state.get("current"), e.events[-5:]))))
+
+
+# ---------------- W137: v5.46 — prewarm picks queue head (stable-long), not fastest ----------------
+e = Env(pool=[US1, US2, US3], dual=True); e.install()
+_now137 = time.time()
+write_json("probe.json", {"203.0.113.21": {"ok": True, "ms": 40, "t": int(_now137), "up": 1.0},
+                          "203.0.113.23": {"ok": True, "ms": 40, "t": int(_now137), "up": 1.0}})
+e.state["mode"] = "auto"; e.state["cc"] = "US"; e.state["chain"] = ["US"]
+e.state["verify_status"] = {
+    "203.0.113.21": {"verified": True, "vt": _now137, "vms": 50, "mbps": 99,
+                     "vexit": "203.0.113.21"},
+    "203.0.113.22": {"verified": True, "vt": _now137, "vms": 60, "mbps": 50,
+                     "vexit": "203.0.113.22"},
+    "203.0.113.23": {"verified": True, "vt": _now137, "vms": 500, "mbps": 1,
+                     "vexit": "203.0.113.23"}}
+e.state["conn_stats"] = {
+    "203.0.113.23": {"n": 1, "total_sec": 28800, "max_sec": 28800, "last_sec": 28800,
+                     "last_end_ts": _now137, "last_reason": "manual_switch"}}
+e.set_current(US2)
+e.tun.ok_ips = {"203.0.113.21", "203.0.113.23"}
+e.tun.exit_ok_ips = {"203.0.113.21", "203.0.113.23"}
+_ok137 = gc._prewarm_top({})
+results.append(check("W137 prewarm warms queue head (8h stable) not fastest no-history",
+                     _ok137 is True
+                     and (e.state.get("standby") or {}).get("ip") == "203.0.113.23"
+                     and e.tun.idle_slot().node is not None
+                     and e.tun.idle_slot().node["ip"] == "203.0.113.23",
+                     str((e.state.get("standby"), e.tun.log[-5:]))))
+
+
+# ---------------- W138: v5.46 — duration micro-diff: stability wins; long session still dominates ----------------
+_now138 = time.time()
+write_json("probe.json", {"203.0.113.21": {"ok": True, "ms": 40, "t": int(_now138), "up": 0.61},
+                          "203.0.113.23": {"ok": True, "ms": 40, "t": int(_now138), "up": 1.0}})
+_st138 = {"mode": "auto", "cc": "US", "chain": ["US"],
+          "current": dict(_cur("203.0.113.22", "US", "United States"),
+                          session_start_ts=_now138 - 600, session_last_seen_ts=_now138),
+          "favorites": [], "fav_status": {},
+          "verify_status": {
+              "203.0.113.21": {"verified": True, "vt": _now138, "vms": 50, "mbps": 99,
+                               "vexit": "203.0.113.21"},
+              "203.0.113.22": {"verified": True, "vt": _now138, "vms": 60, "mbps": 50,
+                               "vexit": "203.0.113.22"},
+              "203.0.113.23": {"verified": True, "vt": _now138, "vms": 50, "mbps": 1,
+                               "vexit": "203.0.113.23"}},
+          "conn_stats": {
+              # 两者显示都是约 8 分钟，21 只多连 30 秒但稳定 61%，23 稳定 100%。
+              "203.0.113.21": {"n": 1, "total_sec": 510, "max_sec": 510, "last_sec": 510,
+                               "last_end_ts": _now138, "last_reason": "health_fail"},
+              "203.0.113.23": {"n": 1, "total_sec": 480, "max_sec": 480, "last_sec": 480,
+                               "last_end_ts": _now138, "last_reason": "health_fail"}},
+          "fail_count": 0, "events": [], "watch": [], "watch_interval": 900,
+          "watch_hits": [], "likes": []}
+_rows138 = (render_api(_st138, pool=[US1, US2, US3]).get("queue", {}) or {}).get("rows") or []
+_html138 = render_panel(_st138, pool=[US1, US2, US3])
+results.append(check("W138 queue: stability 100% beats 61% on duration micro-diff; 8h still dominates",
+                     [r.get("ip") for r in _rows138] == ["203.0.113.22", "203.0.113.23", "203.0.113.21"]
+                     and gc.stable_long_score(gc.conn_stats_score(
+                         {"n": 1, "total_sec": 28800, "max_sec": 28800, "last_sec": 28800}), 0.61)
+                         > gc.stable_long_score(gc.conn_stats_score(None), 1.0)
+                     and "综合分=时长分+20×稳定分" in _html138,
+                     str([r.get("ip") for r in _rows138])))
+
+
+# ---------------- W139: v5.46 — left column not stretched, actions follow status ----------------
+results.append(check("W139 layout: grid align start, actions not pinned to bottom, v5.46",
+                     "align-items:start" in _html138
+                     and ".actions{display:flex;gap:10px;margin-top:16px" in _html138
+                     and "margin-top:auto" not in _html138
+                     and "v5.46" in _html138,
+                     _html138[:600]))
 
 
 print()

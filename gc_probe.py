@@ -5,7 +5,7 @@ import base64, csv, hashlib, io, ipaddress, json, math, os, random, re
 import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, PROBE_CC_INTERVAL_SEC, PROBE_UP_ALPHA, PROBE_MSA_ALPHA, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json, is_oracle_exit, register_mode, is_blacklisted, IPQC_MIN_SCORE, IPQC_CACHE_TTL_SEC, IPQC_FAIL_CACHE_SEC, IPQC_TIMEOUT_SEC, IPQC_MAX_BYTES, IPQC_CACHE_MAX
+from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, PROBE_CC_INTERVAL_SEC, PROBE_UP_ALPHA, PROBE_MSA_ALPHA, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json, is_oracle_exit, register_mode, is_blacklisted, IPQC_MIN_SCORE, IPQC_CACHE_TTL_SEC, IPQC_FAIL_CACHE_SEC, IPQC_TIMEOUT_SEC, IPQC_MAX_BYTES, IPQC_CACHE_MAX, conn_stats_score, stability_score, stable_long_score
 try:
     from gc_archive import ARCHIVE_BATCH, ARCHIVE_BATCH_DOWN, ARCHIVE_STEP_GAP_SEC
 except Exception:
@@ -522,10 +522,13 @@ def _prewarm_top(cfg):
     cur_ip = (st.get("current") or {}).get("ip")
     vstat = st.get("verify_status", {}) or {}
 
-    def _verified(ip):
+    def _verified(ip, cc=""):
+        # v5.46：与面板队列/自动切换统一口径——选定国徽标 30 分钟、他国 2 小时，
+        # 预热的必须是队列里看得见的队首，不是徽标已过期的旧节点。
         v = vstat.get(ip) or {}
+        _ttl = FAV_VERIFY_TTL_SEC if (cc_cfg and (cc or "").upper() == cc_cfg) else VERIFY_TTL_SEC
         try:
-            return v.get("verified") is True and (time.time() - float(v.get("vt", 0) or 0)) < VERIFY_TTL_SEC
+            return v.get("verified") is True and (time.time() - float(v.get("vt", 0) or 0)) < _ttl
         except Exception:
             return False
 
@@ -534,23 +537,36 @@ def _prewarm_top(cfg):
         return float(vm) if isinstance(vm, (int, float)) else float("inf")
 
     def _mbps(ip):
-        # v5.30：实测速度（mbps，验证通过后下载测出来的）；没测过速度的排最后，
-        # 与面板冷备队列同一顺序（点赞优先、速度从高到低、验证延时从低到高）。
         mb = (vstat.get(ip) or {}).get("mbps")
         return float(mb) if isinstance(mb, (int, float)) else -1.0
+
+    # v5.46：预热队首与冷备队列/自动切换同一排序（点赞>稳定长连综合分>
+    # 时长>稳定>速度>延时>评分）。旧口径点赞>速度>延时没跟 v5.43/v5.45
+    # 更新，预热的常不是队首，切换时只能停掉重建、加速落空。
+    _cstats_w = st.get("conn_stats") or {}
+    try:
+        _probe_w = get_probe() or {}
+    except Exception:
+        _probe_w = {}
+    def _wdur(ip):
+        return conn_stats_score(_cstats_w.get(ip))
+    def _wstab(ip):
+        return stability_score((_probe_w.get(ip) or {}).get("up"))
 
     try:
         nodes = enriched_pool()
     except Exception:
         return False
-    # 队首：选定国已验证节点，按队列同一顺序（点赞优先、速度从高到低、验证延时从低到高、评分平局）。
-    cands = [n for n in nodes if _verified(n["ip"]) and n["ip"] != cur_ip
+    # 队首：选定国已验证节点，按队列同一顺序（见上）。
+    cands = [n for n in nodes if _verified(n["ip"], n.get("cc")) and n["ip"] != cur_ip
              and not is_blacklisted(n["ip"], (vstat.get(n["ip"]) or {}).get("vexit"))
              and (not cc_cfg or (n.get("cc") or "").upper() == cc_cfg)]
     if not cands:
         return False
-    cands.sort(key=lambda n: (0 if n["ip"] in likeset else 1, -_mbps(n["ip"]), _vms(n["ip"]),
-                              -float(n.get("rank", 0) or 0)))
+    cands.sort(key=lambda n: (0 if n["ip"] in likeset else 1,
+                              -stable_long_score(_wdur(n["ip"]), _wstab(n["ip"])),
+                              -_wdur(n["ip"]), -_wstab(n["ip"]), -_mbps(n["ip"]),
+                              _vms(n["ip"]), -float(n.get("rank", 0) or 0)))
     top = cands[0]
     # 空闲槽已连着队首：不用重建（已预热）。
     try:

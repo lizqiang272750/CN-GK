@@ -23,7 +23,7 @@ import gc_probe
 import gc_tunnel
 import gc_panel
 import gc_archive
-from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, IPQC_MIN_SCORE, blacklist_entries, blacklist_add, blacklist_remove, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, conn_stats_text, fmt_duration, session_elapsed_sec
+from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, IPQC_MIN_SCORE, blacklist_entries, blacklist_add, blacklist_remove, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, conn_stats_text, fmt_duration, session_elapsed_sec
 from gc_nodes import _fetch_one, fetch_nodes, evict_node, pool_add, parse_remote, node_key, hist_get, enrich, enriched_pool, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
 from gc_probe import probe_node, _dev_table, _dev_mark, fav_verify, verify_round, verify_loop, wake_verify, _prewarm_top, get_probe, probe_sweep, probe_loop, _ipqc_fetch, _ipqc_parse, ipqc_check
 from gc_tunnel import Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, slot_exit_check, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, auto_chain, inbound_probe
@@ -83,7 +83,7 @@ body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono
 .ring .inner{position:relative;z-index:1;background:linear-gradient(180deg,#0b1326,#070b16);border-radius:12px;padding:22px;height:100%}
 .ring::after,.ring .c3,.ring .c4{display:none}
 /* ===== main grid ===== */
-.grid{display:grid;grid-template-columns:1.65fr 1fr;gap:16px;margin-bottom:16px}
+.grid{display:grid;grid-template-columns:1.65fr 1fr;gap:16px;margin-bottom:16px;align-items:start} /* v5.46: 左列不拉伸等高，卡片高度随内容 */
 @media(max-width:820px){.grid{grid-template-columns:1fr}}
 .card{padding:22px}
 .card h2{font-size:12px;letter-spacing:4px;color:var(--mut2);margin-bottom:16px}
@@ -96,7 +96,7 @@ body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono
 .dot.off{background:#54678c;box-shadow:0 0 0 6px rgba(84,103,140,.18);animation:none}
 .live-txt{color:var(--green);font-size:12px;letter-spacing:3px;font-weight:700}
 .live-txt.off{color:var(--mut2)}
-/* v5.45 current-node card redesign */
+/* v5.46 current-node card redesign */
 .ring .inner{display:flex;flex-direction:column}
 .cur-head{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 .cur-head h2{margin:0}
@@ -158,7 +158,7 @@ body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono
 .disc b{color:var(--amber)}
 .disc.bad{border-color:rgba(255,59,92,.5);background:rgba(255,59,92,.07);color:#ffb3c0}
 /* actions */
-.actions{display:flex;gap:10px;margin-top:auto;padding-top:16px;flex-wrap:wrap;align-items:center}
+.actions{display:flex;gap:10px;margin-top:16px;padding-top:16px;flex-wrap:wrap;align-items:center} /* v5.46: 按钮紧跟状态区，不贴底留空 */
 .ring .actions{border-top:1px solid var(--line)}
 button{background:linear-gradient(135deg,#00b8d4,#00e5ff);color:#02141c;border:0;border-radius:10px;padding:9px 18px;cursor:pointer;font-size:13px;font-weight:700;letter-spacing:1px;box-shadow:0 0 18px rgba(0,229,255,.35)}
 button:hover{filter:brightness(1.15)}
@@ -683,15 +683,19 @@ def _api_state():
         _mb = _vrec(ip).get("mbps")
         return float(_mb) if isinstance(_mb, (int, float)) else -1.0
     def _qdur(ip):
-        # v5.45：实际连接时长分（最长单次为主，无历史中性分）。
+        # v5.46：实际连接时长分（最长单次为主，无历史中性分）。
         return conn_stats_score((st.get("conn_stats") or {}).get(ip))
     def _qstab(ip):
-        # v5.45：探针稳定分（缺失中性 0.5）。
+        # v5.46：探针稳定分（缺失中性 0.5）。
         return stability_score((_prb_sort.get(ip) or {}).get("up"))
     def _qkey(n):
-        # v5.45：队列排序——点赞优先，其次实际连接时长分（最长单次为主），
-        # 再探针稳定分、速度降序、验证延时升序，评分只作平局（与自动切换同一口径）。
-        return (0 if n["ip"] in _likeset else 1, -_qdur(n["ip"]), -_qstab(n["ip"]), -_qmbps(n["ip"]), _qvms(n["ip"]), -float(n.get("rank", 0) or 0))
+        # v5.46：队列排序——点赞优先，其次稳定长连综合分（时长分+20×稳定分，
+        # 时长微差时稳定高者胜、小时级长连仍绝对优先），再时长分、稳定分、
+        # 速度降序、验证延时升序，评分只作平局（与自动切换/预热同一口径）。
+        return (0 if n["ip"] in _likeset else 1,
+                -stable_long_score(_qdur(n["ip"]), _qstab(n["ip"])),
+                -_qdur(n["ip"]), -_qstab(n["ip"]), -_qmbps(n["ip"]), _qvms(n["ip"]),
+                -float(n.get("rank", 0) or 0))
     _q_fallback = None  # v5.23：队列不再回落他国显示，恒为 None（字段保留兼容）。
     if _cc_cfg:
         queue_nodes = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
@@ -798,7 +802,7 @@ def _api_state():
             esc(("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"))
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.45</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.46</b>" % (
         esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -1093,7 +1097,7 @@ class Panel(BaseHTTPRequestHandler):
                     or register_mode_failed(st)
                     or bool((st.get("conn_failed") or {}).get("t")))
         _sys_txt = "异常" if _sys_bad else "在线"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.45</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.46</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1320,7 +1324,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.45</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.46</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s</div></div>" % _tick
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1363,15 +1367,18 @@ class Panel(BaseHTTPRequestHandler):
             _mb = _vrec(ip).get("mbps")
             return float(_mb) if isinstance(_mb, (int, float)) else -1.0
         def _qdur(ip):
-            # v5.45：实际连接时长分（与 _api_state/自动切换同一公式）。
+            # v5.46：实际连接时长分（与 _api_state/自动切换同一公式）。
             return conn_stats_score((st.get("conn_stats") or {}).get(ip))
         def _qstab(ip):
-            # v5.45：探针稳定分（缺失中性 0.5，与 _api_state/自动切换同一口径）。
+            # v5.46：探针稳定分（缺失中性 0.5，与 _api_state/自动切换同一口径）。
             return stability_score((prb_q.get(ip) or {}).get("up"))
         def _qkey(n):
-            # v5.45：点赞优先，其次实际连接时长分（最长单次为主），再探针稳定分、
-            # 速度降序、验证延时升序；评分只作平局。
-            return (0 if n["ip"] in _likeset else 1, -_qdur(n["ip"]), -_qstab(n["ip"]), -_qmbps(n["ip"]), _qvms(n["ip"]), -float(n.get("rank", 0) or 0))
+            # v5.46：点赞优先，其次稳定长连综合分（时长分+20×稳定分），
+            # 再时长分、稳定分、速度降序、验证延时升序；评分只作平局。
+            return (0 if n["ip"] in _likeset else 1,
+                    -stable_long_score(_qdur(n["ip"]), _qstab(n["ip"])),
+                    -_qdur(n["ip"]), -_qstab(n["ip"]), -_qmbps(n["ip"]), _qvms(n["ip"]),
+                    -float(n.get("rank", 0) or 0))
         _q_fallback = None  # v5.23：队列不再回落他国显示，恒为 None。
         if _cc_cfg:
             queue_nodes = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
@@ -1440,7 +1447,7 @@ class Panel(BaseHTTPRequestHandler):
             <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
             <div class=mut style='margin-bottom:10px' id=q-sum>%s</div>
             <div id=q-rows>%s</div>
-            <details class=qnote><summary>队列说明（点开看）</summary><div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其次按实际连接时长排——最长一次连多久权重最高、上次和平均为辅，没实际连过的给中性分排中间、不会被永久压底；时长接近时探针稳定分高的靠前，再按速度从高到低、验证延时从低到高；每行“上次连接/最长/累计/次数”是这个节点真正当过当前节点的实测时长，只验证没用过的标“未实际连接过”；速度是验证通过后在隧道上下载测出来的，10 分钟复验时刷新；稳定是轮探历史通的比例，越高越不容易掉线，没探过的按中间值算不吃亏）；切国家后队列立刻清空、只显示新国家，验出一个进一个。智能自动 / 固定国家模式下，主节点断开时先按此队列顺延，队列为空或都不可用时回落他国已验证节点、再回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。选定国节点还要过 ipqc 第二关（住宅家宽+原生 IP+纯净度≥90+国家一致）才给徽标，卡片上标纯净度分；ipqc 网站不可用时降级标“ipqc 未核验”，徽标照常。</div></details></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
+            <details class=qnote><summary>队列说明（点开看）</summary><div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其次按实际连接时长排——最长一次连多久权重最高、上次和平均为辅，没实际连过的给中性分排中间、不会被永久压底；时长只差几分钟时探针稳定分高的靠前（综合分=时长分+20×稳定分），小时级长连仍绝对优先，再按速度从高到低、验证延时从低到高；每行“上次连接/最长/累计/次数”是这个节点真正当过当前节点的实测时长，只验证没用过的标“未实际连接过”；速度是验证通过后在隧道上下载测出来的，10 分钟复验时刷新；稳定是轮探历史通的比例，越高越不容易掉线，没探过的按中间值算不吃亏）；切国家后队列立刻清空、只显示新国家，验出一个进一个。智能自动 / 固定国家模式下，主节点断开时先按此队列顺延，队列为空或都不可用时回落他国已验证节点、再回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。选定国节点还要过 ipqc 第二关（住宅家宽+原生 IP+纯净度≥90+国家一致）才给徽标，卡片上标纯净度分；ipqc 网站不可用时降级标“ipqc 未核验”，徽标照常。</div></details></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
         else:
             _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
@@ -1613,7 +1620,7 @@ class Panel(BaseHTTPRequestHandler):
         <div class=frow><a href='%s/?cc=%s&meas=0'>全部节点</a> · <a href='%s/?cc=%s&ver=1&meas=0'>可切换</a></div></div></details>""" % (
             esc(_sel_cc or "未选"), "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
-        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.45</div>"
+        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.46</div>"
         self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
 
     def do_POST(self):
