@@ -1,7 +1,7 @@
 """Test harness for the patched gatecore.py connect_node (probe-first switch + fallback).
 
 Stubs out all I/O (tunnel, network, state files) and verifies:
-  T1 dead target (probe False)  -> switch refused, current tunnel untouched
+  T1 dead target (probe False)  -> v5.47 probe is hint only, real trial, fallback prev
   T2 live target                -> switch succeeds to target
   T3 target passes probe but tunnel fails -> falls back to previous node
   T4 unprobable target (tls, probe None)  -> proceeds, not refused
@@ -109,18 +109,18 @@ def check(name, cond, detail=""):
 
 results = []
 
-# ---------------- T1: dead target is refused, tunnel untouched ----------------
+# ---------------- T1: v5.47 probe False still really tries, falls back to prev ----------------
 e = Env(); e.install()
 e.set_current(JP)
 e.tun.ok_ips = {"138.64.209.183", "203.0.113.10"}
 e.tun.exit_ok_ips = {"138.64.209.183", "203.0.113.10"}
 e.probe_map = {"173.66.239.174": (False, None, "udp:TimeoutError")}
 r = gc.connect_node({}, US_DEAD)
-results.append(check("T1 dead target refused", r is False))
-results.append(check("T1 tunnel.start never called", e.tun.starts == [], str(e.tun.starts)))
+results.append(check("T1 probe-false target really tried, fallback prev ok", r is True))
+results.append(check("T1 tried target then prev", e.tun.starts == ["173.66.239.174", "138.64.209.183"], str(e.tun.starts)))
 results.append(check("T1 current still JP", e.state["current"]["ip"] == "138.64.209.183"))
-results.append(check("T1 event says not switched",
-                     any("无响应，未切换" in m for m in e.events), str(e.events)))
+results.append(check("T1 event says probe hint only",
+                     any("轻探无响应，仍真试连" in m for m in e.events), str(e.events)))
 
 # ---------------- T2: live target switches ----------------
 e = Env(); e.install()
@@ -183,15 +183,15 @@ results.append(check("T6 tried target then prev",
 # ---------------- v2: switch status banner ----------------
 import time as _time
 
-# T7: track_switch, dead target -> refused status, current unchanged
+# T7: v5.47 track_switch, probe-false dead target -> tried, failed banner, current kept
 e = Env(); e.install()
 e.set_current(JP)
 e.tun.ok_ips = {"138.64.209.183", "203.0.113.10"}
 e.tun.exit_ok_ips = {"138.64.209.183", "203.0.113.10"}
 e.probe_map = {"173.66.239.174": (False, None, "udp:TimeoutError")}
 r = gc.connect_node({}, US_DEAD, track_switch=True)
-results.append(check("T7 refused status set", e.state.get("switch", {}).get("status") == "refused", str(e.state.get("switch"))))
-results.append(check("T7 refused msg says not switched", "未切换" in e.state.get("switch", {}).get("msg", "")))
+results.append(check("T7 failed status set (not silent refused)", e.state.get("switch", {}).get("status") == "failed", str(e.state.get("switch"))))
+results.append(check("T7 failed msg visible", "回切原节点" in e.state.get("switch", {}).get("msg", "") or "当前连接保持" in e.state.get("switch", {}).get("msg", "")))
 results.append(check("T7 current still JP", e.state["current"]["ip"] == "138.64.209.183"))
 
 # T8: track_switch, live target -> success status
@@ -698,17 +698,20 @@ results.append(check("T25 status failed, current kept",
 results.append(check("T25 standby cleared", e.state.get("standby") is None))
 results.append(check("T25 active still slot_a", e.tun.active is e.tun.slot_a))
 
-# T26: 探针拒绝死节点：双隧道模式下 v1 行为不变，建隧道之前就拒绝
+# T26: v5.47 双隧道轻探无响应仍真试连，失败保持当前、横幅明确
 e = DualEnv(); e.install()
 e.set_current(JP)
 e.tun.ok_ips = {"138.64.209.183", "203.0.113.10"}
 e.tun.exit_ok_ips = {"138.64.209.183", "203.0.113.10"}
 e.probe_map = {"173.66.239.174": (False, None, "udp:TimeoutError")}
 r = gc.connect_node({}, US_DEAD, track_switch=True)
-results.append(check("T26 dead target refused", r is False))
-results.append(check("T26 no tunnel built", e.tun.log == [], str(e.tun.log)))
+results.append(check("T26 dead target tried and failed", r is False))
+results.append(check("T26 tunnel really attempted on idle slot",
+                     ("start_idle", "geotun1", "173.66.239.174") in e.tun.log, str(e.tun.log)))
 results.append(check("T26 current still JP", e.state["current"]["ip"] == "138.64.209.183"))
-results.append(check("T26 status refused", e.state.get("switch", {}).get("status") == "refused"))
+results.append(check("T26 status failed with visible reason",
+                     e.state.get("switch", {}).get("status") == "failed"
+                     and "当前连接保持" in e.state.get("switch", {}).get("msg", "")))
 
 # T27: fail-closed — 无隧道时带 mark 的流量被丢弃（黑洞），绝不走直连
 fr = FakeRouter(available=True)

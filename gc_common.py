@@ -285,6 +285,62 @@ CONN_STATS_TTL_SEC = 90 * 86400   # 90 天没再连过的节点统计删掉
 CONN_STATS_NEUTRAL_MIN = 30.0     # 无历史节点的中性时长分（分钟当量，探索位）
 SESSION_MAX_SEC = 30 * 86400      # 单次时长 sanity 封顶（防时钟跳变记出天文数字）
 
+# v5.47：择优升级切换——当前节点健康但冷备队首是显著更优的稳定长连
+# 节点时，主动切过去（此前只在断开/不稳/ipqc 不合格时切换，健康时
+# 8 小时节点只能干等）。门槛故意保守，防乒乓、防为小差距折腾出口：
+# 队首最长单次 ≥2 小时（硬证据，不是中性分/速度撑起来的“优”），且
+# 稳定长连综合分 ≥ 当前 3 倍且至少高 60 分钟当量（当前分含本次会话
+# 已连时长，不会把已证明能长连的当前节点切走）；当前会话至少连满
+# 3 分钟；两次择优切换间隔 ≥30 分钟（失败也计冷却，防反复试坏队首）；
+# 评估最多每 5 分钟一次，复用健康检查循环，不加线程/定时器。
+UPGRADE_CHECK_INTERVAL_SEC = 300
+UPGRADE_COOLDOWN_SEC = 1800
+UPGRADE_MIN_SESSION_SEC = 180
+UPGRADE_HEAD_MAX_SEC = 7200
+UPGRADE_SCORE_RATIO = 3.0
+UPGRADE_SCORE_MIN_GAP = 60.0
+
+# v5.47：手动选择没有时限。用户手动切到某节点后，择优/自动回切等
+# “健康时主动换更好节点”的逻辑永久暂停，直到该节点断开/不稳/ipqc
+# 不合格后走正常自动切换、用户再次手动切换、改模式或主动断开。
+# state['manual_pick'] = {'ip': 节点IP, 'ts': 手动切成功时刻}。
+def manual_pick_ip(st):
+    """返回手动选择节点 IP；兼容 v5.47 开发期旧字段 manual_switch_ip。"""
+    if not isinstance(st, dict):
+        return None
+    pick = st.get("manual_pick")
+    if isinstance(pick, dict) and isinstance(pick.get("ip"), str) and pick.get("ip"):
+        return pick["ip"]
+    legacy = st.get("manual_switch_ip")
+    return legacy if isinstance(legacy, str) and legacy else None
+
+
+def is_manual_pick(st, ip=None):
+    """当前/指定 IP 是否为用户手动选择（无过期时间）。"""
+    pick_ip = manual_pick_ip(st)
+    return bool(pick_ip and (ip is None or pick_ip == ip))
+
+
+def set_manual_pick(st, ip, ts=None):
+    """把手动选择写进传入 state（调用方负责 set_state）。"""
+    if not isinstance(st, dict) or not ip:
+        return False
+    st["manual_pick"] = {"ip": str(ip), "ts": time.time() if ts is None else ts}
+    st.pop("manual_switch_ip", None)
+    st.pop("last_manual_switch", None)
+    return True
+
+
+def clear_manual_pick(st):
+    """清除手动选择（含开发期旧字段）；返回此前是否有手动选择。"""
+    if not isinstance(st, dict):
+        return False
+    had = manual_pick_ip(st) is not None
+    st["manual_pick"] = None
+    st.pop("manual_switch_ip", None)
+    st.pop("last_manual_switch", None)
+    return had
+
 SESSION_END_TEXT = {
     "manual_switch": "手动切换",
     "auto_switch": "自动切换",
@@ -295,6 +351,7 @@ SESSION_END_TEXT = {
     "blacklist": "拉黑当前出口",
     "register_exit": "退出注册模式切换",
     "switchback": "自动回切主国家",
+    "upgrade_switch": "择优切换到稳定长连节点",
     "fixed_ip_return": "切回固定 IP",
     "manual_disconnect": "手动断开",
     "all_candidates_failed": "全部候选失败",
@@ -566,7 +623,7 @@ _STATE_DEFAULT = {"mode": "manual", "cc": "", "current": None,
                   "watch": [], "watch_interval": 900, "watch_hits": [],
                   "likes": [],
                   "dual": {"available": False, "active_dev": None, "standby_dev": None},
-                  "standby": None, "register_mode": None}
+                  "standby": None, "register_mode": None, "manual_pick": None}
 
 def _heal_state(st):
     """v5.36：state 结构自愈——根/字段类型不对时补默认值，不让所有调用方一起崩。"""
@@ -587,6 +644,11 @@ def _heal_state(st):
         st["dual"] = {"available": False, "active_dev": None, "standby_dev": None}
     if st.get("register_mode") is not None and not isinstance(st.get("register_mode"), dict):
         st["register_mode"] = None
+    _pick = st.get("manual_pick")
+    if _pick is not None and not (isinstance(_pick, dict)
+                                  and isinstance(_pick.get("ip"), str)
+                                  and _pick.get("ip")):
+        st["manual_pick"] = None
     if not isinstance(st.get("conn_stats"), dict):
         st["conn_stats"] = {}  # v5.43：连接时长统计（毒记录在记账修剪时清）
     return st

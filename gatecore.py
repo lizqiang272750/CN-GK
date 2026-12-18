@@ -23,10 +23,10 @@ import gc_probe
 import gc_tunnel
 import gc_panel
 import gc_archive
-from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, IPQC_MIN_SCORE, blacklist_entries, blacklist_add, blacklist_remove, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, conn_stats_text, fmt_duration, session_elapsed_sec
+from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, IPQC_MIN_SCORE, blacklist_entries, blacklist_add, blacklist_remove, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, conn_stats_text, fmt_duration, session_elapsed_sec, is_manual_pick, clear_manual_pick
 from gc_nodes import _fetch_one, fetch_nodes, evict_node, pool_add, parse_remote, node_key, hist_get, enrich, enriched_pool, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
 from gc_probe import probe_node, _dev_table, _dev_mark, fav_verify, verify_round, verify_loop, wake_verify, _prewarm_top, get_probe, probe_sweep, probe_loop, _ipqc_fetch, _ipqc_parse, ipqc_check
-from gc_tunnel import Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, slot_exit_check, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, auto_chain, inbound_probe
+from gc_tunnel import Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, slot_exit_check, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, _upgrade_check, auto_chain, inbound_probe
 from gc_panel import esc, flag
 # v5.33：节点档案（进入口名空间，供 gc_nodes/gc_probe 经 gc_common._bind 取用）。
 from gc_archive import ARCHIVE_ENABLED, archive_enabled, source_down, archive_add, archive_add_many, archive_pick, load_archive, save_archive, archive_prune, archive_note_step, archive_panel_stats, archive_summary_text
@@ -83,7 +83,7 @@ body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono
 .ring .inner{position:relative;z-index:1;background:linear-gradient(180deg,#0b1326,#070b16);border-radius:12px;padding:22px;height:100%}
 .ring::after,.ring .c3,.ring .c4{display:none}
 /* ===== main grid ===== */
-.grid{display:grid;grid-template-columns:1.65fr 1fr;gap:16px;margin-bottom:16px;align-items:start} /* v5.46: 左列不拉伸等高，卡片高度随内容 */
+.grid{display:grid;grid-template-columns:1.65fr 1fr;gap:20px;margin-bottom:20px;align-items:stretch} /* v5.47: 两列等高，左卡靠均匀间距分布填满，不留空白洞 */
 @media(max-width:820px){.grid{grid-template-columns:1fr}}
 .card{padding:22px}
 .card h2{font-size:12px;letter-spacing:4px;color:var(--mut2);margin-bottom:16px}
@@ -97,35 +97,36 @@ body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono
 .live-txt{color:var(--green);font-size:12px;letter-spacing:3px;font-weight:700}
 .live-txt.off{color:var(--mut2)}
 /* v5.46 current-node card redesign */
-.ring .inner{display:flex;flex-direction:column}
+.ring .inner{display:flex;flex-direction:column;gap:20px;justify-content:space-between} /* v5.47: 区块间距统一加大，剩余高度均匀分布到各区块之间 */
 .cur-head{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 .cur-head h2{margin:0}
 .cur-state{display:inline-flex;align-items:center;gap:8px;border:1px solid rgba(0,255,163,.32);background:rgba(0,255,163,.06);border-radius:999px;padding:4px 12px 4px 10px}
 .cur-state .dot{width:9px;height:9px}
 .cur-state .live-txt{letter-spacing:1px}
+.manual-pick{color:var(--amber);font-size:11px;font-weight:700;letter-spacing:1px;white-space:nowrap;border-left:1px solid var(--line2);padding-left:8px}
 .dot.warn{background:var(--amber);box-shadow:0 0 14px var(--amber),0 0 0 6px rgba(255,176,32,.13)}
 .live-txt.warn{color:var(--amber)}
 .cur-dur{margin-left:auto;text-align:right;line-height:1.15}
 .cur-dur span{display:block;color:var(--mut2);font-size:11px;letter-spacing:2px}
 .cur-dur b{color:var(--green);font-size:21px;font-variant-numeric:tabular-nums;text-shadow:0 0 16px rgba(0,255,163,.35)}
-.cur-meta{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;color:var(--mut2);font-size:13px;margin:2px 0 4px}
+.cur-meta{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;color:var(--mut2);font-size:13px;margin:0}
 .cur-meta .sep{opacity:.45}
 .cur-meta .chip{padding:2px 10px;font-size:11.5px}
-.metrics4{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:14px}
+.metrics4{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:0}
 .metrics4 .metric{padding:10px 13px}
 .metrics4 .metric b{font-size:16px;white-space:nowrap}
 .metrics4 .metric b.since{font-size:13.5px}
-.tunband{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;margin-top:10px;border:1px solid var(--line);border-radius:10px;background:rgba(0,229,255,.03);padding:8px 13px;color:var(--mut2);font-size:12.5px;line-height:1.6;overflow-wrap:anywhere}
+.tunband{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;margin-top:0;border:1px solid var(--line);border-radius:10px;background:rgba(0,229,255,.03);padding:10px 14px;color:var(--mut2);font-size:12.5px;line-height:1.6;overflow-wrap:anywhere}
 .tunband b{color:var(--green);font-variant-numeric:tabular-nums}
 .tunband .sep{opacity:.45}
 .tunband .lbl{letter-spacing:1px}
-.cur-status{margin-top:12px;margin-bottom:16px;display:flex;flex-direction:column;gap:8px}
+.cur-status{margin:0;display:flex;flex-direction:column;gap:10px}
 .cur-status .disc{margin-top:0}
 .statusline{display:flex;flex-wrap:wrap;gap:4px 10px;color:var(--mut2);font-size:12.5px;line-height:1.7;overflow-wrap:anywhere}
 .statusline .sep{opacity:.45}
 .actions .spacer{flex:1}
-@media(max-width:640px){.metrics4{grid-template-columns:repeat(2,1fr)}.cur-dur b{font-size:18px}}
-.exitip{font-size:clamp(30px,5.2vw,44px);font-weight:800;letter-spacing:1px;line-height:1.1;color:#fff;text-shadow:0 0 28px rgba(0,229,255,.55),0 0 60px rgba(0,229,255,.22);font-variant-numeric:tabular-nums;margin:8px 0 10px}
+@media(max-width:640px){.metrics4{grid-template-columns:repeat(2,1fr)}.cur-dur b{font-size:18px}.ring .inner{gap:16px}.grid{gap:16px}}
+.exitip{font-size:clamp(30px,5.2vw,44px);font-weight:800;letter-spacing:1px;line-height:1.1;color:#fff;text-shadow:0 0 28px rgba(0,229,255,.55),0 0 60px rgba(0,229,255,.22);font-variant-numeric:tabular-nums;margin:0}
 .chips{display:flex;flex-wrap:wrap;gap:7px}
 .chip{background:rgba(0,229,255,.07);border:1px solid rgba(0,229,255,.28);color:var(--cyan);border-radius:999px;padding:4px 12px;font-size:12px}
 .chip.green{background:rgba(0,255,163,.07);border-color:rgba(0,255,163,.32);color:var(--green)}
@@ -158,7 +159,7 @@ body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono
 .disc b{color:var(--amber)}
 .disc.bad{border-color:rgba(255,59,92,.5);background:rgba(255,59,92,.07);color:#ffb3c0}
 /* actions */
-.actions{display:flex;gap:10px;margin-top:16px;padding-top:16px;flex-wrap:wrap;align-items:center} /* v5.46: 按钮紧跟状态区，不贴底留空 */
+.actions{display:flex;gap:10px;margin-top:0;padding-top:18px;flex-wrap:wrap;align-items:center} /* v5.47: 间距由卡片 flex gap 统一，按钮上方不再一整块空白 */
 .ring .actions{border-top:1px solid var(--line)}
 button{background:linear-gradient(135deg,#00b8d4,#00e5ff);color:#02141c;border:0;border-radius:10px;padding:9px 18px;cursor:pointer;font-size:13px;font-weight:700;letter-spacing:1px;box-shadow:0 0 18px rgba(0,229,255,.35)}
 button:hover{filter:brightness(1.15)}
@@ -342,6 +343,8 @@ document.querySelectorAll("[data-count]").forEach(function(el){
       setText("m-tun",c.tun);
       setText("m-standby",c.standby);
       setText("m-signal",c.web+" · "+c.speed);
+      var mp=document.getElementById("m-manual-pick");
+      if(mp){mp.style.display=c.manual_pick?"":"none";}
       var disc=document.getElementById("m-disc");
       if(disc){
         if(c.disc){disc.style.display="";disc.innerHTML="上次断开 <b>"+esc(c.disc.t)+"</b> · "+esc(c.disc.ip)+" · "+esc(c.disc.text);}
@@ -410,7 +413,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
     if(fb){
       if(d.fixed_fallback&&d.fixed_fallback.fixed_ip){
         fb.style.display="";
-        fb.textContent="⚠ fixed IP "+d.fixed_fallback.fixed_ip+" 不可用，当前为临时回落节点保网，恢复后自动切回";
+        fb.textContent="⚠ fixed IP "+d.fixed_fallback.fixed_ip+" 不可用，当前为临时回落节点保网，"+(d.fixed_fallback.manual_paused?"手动选择期间暂停自动切回":"恢复后自动切回");
       }else{fb.style.display="none";}
     }
     // v5.38：注册模式横幅（钉死 IP/国家/已持续/剩余，失效红色报警）。
@@ -512,6 +515,14 @@ def _ipqc_text(rec):
     if iq.get("status") == "fail":
         return "ipqc 不通过 · %s" % (iq.get("why_text") or "不合格")
     return ""
+
+
+def _manual_pick_current(st, cur=None):
+    """v5.47：当前节点是否为用户手动选择（面板/API 同口径，无时限）。"""
+    if cur is None:
+        cur = (st or {}).get("current") or {}
+    return bool(cur.get("ip") and not cur.get("session_closed")
+                and is_manual_pick(st, cur.get("ip")))
 
 
 def _conn_row_text(st, ip, cur):
@@ -802,7 +813,7 @@ def _api_state():
             esc(("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"))
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.46</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.47</b>" % (
         esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -873,7 +884,8 @@ def _api_state():
         "health": {"status": (st.get("health") or {}).get("status", "ok"),
                    "fail_count": int((st.get("health") or {}).get("fail_count", 0) or 0)},
         # v5.37：fixed-ip 临时回落进轮询，刷新与轮询同口径。
-        "fixed_fallback": ({"fixed_ip": (st.get("fixed_fallback") or {}).get("fixed_ip", "")}
+        "fixed_fallback": ({"fixed_ip": (st.get("fixed_fallback") or {}).get("fixed_ip", ""),
+                            "manual_paused": _manual_pick_current(st, cur)}
                            if (st.get("fixed_fallback") or {}).get("fixed_ip") else None),
         # v5.38：注册模式进轮询（横幅显隐/时长/失效报警，刷新与轮询同口径）。
         "register_mode": _register_api(st),
@@ -889,6 +901,7 @@ def _api_state():
             "tun": _act, "standby": _sb_txt,
             "disc": _disc_out,
             "liked": bool(cur.get("ip") in _likeset),
+            "manual_pick": _manual_pick_current(st, cur),
             # v5.25：E2 直连警告（出口漂移时面板显式提示，不再把住宅节点当出口显示）。
             "exit_direct": _exit_direct,
             "exit_warn": ("无可用住宅节点，当前为 E2 直连（机房 IP）" if _verified_n == 0
@@ -1097,7 +1110,7 @@ class Panel(BaseHTTPRequestHandler):
                     or register_mode_failed(st)
                     or bool((st.get("conn_failed") or {}).get("t")))
         _sys_txt = "异常" if _sys_bad else "在线"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.46</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.47</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1188,6 +1201,14 @@ class Panel(BaseHTTPRequestHandler):
                 esc(ex.get("ip", "—")), _cur_meta,
                 esc(cur.get("since", "")), esc(_lv.get("t", "")), esc(speed_s), esc(web_s),
                 esc(_act), esc(_sb_txt), base, base, base)
+            # v5.47：状态胶囊旁明示手动选择；始终渲染（非手动时隐藏），
+            # 3 秒轮询按 /api/state 的 current.manual_pick 同步显隐。
+            _manual_html = ("<span class=manual-pick id=m-manual-pick%s>"
+                            "手动选择 · 择优暂停</span>"
+                            % ("" if _manual_pick_current(st, cur)
+                               else " style='display:none'"))
+            status = status.replace("</div></div><div class=cur-dur>",
+                                    _manual_html + "</div></div><div class=cur-dur>", 1)
             # v5.10：当前卡片显示上次断开（时间 + 原因 + 处置；换 IP 时附新 IP）。
             # v5.14：始终渲染（没有时隐藏），实时轮询才能在断开后把它填出来。
             _disc = st.get("last_disconnect") or {}
@@ -1227,7 +1248,10 @@ class Panel(BaseHTTPRequestHandler):
             # v5.36：fixed-ip 临时回落明确显示（fixed IP 不可用、当前是回落节点）。
             _fb = st.get("fixed_fallback") or {}
             if _fb.get("fixed_ip"):
-                _fb_html = "<div class=disc id=m-fixedfb>⚠ fixed IP %s 不可用，当前为临时回落节点保网，恢复后自动切回</div>" % esc(_fb.get("fixed_ip"))
+                _fb_html = ("<div class=disc id=m-fixedfb>⚠ fixed IP %s 不可用，当前为临时回落节点保网，%s</div>"
+                            % (esc(_fb.get("fixed_ip")),
+                               "手动选择期间暂停自动切回" if _manual_pick_current(st, cur)
+                               else "恢复后自动切回"))
             else:
                 _fb_html = "<div class=disc id=m-fixedfb style='display:none'></div>"
             _status_html = ("<div class=cur-status>" + _disc_html + _exitwarn_html + _fb_html
@@ -1324,7 +1348,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.46</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.47</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s</div></div>" % _tick
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1447,7 +1471,7 @@ class Panel(BaseHTTPRequestHandler):
             <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
             <div class=mut style='margin-bottom:10px' id=q-sum>%s</div>
             <div id=q-rows>%s</div>
-            <details class=qnote><summary>队列说明（点开看）</summary><div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其次按实际连接时长排——最长一次连多久权重最高、上次和平均为辅，没实际连过的给中性分排中间、不会被永久压底；时长只差几分钟时探针稳定分高的靠前（综合分=时长分+20×稳定分），小时级长连仍绝对优先，再按速度从高到低、验证延时从低到高；每行“上次连接/最长/累计/次数”是这个节点真正当过当前节点的实测时长，只验证没用过的标“未实际连接过”；速度是验证通过后在隧道上下载测出来的，10 分钟复验时刷新；稳定是轮探历史通的比例，越高越不容易掉线，没探过的按中间值算不吃亏）；切国家后队列立刻清空、只显示新国家，验出一个进一个。智能自动 / 固定国家模式下，主节点断开时先按此队列顺延，队列为空或都不可用时回落他国已验证节点、再回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。选定国节点还要过 ipqc 第二关（住宅家宽+原生 IP+纯净度≥90+国家一致）才给徽标，卡片上标纯净度分；ipqc 网站不可用时降级标“ipqc 未核验”，徽标照常。</div></details></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
+            <details class=qnote><summary>队列说明（点开看）</summary><div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其次按实际连接时长排——最长一次连多久权重最高、上次和平均为辅，没实际连过的给中性分排中间、不会被永久压底；时长只差几分钟时探针稳定分高的靠前（综合分=时长分+20×稳定分），小时级长连仍绝对优先，再按速度从高到低、验证延时从低到高；每行“上次连接/最长/累计/次数”是这个节点真正当过当前节点的实测时长，只验证没用过的标“未实际连接过”；速度是验证通过后在隧道上下载测出来的，10 分钟复验时刷新；稳定是轮探历史通的比例，越高越不容易掉线，没探过的按中间值算不吃亏）；切国家后队列立刻清空、只显示新国家，验出一个进一个。智能自动 / 固定国家模式下，主节点断开时先按此队列顺延，队列为空或都不可用时回落他国已验证节点、再回落全局排行，不断网优先。健康时也会择优切换：智能自动 / 固定国家模式下，每 5 分钟评估一次，冷备队首单次最长连过 2 小时以上、综合分达到当前 3 倍以上时主动切过去（当前至少连满 3 分钟、两次择优间隔至少 30 分钟，切不过去保持当前不断网）；手动 / 固定 IP / 注册模式不择优。用户手动切到某个节点后是“手动选择”，择优永久暂停、没有保护期到期，状态胶囊旁会标“手动选择 · 择优暂停”；只有该节点断开/不稳/ipqc 不合格后走正常自动切换、再次手动切换、改模式或主动断开，手动选择才解除。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。选定国节点还要过 ipqc 第二关（住宅家宽+原生 IP+纯净度≥90+国家一致）才给徽标，卡片上标纯净度分；ipqc 网站不可用时降级标“ipqc 未核验”，徽标照常。</div></details></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
         else:
             _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
@@ -1620,7 +1644,7 @@ class Panel(BaseHTTPRequestHandler):
         <div class=frow><a href='%s/?cc=%s&meas=0'>全部节点</a> · <a href='%s/?cc=%s&ver=1&meas=0'>可切换</a></div></div></details>""" % (
             esc(_sel_cc or "未选"), "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
-        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.46</div>"
+        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.47</div>"
         self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
 
     def do_POST(self):
@@ -1740,6 +1764,7 @@ class Panel(BaseHTTPRequestHandler):
                         _vs[cur.get("ip")]["why"] = "blacklisted"
                         _vs[cur.get("ip")]["why_text"] = "已拉黑出口"
                     st[_store] = _vs
+                clear_manual_pick(st)  # 拉黑当前出口即放弃手动选择
                 set_state(st)
                 add_event("已拉黑出口 %s（节点 %s），正在自动切到冷备合格节点"
                           % (_ex.get("ip"), cur.get("ip")))
@@ -1776,15 +1801,29 @@ class Panel(BaseHTTPRequestHandler):
             if tgt and not switch_busy():
                 set_switch(tgt, "connecting", "正在切换到 %s（%s）…" % (tgt["ip"], tgt["cc"]))
                 bg(lambda: connect_node(cfg, tgt, track_switch=True))
+            elif tgt:
+                # v5.47：以前这里静默重定向，用户点完毫无反应。必须可见。
+                add_event("手动切换 %s 被拒：已有切换进行中，稍后再点" % ip)
+                set_switch(tgt, "refused", "已有切换进行中，未切换到 %s，稍后再点" % ip)
+                _redir()
             else:
-                self.send_response(303); self.send_header("Location", base + "/"); self.end_headers()
+                add_event("手动切换被拒：节点 %s 已不在池中（可能刚被淘汰），刷新页面再选" % ip)
+                set_switch({"ip": ip, "cc": ""}, "refused",
+                           "节点 %s 已不在池中，未切换，刷新页面再选" % ip)
+                _redir()
         elif action == "/mode":
             # v5.37：mode/cc 白名单校验，非法值不落盘。
             _mode = val("mode")
             _mcc = val("cc").upper()
             st = get_state()
+            _old_mode_cc = (st.get("mode", "manual"), (st.get("cc") or "").upper())
             st["mode"] = _mode if _mode in ("manual", "auto", "fixed-country", "fixed-ip") else "manual"
             st["cc"] = _mcc if re.fullmatch(r"[A-Z]{2}", _mcc) else ""
+            # v5.47：改模式（模式或模式表单国家变化）解除手动选择，
+            # 择优恢复；原样保存不误解除。注册模式期间 /mode 已被拒绝。
+            _manual_cleared = False
+            if (st["mode"], st["cc"]) != _old_mode_cc:
+                _manual_cleared = clear_manual_pick(st)
             # v5.22：模式表单改国家时，链首同步为新国家（与 /country、/chain 一致）——
             # 链首就是主国家。之前只改 cc 不动 chain，自动回切还按旧链首（US）找节点，
             # 新国家明明已验证一堆也不切，只能等主节点死透才靠重连过去（2026-12-02 16 分钟教训）。
@@ -1793,7 +1832,9 @@ class Panel(BaseHTTPRequestHandler):
                 _ch2 = [c for c in (st.get("chain") or []) if c and str(c).upper() != _cc2]
                 st["chain"] = [_cc2] + [str(c).upper() for c in _ch2]
             set_state(st)
-            add_event("模式设为 %s（国家 %s）" % (st["mode"], st["cc"] or "-"))
+            add_event("模式设为 %s（国家 %s）%s" % (
+                st["mode"], st["cc"] or "-",
+                "，手动选择已解除，择优恢复" if _manual_cleared else ""))
             # v5.21：改国家/模式立刻叫醒验证循环，下一轮马上按新国家排队验，不用等间隔。
             try: wake_verify()
             except Exception: pass
@@ -2080,6 +2121,7 @@ def main():
                                        or os.path.exists("/sys/class/net/" + TUN_DEV_B)):
             # v5.43：残影会话按最后一次健康确认时刻封顶记账，停机不算时长。
             close_session_in_state(st0, "restart")
+            clear_manual_pick(st0)  # 残影连接已清，手动选择随之解除
             st0["current"] = None; st0["standby"] = None; st0["fail_count"] = 0
             st0["conn_failed"] = None  # v5.34：残留连接清掉时失效标记与稳定窗口一起清
             st0["exit_stability"] = {"ip": "", "window": [], "lat_window": [], "rate": 1.0, "samples": 0, "avg_latency_ms": None, "latency_samples": 0, "unstable": False, "unstable_reason": None}

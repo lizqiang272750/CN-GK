@@ -199,6 +199,22 @@ class FakeDualTunnel:
         if was_active:
             self.active = None
 
+    def stop(self):
+        self.log.append(("stop",))
+        for slot in (self.slot_a, self.slot_b):
+            slot.up = False
+            slot.node = None
+        self.active = None
+
+    def start(self, n):
+        self.log.append(("start", n["ip"]))
+        if n["ip"] in self.ok_ips:
+            self.slot_a.up = True
+            self.slot_a.node = n
+            self.active = self.slot_a
+            return True
+        return False
+
     def start_idle(self, n):
         idle = self.idle_slot()
         if idle is None:
@@ -1383,7 +1399,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.46" in _data53.get("ticker", "")
+                     and "v5.47" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -3176,7 +3192,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.46" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.47" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3209,7 +3225,7 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "当前 1 + 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.46" in _html123,
+                     and _block123 is True and "v5.47" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3255,7 +3271,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.46" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.47" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3348,7 +3364,7 @@ results.append(check("W129 queue: current pinned, then duration order (good>no-h
                      and "上次连接 2小时0分" in (_rows129[1].get("conn_text") or "")
                      and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
                      and "已连接时长" in _html129 and "未实际连接过" in _html129
-                     and "v5.46" in _html129,
+                     and "v5.47" in _html129,
                      str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
 
 # ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
@@ -3464,7 +3480,7 @@ results.append(check("W133 layout: country+note folded, queue 3-line tags, stati
                      and "已连接 · 隧道已连接" in _html133
                      and "TUNNEL ACTIVE" not in _html133 and ">LIVE<" not in _html133
                      and "id=st-cause" in _html133 and "class=cause" in _html133
-                     and "v5.46" in _html133 and "v5.46" in _data133.get("ticker", ""),
+                     and "v5.47" in _html133 and "v5.47" in _data133.get("ticker", ""),
                      _html133[:800]))
 
 
@@ -3513,7 +3529,7 @@ results.append(check("W134 current card: head state+duration, meta line, 4 metri
                      and "class=spacer" in _card134 and "拉黑当前出口" in _card134
                      and "radar" not in _html134 and "m-livechip" not in _html134
                      and "当前隧道</span>" in _card134 and "备用隧道" not in _card134
-                     and "v5.46" in _html134,
+                     and "v5.47" in _html134,
                      _card134[:1200]))
 
 
@@ -3713,13 +3729,262 @@ results.append(check("W138 queue: stability 100% beats 61% on duration micro-dif
                      str([r.get("ip") for r in _rows138])))
 
 
-# ---------------- W139: v5.46 — left column not stretched, actions follow status ----------------
-results.append(check("W139 layout: grid align start, actions not pinned to bottom, v5.46",
-                     "align-items:start" in _html138
-                     and ".actions{display:flex;gap:10px;margin-top:16px" in _html138
+# ---------------- W139: v5.47 — equal-height grid, uniform spacing, upgrade note ----------------
+results.append(check("W139 layout: equal-height grid, uniform card gap, v5.47",
+                     "align-items:stretch" in _html138
+                     and "gap:20px;justify-content:space-between" in _html138
+                     and ".actions{display:flex;gap:10px;margin-top:0;padding-top:18px" in _html138
                      and "margin-top:auto" not in _html138
-                     and "v5.46" in _html138,
+                     and "v5.47" in _html138
+                     and "健康时也会择优切换" in _html138,
                      _html138[:600]))
+
+
+# ---------------- W140: v5.47 — upgrade switch to stable-long head while healthy ----------------
+def _upgrade_env(mode="auto", head_max=28800, cur_elapsed=600, head_ok=True,
+                 cooldown_ago=None, register=False):
+    e = Env(pool=[US1, US2, US3], dual=True); e.install()
+    now = time.time()
+    write_json("probe.json", {"203.0.113.21": {"ok": True, "ms": 40, "t": int(now), "up": 1.0},
+                              "203.0.113.22": {"ok": True, "ms": 40, "t": int(now), "up": 1.0},
+                              "203.0.113.23": {"ok": True, "ms": 40, "t": int(now), "up": 1.0}})
+    e.state["mode"] = mode; e.state["cc"] = "US"; e.state["chain"] = ["US"]
+    e.state["verify_status"] = {
+        "203.0.113.21": {"verified": True, "vt": now, "vms": 50, "mbps": 99, "vexit": "203.0.113.21"},
+        "203.0.113.22": {"verified": True, "vt": now, "vms": 60, "mbps": 50, "vexit": "203.0.113.22"},
+        "203.0.113.23": {"verified": True, "vt": now, "vms": 500, "mbps": 1, "vexit": "203.0.113.23"}}
+    e.state["conn_stats"] = {
+        "203.0.113.23": {"n": 1, "total_sec": head_max, "max_sec": head_max,
+                         "last_sec": head_max, "last_end_ts": now,
+                         "last_reason": "manual_switch"}}
+    if cooldown_ago is not None:
+        e.state["last_upgrade_switch"] = now - cooldown_ago
+    if register:
+        e.state["register_mode"] = {"exit_ip": "203.0.113.22", "node_ip": "203.0.113.22",
+                                    "expires_at": now + 3600, "status": "ok"}
+    e.set_current(US2)
+    e.state["current"]["session_start_ts"] = now - cur_elapsed
+    e.state["current"]["session_last_seen_ts"] = now
+    e.tun.ok_ips = {"203.0.113.21", "203.0.113.22"} | ({"203.0.113.23"} if head_ok else set())
+    e.tun.exit_ok_ips = {"203.0.113.21", "203.0.113.22"} | ({"203.0.113.23"} if head_ok else set())
+    e.exit_map["default"] = {"status": "success", "query": "203.0.113.23",
+                             "countryCode": "US", "country": "United States", "isp": "Test ISP"}
+    return e
+
+e = _upgrade_env()
+_r140 = gc._upgrade_check({})
+results.append(check("W140 upgrade: healthy current switches to 8h head, reason recorded",
+                     _r140 is True
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.23"
+                     and (e.state.get("conn_stats", {}).get("203.0.113.22") or {}).get("last_reason") == "upgrade_switch"
+                     and any("择优切换" in ev for ev in e.events),
+                     str((e.state.get("current"), e.events[-5:]))))
+# 差距小（队首最长只有 1 小时 < 2 小时门槛）不触发
+e = _upgrade_env(head_max=3600)
+results.append(check("W140b upgrade: head max <2h does not trigger",
+                     gc._upgrade_check({}) is False
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.22",
+                     str(e.events[-3:])))
+# 当前已连很久（本次会话 8 小时）不被换掉
+e = _upgrade_env(cur_elapsed=28800)
+results.append(check("W140c upgrade: current already long-connected stays",
+                     gc._upgrade_check({}) is False
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.22",
+                     str(e.events[-3:])))
+# 当前会话太短不触发
+e = _upgrade_env(cur_elapsed=60)
+results.append(check("W140d upgrade: session <3min does not trigger",
+                     gc._upgrade_check({}) is False
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.22"))
+
+# ---------------- W141: v5.47 — upgrade guards: manual/fixed-ip/register/cooldown ----------------
+for _mode141 in ("manual", "fixed-ip"):
+    e = _upgrade_env(mode=_mode141)
+    results.append(check("W141 upgrade: %s mode never triggers" % _mode141,
+                         gc._upgrade_check({}) is False
+                         and (e.state.get("current") or {}).get("ip") == "203.0.113.22"))
+e = _upgrade_env(register=True)
+results.append(check("W141b upgrade: register mode never triggers",
+                     gc._upgrade_check({}) is False
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.22"))
+e = _upgrade_env(cooldown_ago=600)
+results.append(check("W141c upgrade: inside 30min cooldown does not retrigger",
+                     gc._upgrade_check({}) is False
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.22"))
+e = _upgrade_env(mode="fixed-country")
+results.append(check("W141d upgrade: fixed-country mode triggers",
+                     gc._upgrade_check({}) is True
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.23",
+                     str(e.events[-3:])))
+
+# ---------------- W142: v5.47 — upgrade failure keeps current, no fallback to others ----------------
+e = _upgrade_env(head_ok=False)
+_r142 = gc._upgrade_check({})
+results.append(check("W142 upgrade fail: stays on current, does not fall through to other cold node",
+                     _r142 is True
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.22"
+                     and e.tun.active is e.tun.slot_a
+                     and any("择优切换失败" in ev for ev in e.events),
+                     str((e.state.get("current"), e.tun.log[-5:], e.events[-5:]))))
+# 失败进冷却：立刻再评估不重复尝试
+results.append(check("W142b upgrade fail enters cooldown",
+                     gc._upgrade_check({}) is False
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.22"))
+
+# ---------------- W143: v5.47 — health tick triggers upgrade when healthy ----------------
+e = _upgrade_env()
+_calls143 = {"n": 0}
+def _exit143(cfg, timeout=12):
+    _calls143["n"] += 1
+    _q = "203.0.113.22" if _calls143["n"] == 1 else "203.0.113.23"
+    return {"status": "success", "query": _q, "countryCode": "US",
+            "country": "United States", "isp": "Test ISP"}
+gc.exit_check = _exit143
+_ctx143 = {"last_watch": 0, "last_fav": 0, "last_switchback_check": 0, "last_upgrade_check": 0}
+gc._health_tick({}, _ctx143)
+results.append(check("W143 health tick: healthy + 8h head -> upgrade switch",
+                     (e.state.get("current") or {}).get("ip") == "203.0.113.23",
+                     str((e.state.get("current"), e.events[-5:]))))
+
+# ---------------- W144: v5.47 — manual pick: permanent upgrade pause, panel label ----------------
+e = _upgrade_env()
+e.probe_map = {"203.0.113.21": (False, None, "udp:TimeoutError")}
+e.exit_map["default"]["query"] = "203.0.113.21"  # 网关出口与手动目标一致
+_r144 = gc.connect_node({}, US1, track_switch=True)
+_pick144 = e.state.get("manual_pick") or {}
+_html144 = render_panel(e.state, pool=[US1, US2, US3])
+_api144 = render_api(e.state, pool=[US1, US2, US3])
+results.append(check("W144 manual pick recorded with panel/API label (probe hint does not block)",
+                     _r144 is True
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.21"
+                     and (e.state.get("switch") or {}).get("status") == "success"
+                     and "手动选择 · 择优暂停" in (e.state.get("switch") or {}).get("msg", "")
+                     and _pick144.get("ip") == "203.0.113.21"
+                     and isinstance(_pick144.get("ts"), (int, float))
+                     and "<span class=manual-pick id=m-manual-pick>手动选择 · 择优暂停</span>" in _html144
+                     and "择优永久暂停、没有保护期到期" in _html144
+                     and (_api144.get("current") or {}).get("manual_pick") is True,
+                     str((e.state.get("current"), e.state.get("switch"), _pick144,
+                          (_api144.get("current") or {}), e.events[-4:]))))
+# 手动选择没有时限：把手动时刻拨到一天前，队首仍是 8 小时节点也不择优。
+e.state["manual_pick"]["ts"] = time.time() - 86400
+e.state["current"]["session_start_ts"] = time.time() - 600
+results.append(check("W144b manual pick never expires: huge head gap still does not upgrade",
+                     gc._upgrade_check({}) is False
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.21"
+                     and (e.state.get("manual_pick") or {}).get("ip") == "203.0.113.21"))
+# POST 静默路径修复：节点不在池 / 已有切换进行中，都有横幅+事件
+import io as _io144
+_st144 = {"mode": "auto", "cc": "US", "chain": ["US"],
+          "current": _cur("203.0.113.22", "US", "United States"),
+          "favorites": [], "fav_status": {}, "verify_status": {},
+          "fail_count": 0, "events": [], "watch": [], "watch_interval": 900,
+          "watch_hits": [], "likes": []}
+_ev144 = []
+import gc_common as _gc_common144
+_old144 = (gc.get_state, gc.set_state, gc.add_event, gc.enriched_pool, gc.switch_busy)
+gc.switch_busy = _gc_common144.switch_busy
+gc.get_state = lambda: _st144
+gc.set_state = lambda st: _st144.update(st) or None
+gc.add_event = lambda msg: _ev144.append(msg)
+gc.enriched_pool = lambda: [US1, US2, US3]
+def _post144(body):
+    panel = gc.Panel.__new__(gc.Panel)
+    panel.cfg = {"panel_path": "x", "panel_user": "admin"}
+    panel.path = "/x/switch"
+    panel._auth_ok = lambda: True
+    panel.rfile = _io144.BytesIO(body.encode("utf-8"))
+    panel.headers = {"Content-Length": str(len(body.encode("utf-8")))}
+    panel.send_response = lambda code: None
+    panel.send_header = lambda k, v: None
+    panel.end_headers = lambda: None
+    gc.Panel.do_POST(panel)
+try:
+    _post144("ip=203.0.113.99")
+    _sw144a = dict(_st144.get("switch") or {})
+    _st144["switch"] = {"target": "203.0.113.21", "cc": "US", "status": "connecting",
+                        "msg": "正在切换", "t": "12:00:00", "ts": time.time()}
+    _post144("ip=203.0.113.21")
+    _sw144b = dict(_st144.get("switch") or {})
+finally:
+    gc.get_state, gc.set_state, gc.add_event, gc.enriched_pool, gc.switch_busy = _old144
+results.append(check("W144c POST switch refusals are visible (not in pool / busy)",
+                     _sw144a.get("status") == "refused" and "已不在池中" in _sw144a.get("msg", "")
+                     and _sw144b.get("status") == "refused" and "已有切换进行中" in _sw144b.get("msg", "")
+                     and len(_ev144) >= 2,
+                     str((_sw144a, _sw144b, _ev144))))
+
+
+# ---------------- W145: v5.47 — manual node disconnects: fault auto-switch still happens ----------------
+e = _upgrade_env()
+e.exit_map["default"]["query"] = "203.0.113.21"
+gc.connect_node({}, US1, track_switch=True)
+_calls145 = {"n": 0}
+def _exit145(cfg, timeout=12):
+    _calls145["n"] += 1
+    if _calls145["n"] <= 2:
+        return {"status": "error"}
+    _act = e.tun.active
+    _ip = _act.node["ip"] if _act is not None and _act.node else None
+    return {"status": "success", "query": _ip, "countryCode": "US",
+            "country": "United States", "isp": "Test ISP"}
+gc.exit_check = _exit145
+e.probe_map = {"203.0.113.21": (False, None, "udp:TimeoutError")}
+_ctx145 = {"last_watch": 0, "last_fav": 0, "last_switchback_check": 0,
+           "last_upgrade_check": 0}
+gc._health_tick({}, _ctx145)
+results.append(check("W145 manual node disconnect: auto-switches to cold head and clears manual pick",
+                     (e.state.get("current") or {}).get("ip") == "203.0.113.23"
+                     and e.state.get("manual_pick") is None
+                     and (e.state.get("conn_stats", {}).get("203.0.113.21") or {}).get("last_reason") == "health_fail",
+                     str((e.state.get("current"), e.state.get("manual_pick"), e.events[-6:]))))
+
+# ---------------- W146: v5.47 — changing mode clears manual pick, upgrade resumes ----------------
+e = _upgrade_env()
+e.exit_map["default"]["query"] = "203.0.113.21"
+gc.connect_node({}, US1, track_switch=True)
+e.state["current"]["session_start_ts"] = time.time() - 600
+_pick146_before = dict(e.state.get("manual_pick") or {})
+_panel146 = gc.Panel.__new__(gc.Panel)
+_panel146.cfg = {"panel_path": "x", "panel_user": "admin"}
+_panel146.path = "/x/mode"
+_panel146._auth_ok = lambda: True
+_body146 = "mode=fixed-country&cc=US"
+_panel146.rfile = _io144.BytesIO(_body146.encode("utf-8"))
+_panel146.headers = {"Content-Length": str(len(_body146.encode("utf-8")))}
+_panel146.send_response = lambda code: None
+_panel146.send_header = lambda k, v: None
+_panel146.end_headers = lambda: None
+gc.Panel.do_POST(_panel146)
+_pick146_after_mode = e.state.get("manual_pick")
+e.exit_map["default"]["query"] = "203.0.113.23"
+_r146 = gc._upgrade_check({})
+results.append(check("W146 mode change clears manual pick and upgrade resumes",
+                     _pick146_before.get("ip") == "203.0.113.21"
+                     and _pick146_after_mode is None
+                     and e.state.get("mode") == "fixed-country"
+                     and _r146 is True
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.23",
+                     str((_pick146_before, _pick146_after_mode, e.state.get("mode"),
+                          e.state.get("current"), e.events[-5:]))))
+
+# ---------------- W147: v5.47 — manual again overwrites; active disconnect clears ----------------
+e = _upgrade_env()
+e.exit_map["default"]["query"] = "203.0.113.21"
+gc.connect_node({}, US1, track_switch=True)
+e.exit_map["default"]["query"] = "203.0.113.22"
+gc.connect_node({}, US2, track_switch=True)
+_pick147 = dict(e.state.get("manual_pick") or {})
+e.state["current"]["session_start_ts"] = time.time() - 600
+_r147 = gc._upgrade_check({})
+gc.disconnect()
+results.append(check("W147 manual again overwrites pick; disconnect clears it",
+                     _pick147.get("ip") == "203.0.113.22"
+                     and _r147 is False
+                     and e.state.get("current") is None
+                     and e.state.get("manual_pick") is None,
+                     str((_pick147, _r147, e.state.get("current"),
+                          e.state.get("manual_pick"), e.events[-5:]))))
 
 
 print()

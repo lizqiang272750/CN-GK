@@ -6,7 +6,7 @@ import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score
+from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, session_elapsed_sec, fmt_duration, UPGRADE_CHECK_INTERVAL_SEC, UPGRADE_COOLDOWN_SEC, UPGRADE_MIN_SESSION_SEC, UPGRADE_HEAD_MAX_SEC, UPGRADE_SCORE_RATIO, UPGRADE_SCORE_MIN_GAP, manual_pick_ip, is_manual_pick, set_manual_pick, clear_manual_pick
 from gc_nodes import rank_score, hist_get
 from gc_probe import _dev_mark, _dev_table, _verify_write, fav_verify, WHY_TEXT, ipqc_check, get_probe
 
@@ -1138,14 +1138,20 @@ def _preprobe(cands, timeout=2.5):
 
 
 def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, expect_current_ip=None,
-                 end_reason=None):
+                 end_reason=None, keep_current_on_fail=False):
     """target: 具体节点 dict；或 None 表示按 cc_hint 自动选最优。逐个试候选，验出口。
     手动指定目标时先探后切：目标明确无响应则拒绝切换，不断当前隧道；
     目标试连失败则回切原节点，不断网。track_switch=True 时把切换结果写进
     state['switch']，供面板顶部横幅展示（只用于面板点“切换”）。
     v5.34：exclude_ip（仅自动选节点时生效）——健康检查触发的重切要切到“冷备”，
     绝不能又选中当前节点（否则等于原地重连，不稳/已断的节点永远切不走）。
-    面板手动点名、固定 IP 重连（target 明确）不受影响。"""
+    面板手动点名、固定 IP 重连（target 明确）不受影响。
+    v5.47：keep_current_on_fail=True（择优升级专用）——目标失败时双隧道
+    不顺延其他冷备、单隧道只回切原节点。当前本来健康，择优失败就该
+    留在当前，绝不能顺延到一个没通过择优门槛的节点。
+    v5.47 手动选择：面板点名切换（track_switch=True）真正连到点名节点
+    才记 manual_pick 且无时限；自动/故障切换、手动失败顺延冷备成功
+    都清掉旧手动选择。手动失败回切原手动节点则保留原选择。"""
     TUNNEL, _preprobe, add_event, dns_query_a, enrich, enriched_pool, exit_check, fetch_nodes, get_history, get_state, hist_latency, hist_update, node_key, probe_node, rank, set_state, set_switch = gc_common._bind("TUNNEL", "_preprobe", "add_event", "dns_query_a", "enrich", "enriched_pool", "exit_check", "fetch_nodes", "get_history", "get_state", "hist_latency", "hist_update", "node_key", "probe_node", "rank", "set_state", "set_switch")
     # v5.38：注册模式守卫——钉死期间一切切换（手动/自动/回切/回落）全部拒绝，
     # 出口 IP 绝不许动；退出注册模式时先清记录再走正常切换，不受此守卫影响。
@@ -1207,6 +1213,7 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
         except Exception:
             pass
     with TUNNEL.lock:
+        _t_start = time.time()  # v5.47：预算从拿到锁开始算，等锁不吃试连预算
         # v5.36：陈旧决策复核——健康重切等锁期间用户可能已手动切好，
         # 当前节点已变就放弃本次自动切换，绝不切走手动切好的节点。
         if expect_current_ip:
@@ -1214,6 +1221,7 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
             if _cur_now and _cur_now != expect_current_ip:
                 add_event("当前节点已变更（%s），取消本次自动切换" % _cur_now)
                 return True
+        _manual_pick_before = manual_pick_ip(get_state())
         nodes = enriched_pool()
         _node_cc.update({n["ip"]: (n.get("cc") or "").upper() for n in nodes})
         if target is None:
@@ -1250,17 +1258,15 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
             return float(_vm) if isinstance(_vm, (int, float)) else float("inf")
         prev = None
         if target is not None:
-            # 先探后切：目标明确无响应（端口不通）时拒绝切换，当前隧道保持不动。
-            # 探不了的（tls 等）返回 None，不拦截，照常试连。
+            # v5.47：先探只作提示、不拦截。旧逻辑轻探无响应就拒绝切换——
+            # UDP 轻探只发一个包，丢包就误拒；已验证徽标（真实建过隧道）
+            # 证据比轻探硬得多。用户点切换就真试连，成败以试连为准。
             try:
                 pr = probe_node(target, timeout=3.0)
             except Exception:
                 pr = (None, None, "probe-error")
             if pr and pr[0] is False:
-                add_event("✗ %s 无响应，未切换（当前连接保持）" % target["ip"])
-                if track_switch:
-                    set_switch(target, "refused", "%s 无响应，未切换，当前连接保持" % target["ip"])
-                return False
+                add_event("%s 轻探无响应，仍真试连（以试连结果为准）" % target["ip"])
             # 记下原节点：目标试连失败时回切它，不断网
             cur = get_state().get("current") or {}
             prev_ip = cur.get("ip")
@@ -1440,6 +1446,20 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                         st["current"]["layer"] = {"kind": "global", "cc": _cc, "idx": -1}
             except Exception:
                 pass
+            # v5.47：手动选择只认面板点名且真正连到点名节点；其余成功
+            # 提交（自动/故障/择优/回切/手动失败顺延冷备）都解除旧选择，
+            # 避免以后自动切回同一 IP 时误判仍是手动选择。唯一例外：
+            # 手动点名失败后回切原节点，且原节点本来就是手动选择，保留。
+            if track_switch and target is not None and n["ip"] == target["ip"]:
+                set_manual_pick(st, n["ip"], _now_c)
+            elif (track_switch and target is not None and prev is not None
+                    and n["ip"] == prev["ip"]
+                    and _manual_pick_before == prev["ip"]):
+                if not isinstance(st.get("manual_pick"), dict):
+                    set_manual_pick(st, prev["ip"],
+                                    st.get("last_manual_switch") or _now_c)
+            else:
+                clear_manual_pick(st)
             if getattr(TUNNEL, "is_dual", False):
                 act = TUNNEL.active_slot()
                 st["dual"] = {"available": True,
@@ -1645,7 +1665,10 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                 # 自动切完面板还顶着昨天的手动记录误导人。
                 if target is not None:
                     if track_switch:
-                        set_switch(n, "success", "已连接 %s（%s），切换成功" % (n["ip"], n["cc"]))
+                        # manual_pick 已在 _commit_connected 与新当前节点
+                        # 同一次写盘；横幅明示择优暂停，无保护期到期一说。
+                        add_event("手动选择 %s，择优切换暂停（改模式/断开/再次手动切换或节点故障自动切换后解除）" % n["ip"])
+                        set_switch(n, "success", "已连接 %s（%s），切换成功（手动选择 · 择优暂停）" % (n["ip"], n["cc"]))
                 else:
                     set_switch(n, "success", "自动切换已连接 %s（%s）" % (n["ip"], n["cc"]))
                 return True
@@ -1657,7 +1680,7 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
         _dual_kept = getattr(TUNNEL, "is_dual", False) and getattr(TUNNEL, "active_slot", lambda: None)() is not None
         # v5.6：双隧道下目标失败、当前连接还在时，顺延到已验证可切换的冷备节点
         # （队列顺序，排除目标与当前节点），而不是直接报失败。
-        if target is not None and _dual_kept:
+        if target is not None and _dual_kept and not keep_current_on_fail:
             cur_ip = (get_state().get("current") or {}).get("ip")
             # v5.12：顺延到已验证可切换的冷备节点（目标国家优先、点赞优先、
             # 评分排序，排除目标与当前节点），而不是直接报失败。
@@ -1684,13 +1707,19 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
             fb = []
             if prev is not None:
                 fb.append(prev)
+            if keep_current_on_fail:
+                # v5.47 择优失败：单隧道只回切原节点，不顺延其他冷备。
+                ver_fbs = []
+                rest = []
+                fb = fb[:1]
             # v5.12：已验证的冷备节点排在前面（不用再轻探），其余是同国未验证
             # 的节点（按轻探结果排，取前 8 个探）。
             # v5.14：目标国没有已验证时按国家实力（该国已验证数多、最高评分高）回落他国。
             _tcc = (target.get("cc") or "").upper()
-            ver_fbs = [n for n in nodes
-                       if _is_verified(n["ip"]) and n["ip"] != target["ip"]
-                       and (prev is None or n["ip"] != prev["ip"])]
+            if not keep_current_on_fail:
+                ver_fbs = [n for n in nodes
+                           if _is_verified(n["ip"]) and n["ip"] != target["ip"]
+                           and (prev is None or n["ip"] != prev["ip"])]
             ver_fbs.sort(key=lambda n: (0 if (n.get("cc") or "").upper() == _tcc else 1,
                                         -_vcc_cnt.get((n.get("cc") or "").upper(), 0),
                                         -_vcc_best.get((n.get("cc") or "").upper(), 0.0),
@@ -1709,6 +1738,8 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                 resp, unk = _preprobe(rest)
                 rest = [n for n, _m in resp] + list(unk)
             fb += ver_fbs + rest
+            if keep_current_on_fail:
+                fb = fb[:1]  # v5.47：只回切原节点（fb 首位），不顺延
             for cand in fb[:3]:
                 if _over_budget(): break
                 if try_one(cand):
@@ -1725,8 +1756,9 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
         # 健康检查判定失效走 _mark_conn_failed，那里再结束记账。
         if not _dual_kept:
             _st_f = get_state()
-            if close_session_in_state(_st_f, "all_candidates_failed"):
-                set_state(_st_f)
+            close_session_in_state(_st_f, "all_candidates_failed")
+            clear_manual_pick(_st_f)  # 当前会话已结束，手动选择随之解除
+            set_state(_st_f)
         if target is None:
             set_switch({"ip": "", "cc": ""}, "failed", "自动切换全部候选失败，当前无可用出口")
         if track_switch and target is not None:
@@ -1747,6 +1779,7 @@ def disconnect():
         TUNNEL.stop()
         st = get_state()
         close_session_in_state(st, "manual_disconnect")  # v5.43：记账后清 current
+        clear_manual_pick(st)  # v5.47：主动断开解除手动选择
         st["current"] = None; st["standby"] = None
         st["conn_failed"] = None  # v5.34：手动断开不是失败，清掉“连接已失效”标记
         if isinstance(st.get("dual"), dict): st["dual"]["active_dev"] = None
@@ -1791,7 +1824,7 @@ def watch_check():
 
 # ---------------------------------------------------------------- health loop
 def health_loop(cfg):
-    ctx = {"last_watch": 0, "last_fav": 0, "last_switchback_check": 0}
+    ctx = {"last_watch": 0, "last_fav": 0, "last_switchback_check": 0, "last_upgrade_check": 0}
     while True:
         time.sleep(30)
         try:
@@ -1956,6 +1989,7 @@ def _mark_conn_failed(reason):
     _st = get_state()
     # v5.43：会话结束记账（connect_node 单隧道全失败时可能已记，幂等不重复）。
     close_session_in_state(_st, "unstable" if "不稳定" in str(reason) else "all_candidates_failed")
+    clear_manual_pick(_st)  # v5.47：连接已失效，手动选择解除
     _st["current"] = None; _st["standby"] = None; _st["fail_count"] = 0
     _st["health"] = {"status": "failed", "fail_count": 0,
                      "t": time.strftime("%H:%M:%S")}
@@ -2102,6 +2136,156 @@ def _register_health_tick(cfg, st):
         _fail("实际出口 %s 与钉死 %s 不一致" % (_bad.get("query"), reg.get("exit_ip")))
     else:
         _fail("健康检查失败（复查亦失败）")
+
+
+def _manual_picked_current(st, cur_ip):
+    """v5.47：当前节点是用户手动选择（无时限）。
+
+    择优/自动回切/fixed-IP 健康回切不切走；健康失败/不稳/ipqc/
+    出口漂移等故障切换不受影响，故障自动切到新节点后标记清除。
+    会话已结束的残留 current 不算手动选择。"""
+    try:
+        cur = st.get("current") or {}
+        return (bool(cur_ip) and cur.get("ip") == cur_ip
+                and not cur.get("session_closed")
+                and is_manual_pick(st, cur_ip))
+    except Exception:
+        return False
+
+
+def _upgrade_check(cfg):
+    """v5.47 择优升级切换：当前健康时，若冷备队首是显著更优的稳定长连
+    节点，主动切过去。此前系统只在断开/不稳/ipqc 不合格时切换，健康时
+    单次连过 8 小时的节点只能在冷备干等（用户 2026-12-18 报告）。
+
+    触发门槛（常量见 gc_common，保守防抖）：
+    - 仅 auto/fixed-country；注册模式/手动/fixed-ip 绝不触发；
+    - 当前是用户手动选择时永久不触发（无保护期），直到故障自动
+      切换/再次手动切换/改模式/主动断开解除；
+    - 当前会话已连满 UPGRADE_MIN_SESSION_SEC，距上次择优尝试
+      ≥ UPGRADE_COOLDOWN_SEC（失败也计冷却）；
+    - 队首 = 选定国新鲜已验证（30 分钟徽标）、未拉黑、非回切排除期，
+      按冷备队列同一排序排第一；
+    - 队首最长单次 ≥ UPGRADE_HEAD_MAX_SEC，且稳定长连综合分
+      ≥ 当前 UPGRADE_SCORE_RATIO 倍且至少高 UPGRADE_SCORE_MIN_GAP。
+      当前分把本次会话已连时长算进去（当前已连越久越难被换掉）；
+    - 当前被点赞而队首没被点赞时不切（用户偏好优先）。
+    切换走 connect_node 点名试连 + keep_current_on_fail：队首连不上
+    就留在当前（双隧道零断网、单隧道只回切原节点），不顺延其他冷备。
+    返回 True = 本轮发起了择优尝试。调用方限流评估频率。"""
+    add_event, enriched_pool, get_state, set_state = gc_common._bind(
+        "add_event", "enriched_pool", "get_state", "set_state")
+    st = get_state()
+    if register_mode(st):
+        return False
+    mode = st.get("mode", "manual")
+    if mode not in ("auto", "fixed-country"):
+        return False
+    cur = st.get("current") or {}
+    cur_ip = cur.get("ip")
+    if not cur_ip or cur.get("session_closed"):
+        return False
+    if _manual_picked_current(st, cur_ip):
+        return False  # 用户手动选择一直有效，择优永不切走
+    now = time.time()
+    if now - float(st.get("last_upgrade_switch", 0) or 0) < UPGRADE_COOLDOWN_SEC:
+        return False
+    elapsed = session_elapsed_sec(cur, now)
+    if elapsed is None or elapsed < UPGRADE_MIN_SESSION_SEC:
+        return False
+    # 选定国口径与 connect_node/队列一致：state['cc'] 优先，auto 再看链首。
+    sel_cc = (st.get("cc") or "").upper()
+    if not sel_cc and mode == "auto":
+        chain = auto_chain()
+        sel_cc = chain[0] if chain else ""
+    if not sel_cc or (cur.get("cc") or "").upper() != sel_cc:
+        return False  # 当前不在选定国时归回切逻辑管，不叠加择优
+    likeset = set(x for x in st.get("likes", []) if x)
+    vstat = st.get("verify_status", {}) or {}
+    cstats = st.get("conn_stats") or {}
+    try:
+        probe = get_probe() or {}
+    except Exception:
+        probe = {}
+    excl = st.get("excluded") if isinstance(st.get("excluded"), dict) else {}
+    excl_ips = {ip for ip, until in excl.items()
+                if isinstance(until, (int, float)) and until > now}
+
+    def _dur(ip):
+        return conn_stats_score(cstats.get(ip))
+
+    def _stab(ip):
+        return stability_score((probe.get(ip) or {}).get("up"))
+
+    def _score(ip):
+        return stable_long_score(_dur(ip), _stab(ip))
+
+    def _vms(ip):
+        vm = (vstat.get(ip) or {}).get("vms")
+        return float(vm) if isinstance(vm, (int, float)) else float("inf")
+
+    def _mbps(ip):
+        mb = (vstat.get(ip) or {}).get("mbps")
+        return float(mb) if isinstance(mb, (int, float)) else -1.0
+
+    def _fresh(ip):
+        v = vstat.get(ip) or {}
+        try:
+            return (v.get("verified") is True
+                    and now - float(v.get("vt", 0) or 0) < FAV_VERIFY_TTL_SEC)
+        except Exception:
+            return False
+
+    cands = [n for n in enriched_pool()
+             if (n.get("cc") or "").upper() == sel_cc and n["ip"] != cur_ip
+             and n["ip"] not in excl_ips and _fresh(n["ip"])
+             and not is_blacklisted(n["ip"], (vstat.get(n["ip"]) or {}).get("vexit"))]
+    if not cands:
+        return False
+    cands.sort(key=lambda n: (0 if n["ip"] in likeset else 1,
+                              -_score(n["ip"]), -_dur(n["ip"]), -_stab(n["ip"]),
+                              -_mbps(n["ip"]), _vms(n["ip"]),
+                              -float(n.get("rank", 0) or 0)))
+    head = cands[0]
+    if cur_ip in likeset and head["ip"] not in likeset:
+        return False
+    head_ent = cstats.get(head["ip"]) or {}
+    try:
+        head_max = int(head_ent.get("max_sec") or 0)
+    except Exception:
+        head_max = 0
+    if head_max < UPGRADE_HEAD_MAX_SEC:
+        return False
+    # 当前分含本次会话：把已连时长并进历史再算，当前连得越久越难被换。
+    cur_ent = dict(cstats.get(cur_ip) or {})
+    try:
+        _n = int(cur_ent.get("n") or 0)
+        cur_ent = {"n": _n + 1,
+                   "total_sec": int(cur_ent.get("total_sec") or 0) + int(elapsed),
+                   "max_sec": max(int(cur_ent.get("max_sec") or 0), int(elapsed)),
+                   "last_sec": int(elapsed)}
+    except Exception:
+        cur_ent = {"n": 1, "total_sec": int(elapsed),
+                   "max_sec": int(elapsed), "last_sec": int(elapsed)}
+    cur_score = stable_long_score(conn_stats_score(cur_ent), _stab(cur_ip))
+    head_score = _score(head["ip"])
+    if (head_score < cur_score * UPGRADE_SCORE_RATIO
+            or head_score - cur_score < UPGRADE_SCORE_MIN_GAP):
+        return False
+    # 先写冷却再尝试：失败也进冷却，防每轮评估都撞同一个坏队首。
+    st2 = get_state(); st2["last_upgrade_switch"] = now; set_state(st2)
+    add_event("择优切换：冷备队首 %s 单次最长连过 %s（综合分 %.0f），"
+              "显著优于当前 %s（已连 %s，综合分 %.0f），主动切换"
+              % (head["ip"], fmt_duration(head_max), head_score,
+                 cur_ip, fmt_duration(elapsed), cur_score))
+    ok = connect_node(cfg, head, expect_current_ip=cur_ip,
+                      end_reason="upgrade_switch", keep_current_on_fail=True)
+    if ok:
+        add_event("择优切换成功：已连到稳定长连节点 %s" % head["ip"])
+    else:
+        add_event("择优切换失败：%s 未连上，保持当前节点 %s 不变（30 分钟冷却）"
+                  % (head["ip"], cur_ip))
+    return True
 
 
 def _health_tick(cfg, ctx):
@@ -2326,6 +2510,7 @@ def _health_tick(cfg, ctx):
             print("[health] ipqc current check error:", _ex_qq, flush=True)
     # v5.36：fixed-ip 临时回落后自动切回——回落保网期间每 5 分钟试一次
     # fixed IP，恢复了就切回并清标记；没恢复继续用回落节点保网。
+    # v5.47：当前是手动选择时暂停健康回切，手动选择解除后再恢复。
     if info and info.get("status") == "success":
         try:
             _st_fb = get_state()
@@ -2333,6 +2518,7 @@ def _health_tick(cfg, ctx):
             _cur_fb = (_st_fb.get("current") or {}).get("ip")
             if (_st_fb.get("mode") == "fixed-ip" and _fb.get("fixed_ip")
                     and _cur_fb and _cur_fb != _fb.get("fixed_ip")
+                    and not _manual_picked_current(_st_fb, _cur_fb)
                     and time.time() - float(_fb.get("last_try") or 0) >= 300):
                 _fb["last_try"] = time.time()
                 _st_fb["fixed_fallback"] = _fb; set_state(_st_fb)
@@ -2360,7 +2546,8 @@ def _health_tick(cfg, ctx):
                 _cc_sel2 = (_st2.get("cc") or "").upper()
                 if _cc_sel2 and _chain2 and _chain2[0] != _cc_sel2:
                     _chain2 = [_cc_sel2] + [c for c in _chain2 if c != _cc_sel2]
-                if _chain2 and _cur2.get("cc") != _chain2[0] and _layer2.get("kind") != "primary":
+                if (_chain2 and _cur2.get("cc") != _chain2[0] and _layer2.get("kind") != "primary"
+                        and not _manual_picked_current(_st2, _cur2.get("ip"))):
                     if time.time() - ctx.get("last_switchback_check", 0) >= 300:
                         ctx["last_switchback_check"] = time.time()
                         if time.time() - float(_st2.get("last_switchback", 0) or 0) >= 600:
@@ -2372,3 +2559,14 @@ def _health_tick(cfg, ctx):
                                 connect_node(cfg, None, "", end_reason="switchback")
         except Exception as ex:
             print("[switchback] error:", ex, flush=True)
+    # v5.47 择优升级：健康且未漂移/不稳时，每 5 分钟评估一次冷备队首
+    # 是否显著更优（稳定长连），是则主动切换。复用健康循环，不加定时器；
+    # 模式/注册/冷却/门槛守卫全在 _upgrade_check 里。放在回切之后：
+    # 刚回切完的会话时长不足门槛，不会立刻再切。
+    if info and info.get("status") == "success" and not _drift and not _unstable:
+        try:
+            if time.time() - ctx.get("last_upgrade_check", 0) >= UPGRADE_CHECK_INTERVAL_SEC:
+                ctx["last_upgrade_check"] = time.time()
+                _upgrade_check(cfg)
+        except Exception as ex:
+            print("[upgrade] error:", ex, flush=True)
