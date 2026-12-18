@@ -1410,7 +1410,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.58" in _data53.get("ticker", "")
+                     and "v5.59" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -3219,7 +3219,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.58" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.59" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3252,7 +3252,7 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "已验证 1 个 · 当前未验证（ipqc 不合格，不计入已验证）+ 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.58" in _html123,
+                     and _block123 is True and "v5.59" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3298,7 +3298,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.58" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.59" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3391,7 +3391,7 @@ results.append(check("W129 queue: current pinned, then speed order before durati
                      and "上次连接 2小时0分" in (_rows129[2].get("conn_text") or "")
                      and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
                      and "已连接时长" in _html129 and "未实际连接过" in _html129
-                     and "v5.58" in _html129,
+                     and "v5.59" in _html129,
                      str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
 
 # ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
@@ -3508,7 +3508,7 @@ results.append(check("W133 layout: country+note folded, queue 3-line tags, stati
                      and "已连接 · 隧道已连接" in _html133
                      and "TUNNEL ACTIVE" not in _html133 and ">LIVE<" not in _html133
                      and "id=st-cause" in _html133 and "class=cause" in _html133
-                     and "v5.58" in _html133 and "v5.58" in _data133.get("ticker", ""),
+                     and "v5.59" in _html133 and "v5.59" in _data133.get("ticker", ""),
                      _html133[:800]))
 
 
@@ -3557,7 +3557,7 @@ results.append(check("W134 current card: head state+duration, meta line, 4 metri
                      and "class=cur-actions" in _card134 and "拉黑当前出口" in _card134
                      and "radar" not in _html134 and "m-livechip" not in _html134
                      and "当前隧道</span>" in _card134 and "备用隧道" not in _card134
-                     and "v5.58" in _html134,
+                     and "v5.59" in _html134,
                      _card134[:1200]))
 
 
@@ -3768,7 +3768,7 @@ results.append(check("W139 layout v5.52: stretch align, uniform gap, queue scrol
                      and ".qtag{display:inline-block" in _html138 and "font-size:13.5px" in _html138
                      and "qr.scrollTop=_qst" in _html138
                      and "margin-top:auto" not in _html138
-                     and "v5.58" in _html138
+                     and "v5.59" in _html138
                      and "健康时也会择优切换" in _html138,
                      _html138[:600]))
 
@@ -4029,7 +4029,7 @@ results.append(check("W148 actions beside current IP, no bottom actions row, gen
                      and "/disconnect" in _html138
                      and "padding:26px" in _html138
                      and "clamp(34px,5.6vw,48px)" in _html138
-                     and "v5.58" in _html138,
+                     and "v5.59" in _html138,
                      _html138[:600]))
 
 
@@ -4179,7 +4179,7 @@ if _html151:
     results.append(check("W151e panel emergency banner html itself (bad class)",
                          "id=m-emergency" in _html151 and "alert sw sw-bad' id=m-emergency" in _html151
                          and ("补货验证中" in _html151 or "等待重连，补货暂停" in _html151)
-                         and "冷却最早到期" in _html151 and "v5.58" in _html151))
+                         and "冷却最早到期" in _html151 and "v5.59" in _html151))
 # 择优保位：已验证 ≤2 时不择优（_upgrade_env 默认当前+队首共 2 个已验证）
 e = _upgrade_env()
 del e.state["verify_status"]["203.0.113.21"]  # 只剩当前+队首 2 个已验证
@@ -4669,10 +4669,13 @@ _vs158 = (e.state.get("verify_status") or {}).get("203.0.113.21") or {}
 e.tun.log = []
 gc.connect_node({}, None, "")
 _starts158 = [ev[2] for ev in e.tun.log if ev[0] == "start_idle"]
-results.append(check("W158 M8 trial failure recorded with cooldown, not retried next round",
+# v5.59 口径：选定国归零且无非冷却 US 候选时，冷却 US 仍先于他国
+# 已验证重试一次（宁可重试刚失败的 US 也不先连 JP）；有非冷却候选
+# 时冷却语义不变（见 connect_node _noncool_sel）。
+results.append(check("W158 M8 trial failure recorded with cooldown; zero-US retries it before JP",
                      _vs158.get("verified") is False and _vs158.get("why")
                      and _gct153._record_in_cooldown(_vs158, True)
-                     and "203.0.113.21" not in _starts158,
+                     and _starts158[:1] == ["203.0.113.21"],
                      str((_vs158, _starts158))))
 # W158 M8 漂移重切带 exclude+排除期，不原地重连。
 e = Env(pool=[JP, US1], dual=True); e.install(); e.set_current(US1)
@@ -5553,7 +5556,7 @@ results.append(check("W209 system chip id + api system + ipqc banner element",
                      "id=sys-chip-txt" in _html209 and "异常" in _html209
                      and (_api209.get("system") or {}).get("text") == "异常"
                      and "id=m-ipqc-breaker" in _html209
-                     and "v5.58" in _html209,
+                     and "v5.59" in _html209,
                      str(_api209.get("system"))))
 # W210 补货横幅无活动隧道等待重连（API text 本身）
 _st210 = dict(_st151)
@@ -5700,6 +5703,62 @@ results.append(check("W223 speed metric wraps, short time, no nowrap overlap",
                      and ".metrics4 .metric b{font-size:20px;white-space:normal" in _html223
                      and "white-space:nowrap" not in _html223.split(".metrics4 .metric b{")[1].split("}")[0],
                      ""))
+
+# ---------------- W224-W228: v5.59 重启认领/US归零修复 ----------------
+# W224 单隧道提交写 dev（重启 preserve 认得出活动槽）。
+e = Env(pool=[US1], dual=False); e.install()
+e.state["cc"] = "US"; e.state["mode"] = "auto"
+e.tun.ok_ips = {US1["ip"]}; e.tun.exit_ok_ips = {US1["ip"]}
+_r224 = gc.connect_node({}, US1, track_switch=True)
+results.append(check("W224 single-tunnel commit records current.dev",
+                     _r224 is True
+                     and (e.state.get("current") or {}).get("dev") == "geotun0",
+                     str(e.state.get("current"))))
+# W225 认领诊断逐项说明（pidfile 指向本进程 -> 进程名不对）。
+_slot225 = _gct203.TunnelSlot("geotun9", "current9.ovpn", "openvpn9.log", "openvpn9.pid")
+_pid225, _diag225 = _slot225.adopt_diag()
+results.append(check("W225 adopt_diag names the mismatched check",
+                     _pid225 is None and any("不是 openvpn" in d for d in _diag225),
+                     str(_diag225)))
+_slot225b = _gct203.TunnelSlot("geotun9", "current9.ovpn", "openvpn9.log", "nope9.pid")
+_pid225b, _diag225b = _slot225b.adopt_diag()
+results.append(check("W225b adopt_diag reports missing pidfile",
+                     _pid225b is None and any("pidfile" in d for d in _diag225b),
+                     str(_diag225b)))
+# W226 补货归零先试选定国未验证再回落他国已验证。
+e = Env(pool=[JP, US2], dual=True); e.install()
+e.state["cc"] = "US"; e.state["mode"] = "auto"; e.state["current"] = None
+_now226 = time.time()
+e.state["verify_status"] = {
+    JP["ip"]: {"verified": True, "vt": _now226 - 60, "vms": 50, "vexit": JP["ip"]},
+    US2["ip"]: {"verified": True, "vt": _now226 - 3600, "vms": 60, "vexit": US2["ip"]}}
+e.tun.ok_ips = {JP["ip"], US2["ip"]}; e.tun.exit_ok_ips = {JP["ip"], US2["ip"]}
+_r226 = gc.connect_node({}, None, "", include_archive=True)
+results.append(check("W226 replenish tries expired-badge US before JP verified fallback",
+                     _r226 is True
+                     and (e.state.get("current") or {}).get("ip") == US2["ip"],
+                     str(e.state.get("current"))))
+# W227 重启徽标宽限：选定国刚过期徽标延 10 分钟，他国不动。
+e = Env(pool=[US1, JP], dual=True); e.install()
+e.state["cc"] = "US"
+_now227 = time.time()
+e.state["verify_status"] = {
+    US1["ip"]: {"verified": True, "vt": _now227 - 1900, "cc": "US", "vexit": US1["ip"]},
+    JP["ip"]: {"verified": True, "vt": _now227 - 1900, "cc": "JP", "vexit": JP["ip"]}}
+_n227 = _gct203._badge_restart_grace()
+_vs227 = e.state.get("verify_status") or {}
+results.append(check("W227 restart badge grace extends selected-cc only",
+                     _n227 == 1
+                     and _now227 - float(_vs227[US1["ip"]]["vt"]) < 1800
+                     and abs(float(_vs227[JP["ip"]]["vt"]) - (_now227 - 1900)) < 2,
+                     str((_n227, _vs227))))
+# W228 reconcile 路由修复+出口未知保留（结构断言）。
+import inspect as _insp228
+_src228 = _insp228.getsource(_gct203.reconcile_startup)
+results.append(check("W228 reconcile repairs blackhole route, keeps tunnel on exit-unknown, logs diag",
+                     "路由原为 blackhole，已修复" in _src228
+                     and "_exit_unknown_keep" in _src228
+                     and "诊断：" in _src228, ""))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

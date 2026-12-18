@@ -123,15 +123,48 @@ class TunnelSlot:
             return p(self.cfg_name) in args
         except Exception:
             return False
+    def adopt_diag(self):
+        """v5.59 认领逐项诊断：返回 (pid或None, [每项对/错说明])。
+        此前认领失败只报“不齐”，面板看不出哪项对不上（pidfile 没写/
+        进程已死/命令行不含本槽 cfg/dev 不在），排查只能猜。"""
+        diag = []
+        pid = self._pidfile_pid()
+        if not pid:
+            diag.append("pidfile 无有效 pid（%s）" % self.pid_name)
+            return None, diag
+        diag.append("pidfile pid=%d" % pid)
+        try:
+            with open("/proc/%d/comm" % pid, encoding="utf-8") as f:
+                comm = f.read().strip()
+        except Exception:
+            diag.append("进程已不存在")
+            return None, diag
+        if comm != "openvpn":
+            diag.append("进程名 %s 不是 openvpn（pid 复用）" % comm)
+            return None, diag
+        diag.append("进程名 openvpn")
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                args = [a.decode("utf-8", "replace")
+                        for a in f.read().split(b"\0") if a]
+        except Exception:
+            diag.append("命令行读不到")
+            return None, diag
+        if p(self.cfg_name) not in args:
+            diag.append("命令行不含本槽 cfg（%s）" % p(self.cfg_name))
+            return None, diag
+        diag.append("命令行含本槽 cfg")
+        if not os.path.exists("/sys/class/net/" + self.dev):
+            diag.append("dev %s 不存在" % self.dev)
+            return None, diag
+        diag.append("dev %s 在" % self.dev)
+        return pid, diag
     def adopt(self):
         """认领重启后仍存活的本槽 OpenVPN（pidfile+进程名+命令行+
         dev 四者齐全才认）。成功记 adopted_pid 返回 pid，否则 None。"""
-        pid = self._pidfile_pid()
-        if pid and self._pid_is_ours(pid) and os.path.exists("/sys/class/net/" + self.dev):
-            self.adopted_pid = pid
-            return pid
-        self.adopted_pid = None
-        return None
+        pid, _diag = self.adopt_diag()
+        self.adopted_pid = pid
+        return pid
     def is_up(self):
         if not os.path.exists("/sys/class/net/" + self.dev):
             return False
@@ -2103,10 +2136,44 @@ def _connect_node_impl(cfg, target, cc_hint="", track_switch=False, exclude_ip=N
             _replenish = bool(_cc_sel and len(ver_in) <= 2)
             _sel_unver = []
             if _cc_sel and (_fixed_like or _replenish):
-                _sel_unver = [n for n in _unver
-                              if (n.get("cc") or "").upper() == _cc_sel][:3]
+                # v5.59：选定国未验证段不再只从预探池捞——池子按链每国
+                # 只取头部几名，US 未验证常根本进不了池，补货时 _sel_unver
+                # 为空、直接回落 JP 已验证（21:32 重启后 11 秒连 JP）。
+                # 改从全部节点捞：刚过期徽标（证据最硬）→ 档案 → 其余
+                # US，冷却中的排最后但不剔除（归零时宁可重试刚失败的
+                # US 也不先连他国）；上限归零 5 个、补货 3 个。
+                _cap_sel = 5 if len(ver_in) == 0 else 3
+                _pool_sel = [n for n in _unver
+                             if (n.get("cc") or "").upper() == _cc_sel]
+                _seen_sel = {n["ip"] for n in _pool_sel} | verset
+                _extra_sel = [n for n in nodes
+                              if (n.get("cc") or "").upper() == _cc_sel
+                              and n["ip"] not in _seen_sel
+                              and n["ip"] not in _excl_ips
+                              and not is_blacklisted(
+                                  n["ip"], (_vs0.get(n["ip"]) or {}).get("vexit"))]
+                def _sel_rank(n):
+                    _v = _vs0.get(n["ip"]) or {}
+                    _expired_badge = 0 if _v.get("verified") is True else 1
+                    _arch = 0 if n.get("_from_archive") else 1
+                    _cool = 1 if _record_in_cooldown(_v, True) else 0
+                    return (_cool, _expired_badge, _arch,
+                            -float(_v.get("vt") or 0))
+                _ranked_sel = sorted(_pool_sel + _extra_sel, key=_sel_rank)
+                # 冷却中的只在归零且没有非冷却候选时才重试（M8 冷却
+                # 语义不破：有别的 US 可试就不撞刚失败的）。
+                _noncool_sel = [n for n in _ranked_sel
+                                if not _record_in_cooldown(
+                                    _vs0.get(n["ip"]), True)]
+                if _noncool_sel or len(ver_in) > 0:
+                    _ranked_sel = _noncool_sel
+                _sel_unver = _ranked_sel[:_cap_sel]
                 _sel_ips = {n["ip"] for n in _sel_unver}
                 _unver = [n for n in _unver if n["ip"] not in _sel_ips]
+                if _sel_unver:
+                    add_event("补货优先试选定国 %s 未验证 %d 个（%s），再回落他国"
+                              % (_cc_sel, len(_sel_unver),
+                                 "、".join(n["ip"] for n in _sel_unver)))
             if chain:
                 # v5.6：未验证段按链分层试连——主国家 → 兜底国家依次 → 其余全局，
                 # 全都没有才断，不断网优先。
@@ -2337,7 +2404,10 @@ def _connect_node_impl(cfg, target, cc_hint="", track_switch=False, exclude_ip=N
                 TUNNEL.stop()
                 return False
             hist_update(node_key(n), True, ms)
-            _commit_connected(n, info, ms)
+            # v5.59：单隧道提交必须写 dev——此前不写，重启时 preserve_dev
+            # 认不出活动槽、setup 把活动表 clear 成 blackhole，对账路由
+            # 不齐误清残影并停掉存活隧道（21:32 US 归零根因链一环）。
+            _commit_connected(n, info, ms, dev=TUN_DEV_A)
             return True
         def try_one_dual(n):
             """v5 双隧道先连后断：在空闲槽上建新隧道、验出口，验过才原子翻转路由、
@@ -2827,11 +2897,55 @@ def recover_no_active(cfg, st=None, reason="无活动隧道"):
     return False
 
 
+def _badge_restart_grace():
+    """v5.59：重启徽标宽限。选定国徽标 30 分钟 TTL，服务停机/部署
+    期间没人复验，重启时冷备徽标批量过期、US 已验证瞬间归零
+    （21:32 冷备 174 就这么没的）。启动时把选定国刚过期（TTL 后
+    2 小时内）的真徽标 vt 延到还剩 10 分钟，给验证循环复验窗口；
+    复验失败照常摘，不编造新徽标。返回延长个数。"""
+    try:
+        get_state = gc_common._bind("get_state")[0]
+        st = get_state()
+        sel = (st.get("cc") or "").upper()
+        if not sel:
+            return 0
+        now = time.time()
+        _extended = []
+        def _mut(_st):
+            vs = _st.get("verify_status")
+            if not isinstance(vs, dict):
+                return False
+            for ip, rec in vs.items():
+                if not isinstance(rec, dict) or rec.get("verified") is not True:
+                    continue
+                if (rec.get("cc") or sel).upper() != sel:
+                    continue
+                try:
+                    vt = float(rec.get("vt") or 0)
+                except Exception:
+                    continue
+                age = now - vt
+                if FAV_VERIFY_TTL_SEC <= age < FAV_VERIFY_TTL_SEC + 7200:
+                    rec["vt"] = now - FAV_VERIFY_TTL_SEC + 600
+                    _extended.append(ip)
+            return bool(_extended)
+        gc_common.update_state(_mut)
+        if _extended:
+            add_event = gc_common._bind("add_event")[0]
+            add_event("启动对账：选定国 %s 徽标重启宽限延长 %d 个（%s），"
+                      "10 分钟内复验" % (sel, len(_extended),
+                                         "、".join(_extended[:5])))
+        return len(_extended)
+    except Exception:
+        return 0
+
+
 def reconcile_startup(cfg):
     """H2/M14 启动对账：设备+进程+路由+出口四者齐全才恢复
     TUNNEL.active；任一不齐清残影 current（面板不再假已连接），
     注册模式转 fail-closed。返回 "restored"/"cleared"/"none"。"""
     TUNNEL, get_state, add_event = gc_common._bind("TUNNEL", "get_state", "add_event")
+    _badge_restart_grace()
     st = get_state()
     cur = st.get("current") or {}
     _reg = register_mode(st)
@@ -2864,16 +2978,24 @@ def reconcile_startup(cfg):
             if _s is not None and _dev and _s.dev == _dev:
                 _slot = _s
     _proc_ok = False
+    _diag = []
     if _slot is not None:
         # v5.57：认领核对 pidfile+进程名+命令行+dev（此前 pgrep 模糊
         # 匹配，pid 复用/别的槽进程都能冒充）。认领成功后 slot.is_up
         # 与 stop 都认 adopted_pid，重启不断网闭环。
+        # v5.59：逐项诊断留事件，哪项对不上面板可见，不再只报“不齐”。
         try:
-            _proc_ok = bool(_slot.adopt())
-        except Exception:
+            _apid, _diag = _slot.adopt_diag()
+            _slot.adopted_pid = _apid
+            _proc_ok = bool(_apid)
+        except Exception as _ex_ad:
             _proc_ok = False
+            _diag = ["认领异常 %r" % (_ex_ad,)]
     elif _dev:
         _proc_ok = _proc_running("openvpn")
+        _diag = ["无对应槽，pgrep openvpn=%s" % _proc_ok]
+    else:
+        _diag = ["tun 设备都不在（进程已随重启消失）"]
     _route_ok = False
     if _dev and getattr(TUNNEL, "is_dual", False):
         try:
@@ -2881,6 +3003,17 @@ def reconcile_startup(cfg):
                 if hasattr(TUNNEL.router, "route_ok") else bool(TUNNEL.ensure_route())
         except Exception:
             _route_ok = False
+        # v5.59：进程/dev 都在只是路由被 setup 清成 blackhole 时，
+        # 路由是我们自己的表、直接修复再认领——此前据此清残影并
+        # TUNNEL.stop() 把存活隧道亲手停掉，重启不断网闭环断在这里。
+        if not _route_ok and _proc_ok:
+            try:
+                if TUNNEL.router.set_route(_dev) and TUNNEL.router.activate(_dev):
+                    _route_ok = bool(TUNNEL.router.route_ok(_dev))
+                    _diag.append("路由原为 blackhole，已修复")
+            except Exception:
+                pass
+        _diag.append("路由%s" % ("通" if _route_ok else "不通"))
     elif _dev:
         _route_ok = True  # 单隧道绑设备，无策略路由表
     _exit_ok = False
@@ -2900,7 +3033,16 @@ def reconcile_startup(cfg):
                 _exit_ok = False
         except Exception:
             _exit_ok = False
-    if _dev and _proc_ok and _route_ok and _exit_ok:
+    # v5.59：设备/进程/路由齐全但出口一时查不到结果（ip-api 抖动/
+    # 隧道刚恢复）时保留存活隧道交健康检查裁决，不清残影不停隧道；
+    # 出口查到了但 Oracle/错 IP/注册不符仍清（真认错才清）。
+    _exit_unknown_keep = bool(
+        _dev and _proc_ok and _route_ok and not _exit_ok
+        and not _reg
+        and not (_exit_info and _exit_info.get("status") == "success"))
+    if _exit_unknown_keep:
+        _diag.append("出口暂未确认，保留隧道待健康检查")
+    if _dev and _proc_ok and _route_ok and (_exit_ok or _exit_unknown_keep):
         # 恢复 active
         try:
             with TUNNEL.lock:
@@ -2930,8 +3072,8 @@ def reconcile_startup(cfg):
                 _st["dual"]["active_dev"] = _dev
             return True
         gc_common.update_state(_mut_ok)
-        add_event("启动对账：隧道 %s 设备/进程/路由/出口齐全，已恢复活动槽（%s）"
-                  % (_dev, cur["ip"]))
+        add_event("启动对账：隧道 %s 已认领恢复活动槽（%s；%s）"
+                  % (_dev, cur["ip"], "；".join(_diag)))
         return "restored"
     # 任一不齐：清残影
     try:
@@ -2969,8 +3111,8 @@ def reconcile_startup(cfg):
     gc_common.update_state(_mut_bad)
     try: register_marker_sync(get_state())  # v5.56 同步独立标记文件
     except Exception: pass
-    add_event("启动对账：残影 current（%s）设备/进程/路由/出口不齐，已清理，等待恢复"
-              % cur["ip"])
+    add_event("启动对账：残影 current（%s）未认领已清理，等待恢复（诊断：%s）"
+              % (cur["ip"], "；".join(_diag) or "无诊断"))
     return "cleared"
 
 
@@ -3988,10 +4130,25 @@ def _health_tick(cfg, ctx):
                     _chain2 = [_cc_sel2] + [c for c in _chain2 if c != _cc_sel2]
                 if (_chain2 and _cur2.get("cc") != _chain2[0] and _layer2.get("kind") != "primary"
                         and not _manual_picked_current(_st2, _cur2.get("ip"))):
-                    if time.time() - ctx.get("last_switchback_check", 0) >= 300:
+                    # v5.59：当前不在选定国且选定国已验证归零时，回切
+                    # 检查加密到 2 分钟、冷却 5 分钟，且不再要求新鲜
+                    # 徽标才试——刚过期徽标/档案 US 直接 only_cc 真试连
+                    # （connect_node 补货段先试选定国未验证），此前
+                    # _primary_ready 要新鲜徽标，归零时永远不回切，
+                    # JP 兜底能坐一整晚。
+                    _vs_sb = _st2.get("verify_status") or {}
+                    _now_sb = time.time()
+                    _sel_fresh_sb = any(
+                        isinstance(_r, dict) and _r.get("verified") is True
+                        and (_r.get("cc") or _chain2[0]).upper() == _chain2[0]
+                        and _now_sb - float(_r.get("vt") or 0) < FAV_VERIFY_TTL_SEC
+                        for _r in _vs_sb.values())
+                    _sb_gap = 300 if _sel_fresh_sb else 120
+                    _sb_cool = 600 if _sel_fresh_sb else 300
+                    if time.time() - ctx.get("last_switchback_check", 0) >= _sb_gap:
                         ctx["last_switchback_check"] = time.time()
-                        if time.time() - float(_st2.get("last_switchback", 0) or 0) >= 600:
-                            if _primary_ready(_chain2) is not None:
+                        if time.time() - float(_st2.get("last_switchback", 0) or 0) >= _sb_cool:
+                            if _primary_ready(_chain2) is not None or not _sel_fresh_sb:
                                 add_event("主国家 %s 已有可切换节点，自动切回主国家" % _chain2[0])
                                 _st3 = get_state()
                                 _st3["last_switchback"] = int(time.time())
