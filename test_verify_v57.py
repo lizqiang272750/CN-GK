@@ -1383,7 +1383,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.43" in _data53.get("ticker", "")
+                     and "v5.44" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -1440,7 +1440,7 @@ results.append(check("W55 verified node older than 10 min is re-verified; freshe
 
 # ---------------- W56: v5.20 — queue shows ALL verified nodes, scrollable ----------------
 # 6 个 US 已验证节点：API 队列返回全部 6 行（不再只截前 4 行），面板队列区
-# 里 6 个 IP 都在、冷备排到 5 号，列表带滚动（#q-rows max-height + overflow）。
+# 里 6 个 IP 都在、冷备排到 5 号（v5.44 起取消内层滚动，页面自然撑开）。
 _pool56 = [node("203.0.113.31", "US", "United States", rank=900),
            node("203.0.113.32", "US", "United States", rank=800),
            node("203.0.113.33", "US", "United States", rank=700),
@@ -1473,8 +1473,8 @@ results.append(check("W56 panel queue shows all 6 IPs incl. cold-standby 5",
                      and "冷备 5" in _q56
                      and _q56.count("✓ 已验证可切换") == 5,
                      _q56[:1500]))
-results.append(check("W56 queue list is scrollable",
-                     "#q-rows{max-height:320px;overflow-y:auto}" in _html56))
+results.append(check("W56 queue list has no inner scroll (v5.44 page scrolls)",
+                     "#q-rows{max-height:320px" not in _html56))
 
 # ---------------- W60: v5.22 — /mode POST syncs the chain head to the new country ----------------
 # 2026-12-02 实测教训：模式表单把国家切到 JP 只改了 cc 不动 chain，自动回切还按旧链首 US
@@ -3176,7 +3176,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.43" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.44" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3209,7 +3209,7 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "当前 1 + 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.43" in _html123,
+                     and _block123 is True and "v5.44" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3255,7 +3255,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.43" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.44" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3348,7 +3348,7 @@ results.append(check("W129 queue: current pinned, then duration order (good>no-h
                      and "上次连接 2小时0分" in (_rows129[1].get("conn_text") or "")
                      and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
                      and "已连接时长" in _html129 and "未实际连接过" in _html129
-                     and "v5.43" in _html129,
+                     and "v5.44" in _html129,
                      str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
 
 # ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
@@ -3430,6 +3430,42 @@ results.append(check("W132 auto-switch tries duration-best verified first despit
                      and (e.state.get("current") or {}).get("ip") == "203.0.113.23",
                      str((e.state.get("current"), e.events[-5:]))))
 
+
+# ---------------- W133: v5.44 — panel layout: folds, 3-line queue rows, static ticker, zh labels ----------------
+_now133 = time.time()
+_st133 = {"mode": "auto", "cc": "US", "chain": ["US"],
+          "current": dict(_cur("203.0.113.22", "US", "United States"),
+                          session_start_ts=_now133 - 3720,
+                          session_last_seen_ts=_now133),
+          "favorites": [], "fav_status": {},
+          "verify_status": {
+              "203.0.113.21": {"verified": True, "vt": _now133, "vms": 50, "mbps": 99,
+                               "vexit": "203.0.113.21"},
+              "203.0.113.22": {"verified": True, "vt": _now133, "vms": 60, "mbps": 50,
+                               "vexit": "203.0.113.22"}},
+          "conn_stats": {
+              "203.0.113.21": {"n": 2, "total_sec": 9000, "max_sec": 7200,
+                               "last_sec": 7200, "last_end_ts": _now133,
+                               "last_reason": "manual_switch"}},
+          "fail_count": 0, "events": [], "watch": [], "watch_interval": 900,
+          "watch_hits": [], "likes": []}
+_html133 = render_panel(_st133, pool=[US1, US2])
+_data133 = render_api(_st133, pool=[US1, US2])
+results.append(check("W133 layout: country+note folded, queue 3-line tags, static ticker, zh live, v5.44",
+                     "<details class='card fold'>" in _html133
+                     and "国家选择器" in _html133 and "ccchip" in _html133
+                     and "<details class=qnote>" in _html133
+                     and "队列说明（点开看）" in _html133
+                     and "class=qhead" in _html133 and "class=qsub" in _html133
+                     and "class=qmeta" in _html133 and "qtag dur" in _html133
+                     and "上次连接 2小时0分" in _html133
+                     and "animation:tick" not in _html133
+                     and _html133.count("冷备队列 2 个已验证可切换") == 1
+                     and "已连接 · 隧道已连接" in _html133
+                     and "TUNNEL ACTIVE" not in _html133 and ">LIVE<" not in _html133
+                     and "id=st-cause" in _html133 and "class=cause" in _html133
+                     and "v5.44" in _html133 and "v5.44" in _data133.get("ticker", ""),
+                     _html133[:800]))
 
 
 print()

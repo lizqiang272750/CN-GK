@@ -40,7 +40,7 @@ CSS = """*{box-sizing:border-box;margin:0;padding:0}
 :root{
   --bg:#02040a; --panel:#070b16; --panel2:#0a1122; --line:#16233d; --line2:#22335a;
   --cyan:#00e5ff; --cyan2:#00b8d4; --green:#00ffa3; --red:#ff3b5c; --amber:#ffb020; --violet:#a78bfa;
-  --txt:#d7e6ff; --mut:#54678c; --mut2:#8ba1c7;
+  --txt:#d7e6ff; --mut:#7d92b8; --mut2:#a9bedd;
 }
 body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono",ui-monospace,Menlo,Consolas,"PingFang SC","Microsoft YaHei",sans-serif;padding:0 0 40px;overflow-x:hidden;
   background-image:radial-gradient(900px 420px at 18% -8%,rgba(0,229,255,.12),transparent 60%),radial-gradient(700px 380px at 88% 0%,rgba(167,139,250,.10),transparent 60%),linear-gradient(rgba(0,229,255,.03) 1px,transparent 1px),linear-gradient(90deg,rgba(0,229,255,.03) 1px,transparent 1px);background-size:auto,auto,46px 46px,46px 46px}
@@ -55,7 +55,7 @@ body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono
 @keyframes breathe{0%,100%{box-shadow:0 0 24px rgba(0,229,255,.5),inset 0 0 12px rgba(0,229,255,.2)}50%{box-shadow:0 0 44px rgba(0,229,255,.85),inset 0 0 20px rgba(0,229,255,.35)}}
 .sysbar h1{font-size:22px;letter-spacing:5px;background:linear-gradient(90deg,#eef7ff 20%,var(--cyan) 40%,var(--violet) 55%,var(--green) 70%,#eef7ff 90%);background-size:220% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:shimmer 4s linear infinite}
 @keyframes shimmer{0%{background-position:220% 0}100%{background-position:-220% 0}}
-.sysbar .ver{color:var(--mut);font-size:11px;letter-spacing:2px;margin-top:2px}
+.sysbar .ver{color:var(--mut2);font-size:11px;letter-spacing:2px;margin-top:2px}
 .sys-right{margin-left:auto;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .sys-chip{border:1px solid var(--line2);background:var(--panel);border-radius:999px;padding:5px 12px;font-size:11px;letter-spacing:1px;color:var(--mut2)}
 .sys-chip b{color:var(--green)}
@@ -65,7 +65,7 @@ body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono
 .alert .spin{width:16px;height:16px;border:2px solid rgba(255,176,32,.35);border-top-color:var(--amber);border-radius:50%;animation:sp 1s linear infinite;flex:none}
 @keyframes sp{to{transform:rotate(360deg)}}
 .alert b{color:var(--amber)}
-.alert .mut{color:var(--mut);font-size:12px}
+.alert .mut{color:var(--mut2);font-size:12px}
 .alert.sw-ok{border-color:rgba(0,255,163,.55);background:linear-gradient(90deg,rgba(0,255,163,.16),rgba(0,255,163,.03));box-shadow:0 0 22px rgba(0,255,163,.12)}
 .alert.sw-ok b{color:var(--green)}
 .alert.sw-bad{border-color:rgba(255,59,92,.55);background:linear-gradient(90deg,rgba(255,59,92,.16),rgba(255,59,92,.03));box-shadow:0 0 22px rgba(255,59,92,.12)}
@@ -122,14 +122,15 @@ body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono
 @keyframes flow{0%,100%{width:62%}50%{width:74%}}
 @keyframes slide{0%{background-position:200% 0}100%{background-position:-200% 0}}
 /* metrics */
-.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:16px}
-.metric{background:rgba(0,229,255,.045);border:1px solid var(--line);border-radius:10px;padding:11px 13px;transition:box-shadow .3s}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:10px;margin-top:16px}
+.metric{background:rgba(0,229,255,.045);border:1px solid var(--line);border-radius:10px;padding:11px 13px;transition:box-shadow .3s;min-width:0}
 .metric:hover{box-shadow:0 0 16px rgba(0,229,255,.22);border-color:rgba(0,229,255,.4)}
-.metric span{display:block;color:var(--mut);font-size:11px;letter-spacing:1px;margin-bottom:4px}
-.metric b{font-size:17px;color:#eaf2ff;font-variant-numeric:tabular-nums}
+.metric span{display:block;color:var(--mut2);font-size:11px;letter-spacing:1px;margin-bottom:4px}
+.metric b{font-size:15px;line-height:1.45;color:#eaf2ff;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .metric b.c{color:var(--cyan)} .metric b.g{color:var(--green)}
 .disc{margin-top:12px;padding:10px 13px;border:1px solid var(--line);border-radius:10px;background:rgba(255,176,32,.05);color:#eaf2ff;font-size:13px;line-height:1.6}
 .disc b{color:var(--amber)}
+.disc.bad{border-color:rgba(255,59,92,.5);background:rgba(255,59,92,.07);color:#ffb3c0}
 /* actions */
 .actions{display:flex;gap:10px;margin-top:18px;flex-wrap:wrap}
 button{background:linear-gradient(135deg,#00b8d4,#00e5ff);color:#02141c;border:0;border-radius:10px;padding:9px 18px;cursor:pointer;font-size:13px;font-weight:700;letter-spacing:1px;box-shadow:0 0 18px rgba(0,229,255,.35)}
@@ -141,13 +142,18 @@ button.gray{background:transparent;color:var(--cyan);border:1px solid rgba(0,229
 button.favb{background:transparent;color:#ffcf3d;border:1px solid rgba(255,207,61,.55);box-shadow:0 0 12px rgba(255,207,61,.15)}
 button.sm{padding:6px 13px;font-size:12px;border-radius:8px}
 /* queue */
-.qrow{display:flex;align-items:center;gap:10px;padding:12px 4px;border-bottom:1px solid var(--line)}
+.qrow{padding:11px 10px;border-bottom:1px solid var(--line)}
 .qrow:last-child{border-bottom:0}
-#q-rows{max-height:320px;overflow-y:auto}
-.qrow.cur{background:rgba(0,229,255,.06);border-radius:10px;padding-left:10px;padding-right:10px}
-.qip{font-weight:700;font-size:14px;color:#eaf2ff;font-variant-numeric:tabular-nums}
-.qip small{display:block;color:var(--mut);font-size:11px;font-weight:400;margin-top:2px;letter-spacing:1px}
-.qstat{margin-left:auto;text-align:right;white-space:nowrap;flex-shrink:0}
+.qrow.cur{background:rgba(0,229,255,.06);border-radius:10px}
+.qhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.qhead .qbtns{margin-left:auto}
+.qip{font-weight:700;font-size:15px;color:#eaf2ff;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.qsub{color:var(--mut2);font-size:12px;margin-top:3px;overflow-wrap:anywhere}
+.qmeta{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px}
+.qtag{display:inline-block;border:1px solid var(--line2);background:rgba(0,229,255,.04);color:var(--mut2);border-radius:6px;padding:2px 8px;font-size:11.5px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.qtag.dur{border-color:rgba(0,255,163,.4);color:var(--green);background:rgba(0,255,163,.06)}
+.qtag.warn{border-color:rgba(255,176,32,.45);color:var(--amber);background:rgba(255,176,32,.06)}
+.qstat{margin-left:auto;text-align:right}
 .badge{display:inline-block;border-radius:999px;padding:3px 10px;font-size:11px;font-weight:700;letter-spacing:1px;white-space:nowrap;background:rgba(0,255,163,.1);color:var(--green);border:1px solid rgba(0,255,163,.35)}
 .badge.ok{background:rgba(0,255,163,.1);color:var(--green);border:1px solid rgba(0,255,163,.35);box-shadow:0 0 10px rgba(0,255,163,.18)}
 .badge.bad{background:rgba(255,59,92,.1);color:var(--red);border:1px solid rgba(255,59,92,.35)}
@@ -158,23 +164,23 @@ button.sm{padding:6px 13px;font-size:12px;border-radius:8px}
 .badge.main{background:var(--cyan);color:#02141c;box-shadow:0 0 12px rgba(0,229,255,.4)}
 .badge.dc{background:rgba(139,161,199,.08);color:var(--mut2);border:1px solid var(--line2)}
 .badge.now{background:var(--cyan);color:#02141c;box-shadow:0 0 12px rgba(0,229,255,.4)}
-.qbtns{display:flex;gap:6px;margin-top:6px;justify-content:flex-end}
+.qbtns{display:flex;gap:6px;justify-content:flex-end;flex:none}
 .pdot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:1px}
 /* stats */
-.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:10px}
 @media(max-width:640px){.stats{grid-template-columns:repeat(2,1fr)}.exitip{font-size:32px}}
-.stat{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:12px;padding:14px 16px}
-.stat b{display:block;font-size:26px;color:#fff;font-variant-numeric:tabular-nums;text-shadow:0 0 18px rgba(0,229,255,.35)}
+.stat{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:12px;padding:9px 14px}
+.stat b{display:block;font-size:20px;line-height:1.25;color:#fff;font-variant-numeric:tabular-nums;text-shadow:0 0 18px rgba(0,229,255,.35)}
 .stat b.g{color:var(--green)} .stat b.c{color:var(--cyan)}
-.stat span{color:var(--mut);font-size:11px;letter-spacing:2px}
-.note{color:var(--mut);font-size:12px;line-height:1.7;margin-top:12px}
-.mut{color:var(--mut);font-size:12px}
+.stat span{color:var(--mut2);font-size:11px;letter-spacing:2px}
+.note{color:var(--mut2);font-size:12.5px;line-height:1.75;margin-top:12px;overflow-wrap:anywhere}
+.cause{color:var(--mut2);font-size:13px;line-height:1.8;margin:2px 0 12px;overflow-wrap:anywhere}
+.mut{color:var(--mut2);font-size:12px}
 /* ticker */
-.ticker{border:1px solid var(--line);border-radius:10px;overflow:hidden;background:rgba(0,229,255,.03);padding:9px 0;margin-bottom:16px}
-.ticker .track{display:inline-block;white-space:nowrap;font-size:12px;letter-spacing:1px;color:var(--mut2);animation:tick 26s linear infinite;padding-left:100%}
+.ticker{border:1px solid var(--line);border-radius:10px;background:rgba(0,229,255,.03);padding:8px 14px;margin-bottom:14px}
+.ticker .track{font-size:12.5px;line-height:1.7;letter-spacing:.5px;color:var(--mut2);overflow-wrap:anywhere}
 .ticker .track b{color:var(--cyan)}
-@keyframes tick{0%{transform:translateX(0)}100%{transform:translateX(-100%)}}
-.foot{text-align:center;color:var(--mut);font-size:11px;letter-spacing:4px;margin-top:22px}
+.foot{text-align:center;color:var(--mut2);font-size:11px;letter-spacing:4px;margin-top:22px}
 .foot span{color:var(--cyan)}
 /* ===== functional cards below the fold (control / watch / table / log) ===== */
 .card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:14px;padding:22px;margin:0 0 16px}
@@ -196,6 +202,17 @@ pre{background:#050a14;border:1px solid var(--line);color:var(--mut2);border-rad
 .hit{padding:5px 0;border-bottom:1px dashed var(--line);font-size:12.5px}
 .hit:last-child{border-bottom:0}
 a{color:var(--cyan)}
+/* ===== fold (country picker / queue note) ===== */
+details.fold>summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+details.fold>summary::-webkit-details-marker{display:none}
+details.fold>summary::before{content:"▸";color:var(--cyan);font-size:13px}
+details.fold[open]>summary::before{content:"▾"}
+.fold-title{font-size:12px;letter-spacing:4px;color:var(--mut2);font-weight:700}
+details.fold>summary .tag{margin-left:auto;letter-spacing:1px;color:var(--cyan);font-size:11px}
+details.fold .fold-body{margin-top:14px}
+details.qnote{margin-top:12px}
+details.qnote>summary{cursor:pointer;color:var(--cyan);font-size:12.5px;letter-spacing:1px}
+@media(max-width:640px){.wrap{padding:0 10px}.card{padding:16px}.ring .inner{padding:16px}.metrics{grid-template-columns:repeat(auto-fit,minmax(128px,1fr))}.exitip{overflow-wrap:anywhere}}
 /* ===== account menu ===== */
 .usermenu{position:relative;flex:none}
 .avatar{width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,#00b8d4,#00e5ff);color:#02141c;font-weight:700;font-size:15px;border:0;cursor:pointer;padding:0;box-shadow:0 0 16px rgba(0,229,255,.4)}
@@ -264,21 +281,21 @@ document.querySelectorAll("[data-count]").forEach(function(el){
   function qrow(r){
     var sub=(r.liked?"♥ ":"")+r.role+" · "+esc(r.cc)+" · "+esc(r.isp);
     var dot=r.verifying?"<span class=pdot style='background:#ffb020'></span>":"<span class=pdot style='background:#00ffa3'></span>";
-    var live,bts;
+    var live,bts,meta="";
     var swf="<form method=post action='"+BASE+"/switch'><input type=hidden name=ip value='"+esc(r.ip)+"'><button class=sm>切换</button></form>";
-    if(r.is_cur){live="<span class='badge main'>主节点</span>";if(r.blacklisted)live+=" <span class='badge bad'>已拉黑</span>";else if(r.ipqc)live+=" <span class=mut>"+esc(r.ipqc)+"</span>";bts="<span class='badge idle'>当前连接</span>";}
+    if(r.is_cur){live="<span class='badge main'>主节点</span>";if(r.blacklisted)live+=" <span class='badge bad'>已拉黑</span>";else if(r.ipqc)meta+="<span class=qtag>"+esc(r.ipqc)+"</span>";bts="<span class='badge idle'>当前连接</span>";}
     else if(r.verifying){live="<span class='badge verifying'>验证中…</span>";bts=swf;}
     else{
       live="<span class='badge verified'>✓ 已验证可切换</span>";
-      if(r.probe_ms!=null)live+=" <span class=mut>轮探 "+r.probe_ms+" ms</span>";
-      if(r.vms!=null)live+=" <span class=mut>验证 "+r.vms+" ms</span>";
-      if(r.mbps!=null)live+=" <span class=mut>速度 "+r.mbps+" Mbps</span>";
-      if(r.stability!=null)live+=" <span class=mut>稳定 "+Math.round(r.stability*100)+"%</span>";
-      if(r.ipqc)live+=" <span class=mut>"+esc(r.ipqc)+"</span>";
+      if(r.probe_ms!=null)meta+="<span class=qtag>轮探 "+r.probe_ms+" ms</span>";
+      if(r.vms!=null)meta+="<span class=qtag>验证 "+r.vms+" ms</span>";
+      if(r.mbps!=null)meta+="<span class=qtag>速度 "+r.mbps+" Mbps</span>";
+      if(r.stability!=null)meta+="<span class=qtag>稳定 "+Math.round(r.stability*100)+"%</span>";
+      if(r.ipqc)meta+="<span class=qtag>"+esc(r.ipqc)+"</span>";
       bts=swf;
     }
-    if(r.conn_text)live+=" <span class=mut>"+esc(r.conn_text)+"</span>";
-    return "<div class='qrow"+(r.is_cur?" cur":"")+"'><div><div class=qip>"+esc(r.ip)+"<small>"+sub+"</small></div></div><div class=qstat>"+dot+live+"<div class=qbtns>"+bts+"</div></div></div>";
+    if(r.conn_text)meta+="<span class='qtag dur'>"+esc(r.conn_text)+"</span>";
+    return "<div class='qrow"+(r.is_cur?" cur":"")+"'><div class=qhead>"+dot+"<span class=qip>"+esc(r.ip)+"</span>"+live+"<span class=qbtns>"+bts+"</span></div><div class=qsub>"+sub+"</div>"+(meta?"<div class=qmeta>"+meta+"</div>":"")+"</div>";
   }
   function update(d){
     if(!d||d.error)return;
@@ -314,7 +331,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
       setText("q-sum",d.queue.sum);
       setText("q-tag","已验证驱动 · "+d.queue.label);
       var qr=document.getElementById("q-rows");
-      if(qr){var _st=qr.scrollTop;qr.innerHTML=d.queue.rows.map(qrow).join("");qr.scrollTop=_st;}
+      if(qr){qr.innerHTML=d.queue.rows.map(qrow).join("");}
     }
     if(d.stats){
       var s=d.stats;
@@ -325,7 +342,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
       setText("st-cause","池子验证：已验证 "+s.cause[0]+" · 节点无响应 "+s.cause[1]+" · 出口不通 "+s.cause[2]+" · 连接被拒/认证 "+s.cause[3]+" · 本机问题 "+s.cause[4]+" · ipqc 不合格 "+(s.cause[6]||0)+" · 待验证 "+s.cause[5]+(s.harvest?" · "+s.harvest:"")+(s.archive?" · "+s.archive:""));
     }
     var tk=document.getElementById("ticker-track");
-    if(tk&&d.ticker)tk.innerHTML=d.ticker+" &nbsp;·&nbsp; "+d.ticker;
+    if(tk&&d.ticker)tk.innerHTML=d.ticker;
     var ev=document.getElementById("ev-log");
     if(ev&&d.events)ev.textContent=d.events.join(String.fromCharCode(10));
     var sw=document.getElementById("sw-wrap");
@@ -385,7 +402,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
     // v5.36：健康检查失败时立刻显示连接异常，不顶着过期“已连接”。
     if(d.health){
       var _failing=d.health.status==="failing";
-      setText("m-live",_failing?"连接异常 · 健康检查失败，正在切换":"已连接 · TUNNEL ACTIVE");
+      setText("m-live",_failing?"连接异常 · 健康检查失败，正在切换":"已连接 · 隧道已连接");
       setText("m-livechip",_failing?"连接异常":"已连接");
     }
     if(d.vmap){
@@ -749,7 +766,7 @@ def _api_state():
             esc(("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"))
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.43</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.44</b>" % (
         esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -1044,7 +1061,7 @@ class Panel(BaseHTTPRequestHandler):
                     or register_mode_failed(st)
                     or bool((st.get("conn_failed") or {}).get("t")))
         _sys_txt = "异常" if _sys_bad else "在线"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.43</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.44</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1114,8 +1131,8 @@ class Panel(BaseHTTPRequestHandler):
             speed_s = ("%s Mbps" % ex.get("speed_mbps")) if ex.get("speed_mbps") is not None else "—"
             web_s = ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"
             status = """<div class='hud ring'><div class=inner><span class=c3></span><span class=c4></span>
-            <h2>当前出口节点 <span class=tag>LIVE</span></h2>
-            <div class=live-row><div class=dot></div><div class=live-txt id=m-live>已连接 · TUNNEL ACTIVE</div><div class=radar></div></div>
+            <h2>当前出口节点 <span class=tag>实时</span></h2>
+            <div class=live-row><div class=dot></div><div class=live-txt id=m-live>已连接 · 隧道已连接</div><div class=radar></div></div>
             <div class=exitip id=m-exitip>%s</div>
             <div class=chips><span class='chip green' id=m-livechip>已连接</span>%s<span class=chip>%s %s</span><span class=chip>%s</span></div>
             <div class=metrics><div class=metric><span>连接自</span><b id=m-since>%s</b></div><div class=metric><span>已连接时长</span><b class=g id=m-conn>%s</b></div><div class=metric><span>后台最近验证</span><b id=m-verified>%s</b></div><div class=metric><span>实测速度</span><b class=c id=m-speed>%s</b></div><div class=metric><span>网页延时</span><b class=c id=m-web>%s</b></div><div class=metric><span>当前隧道</span><b class=g id=m-tun>%s</b></div><div class=metric><span>备用隧道</span><b id=m-standby>%s</b></div></div>
@@ -1147,9 +1164,9 @@ class Panel(BaseHTTPRequestHandler):
                           and (not _cc_cfg or (n.get("cc") or "").upper() == _cc_cfg))
                 _warn_txt = ("无可用住宅节点，当前为 E2 直连（机房 IP）" if _vn == 0
                              else "当前为 E2 直连（机房 IP），住宅节点未生效")
-                _exitwarn_html = "<div class=disc id=m-exitwarn>⚠ %s</div>" % esc(_warn_txt)
+                _exitwarn_html = "<div class='disc bad' id=m-exitwarn>⚠ %s</div>" % esc(_warn_txt)
             else:
-                _exitwarn_html = "<div class=disc id=m-exitwarn style='display:none'></div>"
+                _exitwarn_html = "<div class='disc bad' id=m-exitwarn style='display:none'></div>"
             # v5.34：出站与入站分开显示——稳定率行 + 入站状态行（与 _api_state 同口径）。
             _stab = st.get("exit_stability") or {}
             if _stab.get("samples"):
@@ -1172,7 +1189,7 @@ class Panel(BaseHTTPRequestHandler):
             status = status.replace("<div class=actions>", _disc_html + _exitwarn_html + _fb_html + _stab_html + _inb_html + "<div class=actions>", 1)
             # v5.36：健康检查失败时面板立刻显示异常，不顶着过期“已连接”。
             if (st.get("health") or {}).get("status") == "failing" or int(st.get("fail_count", 0) or 0) > 0:
-                status = status.replace("已连接 · TUNNEL ACTIVE", "连接异常 · 健康检查失败，正在切换", 1)
+                status = status.replace("已连接 · 隧道已连接", "连接异常 · 健康检查失败，正在切换", 1)
                 status = status.replace("id=m-livechip>已连接<", "id=m-livechip>连接异常<", 1)
         else:
             # v5.34：区分“从未连接”与“连接已失效”（健康检查全部候选失败后清掉 current 时记的）。
@@ -1182,12 +1199,12 @@ class Panel(BaseHTTPRequestHandler):
                 _exit_txt = "连接已失效 · %s · %s" % (_cf.get("reason", "已失效"), _cf.get("t", ""))
                 _chip_txt = "连接已失效"
             else:
-                _live_txt = "未连接 · NO TUNNEL"
+                _live_txt = "未连接 · 隧道未建立"
                 _exit_txt = "未连接"
                 _chip_txt = "出口未建立"
             _inb_line = "<div class=note id=m-inbound>%s</div>" % esc(_inbound_text(st.get("inbound") or {}))
             status = """<div class='hud ring'><div class=inner><span class=c3></span><span class=c4></span>
-            <h2>当前出口节点 <span class=tag>OFFLINE</span></h2>
+            <h2>当前出口节点 <span class=tag>未连接</span></h2>
             <div class=live-row><div class='dot off'></div><div class='live-txt off'>%s</div><div class=radar></div></div>
             <div class=exitip>%s</div>
             <div class=chips><span class=chip>%s</span></div>
@@ -1253,7 +1270,7 @@ class Panel(BaseHTTPRequestHandler):
             _cause_txt += " · " + archive_summary_text()
         except Exception:
             pass
-        stats += "<div class=note style='margin-top:8px' id=st-cause>%s</div>" % _cause_txt
+        stats += "<div class=cause id=st-cause>%s</div>" % _cause_txt
         # 底部滚动横幅：纯服务端渲染的文本 + CSS 横向滚动，不向服务器发请求。
         if cur:
             _ex = cur.get("exit") or {}
@@ -1261,9 +1278,9 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.43</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.44</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
-        ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
+        ticker = "<div class=ticker><div class=track id=ticker-track>%s</div></div>" % _tick
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
                         for v, label in [("manual", "手动（不自动切换）"), ("auto", "智能自动"), ("fixed-country", "固定国家"), ("fixed-ip", "固定 IP")])
         ctrl = """<div class=card><h2>控制</h2>
@@ -1276,14 +1293,15 @@ class Panel(BaseHTTPRequestHandler):
         # v5.42：拉黑名单卡（IP + 时间，可解除）。
         _bl_rows = []
         for _e in blacklist_entries():
-            _bl_rows.append("<div class=qrow><div><div class=qip>%s<small>节点 %s · %s · 拉黑于 %s</small></div></div>"
-                            "<div class=qstat><span class='badge bad'>已拉黑</span><div class=qbtns>"
+            _bl_rows.append("<div class=qrow><div class=qhead><span class=qip>%s</span><span class='badge bad'>已拉黑</span><span class=qbtns>"
                             "<form method=post action='%s/blacklist/remove'>"
                             "<input type=hidden name=exit_ip value='%s'><input type=hidden name=node_ip value='%s'>"
-                            "<button class=sm>解除</button></form></div></div></div>" % (
-                                esc(_e.get("exit_ip") or "—"), esc(_e.get("node_ip") or "—"),
-                                esc(_e.get("cc") or ""), esc(time.strftime("%Y-%m-%d %H:%M", time.localtime(_e.get("ts") or 0))),
-                                base, esc(_e.get("exit_ip") or ""), esc(_e.get("node_ip") or "")))
+                            "<button class=sm>解除</button></form></span></div>"
+                            "<div class=qsub>节点 %s · %s · 拉黑于 %s</div></div>" % (
+                                esc(_e.get("exit_ip") or "—"), base,
+                                esc(_e.get("exit_ip") or ""), esc(_e.get("node_ip") or ""),
+                                esc(_e.get("node_ip") or "—"), esc(_e.get("cc") or ""),
+                                esc(time.strftime("%Y-%m-%d %H:%M", time.localtime(_e.get("ts") or 0)))))
         blacklist_card = ("<div class=card><h2>拉黑出口 <span class=tag>%d 条</span></h2>%s"
                           "<div class=note>拉黑的出口/节点不再给已验证徽标、不进冷备队列、自动切换与预热不选、注册模式不能钉、档案不复活。误拉黑点解除即可恢复。</div></div>"
                           % (len(_bl_rows), "".join(_bl_rows) or "<div class=mut>暂无拉黑记录。在当前出口卡片点「拉黑当前出口」添加。</div>"))
@@ -1331,13 +1349,14 @@ class Panel(BaseHTTPRequestHandler):
                     sub = "♥ " + sub
                 # 队列里的节点都已验证（只认真实隧道验证）。正在重验的标“验证中…”。
                 _sw = "<form method=post action='%s/switch'><input type=hidden name=ip value='%s'><button class=sm>切换</button></form>" % (base, esc(ip))
+                meta = ""
                 if is_cur:
                     live = "<span class='badge main'>主节点</span>"
                     _iqt_cur = _ipqc_text(_vrec(ip))
                     if is_blacklisted(ip, _vrec(ip).get("vexit")):
                         live += " <span class='badge bad'>已拉黑</span>"
                     elif _iqt_cur:
-                        live += " <span class=mut>%s</span>" % esc(_iqt_cur)
+                        meta += "<span class=qtag>%s</span>" % esc(_iqt_cur)
                     btns = "<span class='badge idle'>当前连接</span>"
                     dot_html = "<span class=pdot style='background:#00ffa3'></span>"
                 elif _verifying_ip and ip == _verifying_ip:
@@ -1348,23 +1367,23 @@ class Panel(BaseHTTPRequestHandler):
                     live = "<span class='badge verified'>✓ 已验证可切换</span>"
                     _pe = prb_q.get(ip)
                     if _pe and _pe.get("ok") is True:
-                        live += " <span class=mut>轮探 %s ms</span>" % _pe.get("ms")
+                        meta += "<span class=qtag>轮探 %s ms</span>" % _pe.get("ms")
                     _vm2 = _vrec(ip).get("vms")
                     if isinstance(_vm2, (int, float)):
-                        live += " <span class=mut>验证 %s ms</span>" % int(_vm2)
+                        meta += "<span class=qtag>验证 %s ms</span>" % int(_vm2)
                     _mb2 = _vrec(ip).get("mbps")
                     if isinstance(_mb2, (int, float)):
-                        live += " <span class=mut>速度 %s Mbps</span>" % _mb2
+                        meta += "<span class=qtag>速度 %s Mbps</span>" % _mb2
                     if _pe and isinstance(_pe.get("up"), (int, float)):
-                        live += " <span class=mut>稳定 %s%%</span>" % int(round(_pe.get("up") * 100))
+                        meta += "<span class=qtag>稳定 %s%%</span>" % int(round(_pe.get("up") * 100))
                     _iqt = _ipqc_text(_vrec(ip))
                     if _iqt:
-                        live += " <span class=mut>%s</span>" % esc(_iqt)
+                        meta += "<span class=qtag>%s</span>" % esc(_iqt)
                     btns = _sw
                     dot_html = "<span class=pdot style='background:#00ffa3'></span>"
-                live += " <span class=mut>%s</span>" % esc(_conn_row_text(st, ip, cur))
-                qrows.append("<div class='qrow%s'><div><div class=qip>%s<small>%s</small></div></div><div class=qstat>%s%s<div class=qbtns>%s</div></div></div>" % (
-                    " cur" if is_cur else "", esc(ip), sub, dot_html, live, btns))
+                meta += "<span class='qtag dur'>%s</span>" % esc(_conn_row_text(st, ip, cur))
+                qrows.append("<div class='qrow%s'><div class=qhead>%s<span class=qip>%s</span>%s<span class=qbtns>%s</span></div><div class=qsub>%s</div><div class=qmeta>%s</div></div>" % (
+                    " cur" if is_cur else "", dot_html, esc(ip), live, btns, sub, meta))
             if _verified_n:
                 qsum = "已验证 %d 个 · 当前 %d + 冷备 %d（点切换基本秒连）" % (
                     _verified_n, 1 if cur else 0, max(0, len(queue_nodes) - (1 if cur else 0)))
@@ -1375,7 +1394,7 @@ class Panel(BaseHTTPRequestHandler):
             <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
             <div class=mut style='margin-bottom:10px' id=q-sum>%s</div>
             <div id=q-rows>%s</div>
-            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其次按实际连接时长排——上次/平均/最长一次连多久的稳健组合，没实际连过的给中性分排中间、不会被永久压底；再按速度从高到低、验证延时从低到高；每行“上次连接/最长/累计/次数”是这个节点真正当过当前节点的实测时长，只验证没用过的标“未实际连接过”；速度是验证通过后在隧道上下载测出来的，10 分钟复验时刷新；稳定是轮探历史通的比例，越高越不容易掉线）；切国家后队列立刻清空、只显示新国家，验出一个进一个。智能自动 / 固定国家模式下，主节点断开时先按此队列顺延，队列为空或都不可用时回落他国已验证节点、再回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。选定国节点还要过 ipqc 第二关（住宅家宽+原生 IP+纯净度≥90+国家一致）才给徽标，卡片上标纯净度分；ipqc 网站不可用时降级标“ipqc 未核验”，徽标照常。</div></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
+            <details class=qnote><summary>队列说明（点开看）</summary><div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其次按实际连接时长排——上次/平均/最长一次连多久的稳健组合，没实际连过的给中性分排中间、不会被永久压底；再按速度从高到低、验证延时从低到高；每行“上次连接/最长/累计/次数”是这个节点真正当过当前节点的实测时长，只验证没用过的标“未实际连接过”；速度是验证通过后在隧道上下载测出来的，10 分钟复验时刷新；稳定是轮探历史通的比例，越高越不容易掉线）；切国家后队列立刻清空、只显示新国家，验出一个进一个。智能自动 / 固定国家模式下，主节点断开时先按此队列顺延，队列为空或都不可用时回落他国已验证节点、再回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。选定国节点还要过 ipqc 第二关（住宅家宽+原生 IP+纯净度≥90+国家一致）才给徽标，卡片上标纯净度分；ipqc 网站不可用时降级标“ipqc 未核验”，徽标照常。</div></details></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
         else:
             _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
@@ -1542,13 +1561,13 @@ class Panel(BaseHTTPRequestHandler):
                 base, esc(_c), _sel, esc(_c), _e["total"], _e["verified"],
                 flag(_c), esc(_c), _e["verified"], _e["total"]))
         _sel_cc = _cc_cfg or ""
-        country_card = """<div class=card><h2>国家选择器 <span class=tag>只验选定国家</span></h2>
-        <div class=mut>点选国家即切换主国家：验证、冷备队列、自动切换都只认它。选定国没有可用节点时，自动回落验证有可用节点的国家（可用节点多、质量好的优先），队列也一样回落。</div>
+        country_card = """<details class='card fold'><summary><span class=fold-title>国家选择器</span><span class=tag>只验选定国家 · 当前 %s · 点开切换</span></summary>
+        <div class=fold-body><div class=mut>点选国家即切换主国家：验证、冷备队列、自动切换都只认它。选定国没有可用节点时，自动回落验证有可用节点的国家（可用节点多、质量好的优先），队列也一样回落。</div>
         <div class=ccgrid>%s</div>
-        <div class=frow><a href='%s/?cc=%s&meas=0'>全部节点</a> · <a href='%s/?cc=%s&ver=1&meas=0'>可切换</a></div></div>""" % (
-            "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
+        <div class=frow><a href='%s/?cc=%s&meas=0'>全部节点</a> · <a href='%s/?cc=%s&ver=1&meas=0'>可切换</a></div></div></details>""" % (
+            esc(_sel_cc or "未选"), "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
-        foot = "<div class=foot>CN-GK <span>//</span> RESIDENTIAL EXIT CORE <span>//</span> 黑科技面板 v3</div>"
+        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.44</div>"
         self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
 
     def do_POST(self):
