@@ -29,10 +29,19 @@ def probe_node(n, timeout=3.0):
     if n.get("tls"): return (None, None, "tls")
     pkt = bytes([0x38]) + os.urandom(8) + b"\x00" + b"\x00\x00\x00\x00"
     t0 = time.time()
+    # v5.60：单包 UDP 丢包即判 False 会误杀供给（补货期 39 个 US
+    # 只有 4 个轮探通）。总超时不变，拆两包：半程没回再发一包。
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(timeout)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.sendto(pkt, addr)
-        data, _ = s.recvfrom(64); s.close()
+        s.settimeout(max(0.3, timeout / 2.0))
+        try:
+            data, _ = s.recvfrom(64)
+        except Exception:
+            s.sendto(pkt, addr)
+            s.settimeout(max(0.3, timeout - (time.time() - t0)))
+            data, _ = s.recvfrom(64)
+        s.close()
         if data: return (True, round((time.time() - t0) * 1000), "udp")
         return (False, None, "udp-empty")
     except Exception as ex: return (False, None, "udp:%s" % type(ex).__name__)
@@ -540,6 +549,7 @@ def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None, ipqc=None, gra
     if verified and is_blacklisted(ip, exit_ip):
         verified = False; why = "blacklisted"
     # H11：prev 读取与写回同一事务，不覆盖并发面板/current。
+    _grace_kept = [False]
     def _apply(st):
         nonlocal verified, why
         vs = st.get("verify_status", {})
@@ -599,9 +609,14 @@ def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None, ipqc=None, gra
               and float(v.get("vt", 0) or 0) >= _cut}
         st["verify_status"] = vs
         _note_local_result(st, verified, why, _now0)  # H8 全局本机退避
-        pass  # 事务写回由 update_state 做
-        return bool(_grace)
-    return gc_common.update_state(_apply)
+        _grace_kept[0] = bool(_grace)
+        # v5.60 关键修复：update_state 约定 mutator 返回 False=放弃写入。
+        # 此前 return bool(_grace)，非宽限（绝大多数）返回 False，
+        # 徽标/失败记录全部被事务丢弃——健康续徽标、验证成功、
+        # 档案复活徽标自 v5.55 起从未落盘，补货 9 小时补不出已验证。
+        return True
+    gc_common.update_state(_apply)
+    return _grace_kept[0]
 
 
 def _fav_verify_write(ip, verified, ms, exit_ip, why=None, ipqc=None, node_cc=None, selected_cc=None):
@@ -612,6 +627,7 @@ def _fav_verify_write(ip, verified, ms, exit_ip, why=None, ipqc=None, node_cc=No
     if verified and is_blacklisted(ip, exit_ip):
         verified = False; why = "blacklisted"
     # H11：prev 读取与写回同一事务，不覆盖并发面板/current。
+    _grace_kept = [False]
     def _apply(st):
         nonlocal verified, why
         fs = st.get("fav_status", {})
@@ -668,9 +684,10 @@ def _fav_verify_write(ip, verified, ms, exit_ip, why=None, ipqc=None, node_cc=No
                   "ipqc_unknown_streak": ent.get("ipqc_unknown_streak")}
         st["verify_status"] = vs
         _note_local_result(st, verified, why)  # H8 全局本机退避
-        pass  # 事务写回由 update_state 做
-        return bool(_grace)
-    return gc_common.update_state(_apply)
+        _grace_kept[0] = bool(_grace)
+        return True  # v5.60：同 _verify_write，False 会被事务当放弃写入
+    gc_common.update_state(_apply)
+    return _grace_kept[0]
 
 
 def _speed_due(prev, now=None):
@@ -1617,6 +1634,21 @@ def verify_round(cfg=None, limit=None):
         _rest = [_n for _n in sorted_cands if _n["ip"] not in _picked_ips]
         return _old_picked + _new_picked + _fill + _rest
     cands = _quota_order(cands, limit)
+    # v5.60 补货探索配额：轮探 False 的选定国节点此前被硬门永久
+    # 挡住（39 个 US 只有 4 个轮探通，其余永远没机会建隧道）。
+    # 补货期每轮给最多 2 个轮探不通但不在冷却/未拉黑/非当前的
+    # 选定国节点真试连机会（按历史>新见>稳定>评分排），排在
+    # 轮探通候选之后；试连失败照常记账冷却，不反复撞。
+    if _emerg and cc_cfg and not _fallback_cc:
+        _cand_ips = {n["ip"] for n in cands}
+        _explore = [n for n in nodes
+                    if n["ip"] != cur_ip and n["ip"] not in _cand_ips
+                    and _in_cc(n) and not _cand_ok(n)
+                    and _stale(n["ip"], _ttl_for(n), True)
+                    and not is_blacklisted(n["ip"], _last_entry(n["ip"]).get("vexit"))]
+        _explore.sort(key=lambda n: (_hist_tier(n), -_stability(n["ip"]),
+                                     -float(n.get("rank", 0) or 0)))
+        cands = cands + _explore[:2]
     targets = [(n["ip"], n) for n in cands]
     if not targets:
         print("[verify] 本轮跳过：无过期候选（轮探通过 %d 个）" % len(probe_ok), flush=True)
@@ -1636,15 +1668,16 @@ def verify_round(cfg=None, limit=None):
     # 正常期档案到期时主验证留 2 个名额给档案（预算保留，不被吃光）；
     # 档案没到期/没候选时主验证用满 8 个，不浪费。
     _arc_first = bool(_emerg or st.get("source_down"))
-    # v5.58：补货期档案保留名额 2→4（主验证候选常因轮探不通
-    # 为空，档案是唯一补货来源；总上限仍 8、串行不变）。
-    _arc_reserve = 3 if st.get("source_down") else (4 if _emerg else 2)
+    # v5.60：补货期档案复活率实测 0.63%（637 次复活 4 个）却
+    # 先行占 4/8 名额+75 秒预算，主验证被侵蚀。有主候选时档案
+    # 降为 2 个/轮；主候选为空时档案独占（上方 targets 空路径）。
+    _arc_reserve = 3 if st.get("source_down") else 2
     _arc_probed = 0
     _main_limit = limit
     if _arc_first:
         try:
             _arc_probed, _ = _archive_probe_step(
-                cfg, budget_sec=75, max_probed=min(_arc_reserve, limit))
+                cfg, budget_sec=50, max_probed=min(_arc_reserve, limit))
         except Exception:
             _arc_probed = 0
         _main_limit = max(0, limit - _arc_probed)

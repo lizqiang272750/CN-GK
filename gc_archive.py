@@ -473,7 +473,15 @@ def archive_prune(data, now, sel_cc=None, sel_since=None):
                 last_probe = float(e.get("last_probe") or 0)
             except Exception:
                 last_probe = 0.0
-            _fails_dead = fails >= ARCHIVE_MAX_FAILS and last_probe > sel_since
+            # v5.60：补货期不自我消耗稀缺选定国档案——连败修剪
+            # 门槛 6→12（昨晚档案 US 58→51，637 次重测攒连败删存量）。
+            _max_fails = ARCHIVE_MAX_FAILS
+            try:
+                if gc_common.emergency_live_from_disk(now=now):
+                    _max_fails = ARCHIVE_MAX_FAILS * 2
+            except Exception:
+                pass
+            _fails_dead = fails >= _max_fails and last_probe > sel_since
             _age_dead = now > max(last_alive + ARCHIVE_DEAD_TTL_SEC,
                                   _age_deadline_floor)
             if _fails_dead or _age_dead:

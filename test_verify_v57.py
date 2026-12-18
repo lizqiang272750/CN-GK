@@ -463,7 +463,7 @@ e.tun.exit_ok_ips = {"198.51.100.10", "203.0.113.21", "203.0.113.22", "138.64.20
 gc.verify_round({})
 starts = [ev for ev in e.tun.log if ev[0] == "start_idle"]
 results.append(check("W4 same-country liked verified first, then rank desc, other country last",
-                     [ev[2] for ev in starts] == ["198.51.100.10", "203.0.113.21", "203.0.113.22"],
+                     [ev[2] for ev in starts] == ["198.51.100.10", "203.0.113.21", "203.0.113.22", "203.0.113.23"],  # v5.60 补货探索配额末尾试轮探不通 US3
                      str(starts)))
 results.append(check("W4 verify_round writes only verify_status (not fav_status)",
                      e.state["verify_status"]["198.51.100.10"].get("verified") is True
@@ -1205,7 +1205,7 @@ e.tun.exit_ok_ips = {"203.0.113.21", "203.0.113.23"}
 gc.verify_round({})
 starts = [ev for ev in e.tun.log if ev[0] == "start_idle"]
 results.append(check("W42 liked same-country verified before higher-rank unliked same-country",
-                     [ev[2] for ev in starts] == ["203.0.113.23", "203.0.113.21"],
+                     [ev[2] for ev in starts][:2] == ["203.0.113.23", "203.0.113.21"],  # v5.60 其后为探索配额
                      str(starts)))
 
 # ---------------- W43: v5.12 — liked other-country node does NOT jump ahead of same-country nodes ----------------
@@ -1220,7 +1220,8 @@ e.tun.exit_ok_ips = {"138.64.209.183", "203.0.113.21"}
 gc.verify_round({})
 starts = [ev for ev in e.tun.log if ev[0] == "start_idle"]
 results.append(check("W43 liked other-country is not verified when the selected country has candidates",
-                     [ev[2] for ev in starts] == ["203.0.113.21"],
+                     [ev[2] for ev in starts][0] == "203.0.113.21"
+                     and "138.64.209.183" not in [ev[2] for ev in starts],  # v5.60 探索只试选定国
                      str(starts)))
 
 # ---------------- W44: v5.12 — country TTL: configured-country 30 min, other-country 2 h ----------------
@@ -1410,7 +1411,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.59" in _data53.get("ticker", "")
+                     and "v5.60" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -3219,7 +3220,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.59" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.60" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3252,7 +3253,7 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "已验证 1 个 · 当前未验证（ipqc 不合格，不计入已验证）+ 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.59" in _html123,
+                     and _block123 is True and "v5.60" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3298,7 +3299,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.59" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.60" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3391,7 +3392,7 @@ results.append(check("W129 queue: current pinned, then speed order before durati
                      and "上次连接 2小时0分" in (_rows129[2].get("conn_text") or "")
                      and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
                      and "已连接时长" in _html129 and "未实际连接过" in _html129
-                     and "v5.59" in _html129,
+                     and "v5.60" in _html129,
                      str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
 
 # ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
@@ -3508,7 +3509,7 @@ results.append(check("W133 layout: country+note folded, queue 3-line tags, stati
                      and "已连接 · 隧道已连接" in _html133
                      and "TUNNEL ACTIVE" not in _html133 and ">LIVE<" not in _html133
                      and "id=st-cause" in _html133 and "class=cause" in _html133
-                     and "v5.59" in _html133 and "v5.59" in _data133.get("ticker", ""),
+                     and "v5.60" in _html133 and "v5.60" in _data133.get("ticker", ""),
                      _html133[:800]))
 
 
@@ -3557,7 +3558,7 @@ results.append(check("W134 current card: head state+duration, meta line, 4 metri
                      and "class=cur-actions" in _card134 and "拉黑当前出口" in _card134
                      and "radar" not in _html134 and "m-livechip" not in _html134
                      and "当前隧道</span>" in _card134 and "备用隧道" not in _card134
-                     and "v5.59" in _html134,
+                     and "v5.60" in _html134,
                      _card134[:1200]))
 
 
@@ -3768,7 +3769,7 @@ results.append(check("W139 layout v5.52: stretch align, uniform gap, queue scrol
                      and ".qtag{display:inline-block" in _html138 and "font-size:13.5px" in _html138
                      and "qr.scrollTop=_qst" in _html138
                      and "margin-top:auto" not in _html138
-                     and "v5.59" in _html138
+                     and "v5.60" in _html138
                      and "健康时也会择优切换" in _html138,
                      _html138[:600]))
 
@@ -4029,7 +4030,7 @@ results.append(check("W148 actions beside current IP, no bottom actions row, gen
                      and "/disconnect" in _html138
                      and "padding:26px" in _html138
                      and "clamp(34px,5.6vw,48px)" in _html138
-                     and "v5.59" in _html138,
+                     and "v5.60" in _html138,
                      _html138[:600]))
 
 
@@ -4179,7 +4180,7 @@ if _html151:
     results.append(check("W151e panel emergency banner html itself (bad class)",
                          "id=m-emergency" in _html151 and "alert sw sw-bad' id=m-emergency" in _html151
                          and ("补货验证中" in _html151 or "等待重连，补货暂停" in _html151)
-                         and "冷却最早到期" in _html151 and "v5.59" in _html151))
+                         and "冷却最早到期" in _html151 and "v5.60" in _html151))
 # 择优保位：已验证 ≤2 时不择优（_upgrade_env 默认当前+队首共 2 个已验证）
 e = _upgrade_env()
 del e.state["verify_status"]["203.0.113.21"]  # 只剩当前+队首 2 个已验证
@@ -4527,7 +4528,7 @@ e.tun.exit_ok_ips = {"203.0.113.21", "203.0.113.22"}
 gc.verify_round({})
 _starts155 = [ev[2] for ev in e.tun.log if ev[0] == "start_idle"]
 results.append(check("W155 M2 stale probe ok (>2h) does not admit verification",
-                     _starts155 == ["203.0.113.22"], str(_starts155)))
+                     _starts155[0] == "203.0.113.22", str(_starts155)))  # v5.60 补货探索配额其后可试
 # W155 M2 tls 配额 + M3 新候选保底。
 _tls155 = [node("203.0.113.%d" % _i, "US", "United States", tls=True, rank=900 - _i) for _i in range(31, 34)]
 _new155 = [node("203.0.113.%d" % _i, "US", "United States", rank=100 - _i) for _i in range(41, 47)]
@@ -5556,7 +5557,7 @@ results.append(check("W209 system chip id + api system + ipqc banner element",
                      "id=sys-chip-txt" in _html209 and "异常" in _html209
                      and (_api209.get("system") or {}).get("text") == "异常"
                      and "id=m-ipqc-breaker" in _html209
-                     and "v5.59" in _html209,
+                     and "v5.60" in _html209,
                      str(_api209.get("system"))))
 # W210 补货横幅无活动隧道等待重连（API text 本身）
 _st210 = dict(_st151)
@@ -5759,6 +5760,57 @@ results.append(check("W228 reconcile repairs blackhole route, keeps tunnel on ex
                      "路由原为 blackhole，已修复" in _src228
                      and "_exit_unknown_keep" in _src228
                      and "诊断：" in _src228, ""))
+
+# ---------------- W229-W232: v5.60 徽标写入事务修复 ----------------
+# W229 拷贝语义 state 下 _verify_write 成功/失败都必须落盘。
+# 此前 mutator 返回 bool(_grace)=False 被 update_state 当放弃写入，
+# 测试桩 get_state 返回同一 dict 对象掩盖了它（原地修改可见）。
+import copy as _copy229
+import gc_probe as _gcp229
+_store229 = {"state": {"mode": "auto", "cc": "US", "current": None,
+                       "verify_status": {}, "fav_status": {}, "events": []}}
+gc.get_state = lambda: _copy229.deepcopy(_store229["state"])
+gc.set_state = lambda st: _store229.__setitem__("state", _copy229.deepcopy(st))
+_r229 = _gcp229._verify_write(US1["ip"], True, 100, US1["ip"],
+                              node_cc="US", selected_cc="US")
+_rec229 = (_store229["state"].get("verify_status") or {}).get(US1["ip"]) or {}
+_r229b = _gcp229._verify_write(US2["ip"], False, 0, None, why="node_noresponse")
+_rec229b = (_store229["state"].get("verify_status") or {}).get(US2["ip"]) or {}
+results.append(check("W229 verify_write persists badge+failure under copy-semantics state",
+                     _r229 is False and _rec229.get("verified") is True
+                     and float(_rec229.get("vt") or 0) > 0
+                     and _rec229b.get("verified") is False
+                     and _rec229b.get("why") == "node_noresponse",
+                     str((_r229, _rec229, _rec229b))))
+# W230 _fav_verify_write 同口径落盘。
+_gcp229._fav_verify_write(US3["ip"], True, 90, US3["ip"], node_cc="US", selected_cc="US")
+_rec230 = (_store229["state"].get("verify_status") or {}).get(US3["ip"]) or {}
+results.append(check("W230 fav_verify_write persists under copy-semantics state",
+                     _rec230.get("verified") is True and float(_rec230.get("vt") or 0) > 0,
+                     str(_rec230)))
+# W231 健康续徽标端到端：当前 US 健康、旧 vt，tick 后徽标新鲜且计数含当前。
+e = Env(pool=[US1], dual=True); e.install()
+e.state["cc"] = "US"; e.state["mode"] = "auto"
+e.set_current(US1)
+_now231 = time.time()
+e.state["verify_status"] = {US1["ip"]: {"verified": True, "vt": _now231 - 7200,
+                                        "vexit": US1["ip"], "ipqc": {"status": "pass", "score": 100}}}
+_store231 = {"state": _copy229.deepcopy(e.state)}
+gc.get_state = lambda: _copy229.deepcopy(_store231["state"])
+gc.set_state = lambda st: _store231.__setitem__("state", _copy229.deepcopy(st))
+e.state = _store231["state"]
+gc._health_tick({}, {})
+_rec231 = (_store231["state"].get("verify_status") or {}).get(US1["ip"]) or {}
+results.append(check("W231 health tick renews current badge vt (copy semantics)",
+                     _rec231.get("verified") is True
+                     and time.time() - float(_rec231.get("vt") or 0) < 120,
+                     str(_rec231)))
+# W232 补货探索配额+档案名额结构断言。
+import inspect as _insp232
+_src232 = _insp232.getsource(_gcp229.verify_round)
+results.append(check("W232 emergency explore quota for probe-false US, archive reserve 2",
+                     "_explore[:2]" in _src232 and "_arc_reserve = 3 if" in _src232
+                     and "budget_sec=50" in _src232, ""))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))
