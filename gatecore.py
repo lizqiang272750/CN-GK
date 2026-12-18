@@ -23,7 +23,7 @@ import gc_probe
 import gc_tunnel
 import gc_panel
 import gc_archive
-from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, IPQC_MIN_SCORE, blacklist_entries, blacklist_add, blacklist_remove, is_blacklisted, close_session_in_state, conn_stats_score, conn_stats_text, fmt_duration, session_elapsed_sec
+from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, IPQC_MIN_SCORE, blacklist_entries, blacklist_add, blacklist_remove, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, conn_stats_text, fmt_duration, session_elapsed_sec
 from gc_nodes import _fetch_one, fetch_nodes, evict_node, pool_add, parse_remote, node_key, hist_get, enrich, enriched_pool, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
 from gc_probe import probe_node, _dev_table, _dev_mark, fav_verify, verify_round, verify_loop, wake_verify, _prewarm_top, get_probe, probe_sweep, probe_loop, _ipqc_fetch, _ipqc_parse, ipqc_check
 from gc_tunnel import Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, slot_exit_check, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, auto_chain, inbound_probe
@@ -96,10 +96,36 @@ body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono
 .dot.off{background:#54678c;box-shadow:0 0 0 6px rgba(84,103,140,.18);animation:none}
 .live-txt{color:var(--green);font-size:12px;letter-spacing:3px;font-weight:700}
 .live-txt.off{color:var(--mut2)}
-.radar{margin-left:auto;width:46px;height:46px;border-radius:50%;border:1px solid rgba(0,229,255,.4);position:relative;overflow:hidden;flex:none;background:radial-gradient(circle,rgba(0,229,255,.12),transparent 70%)}
-.radar::before{content:"";position:absolute;inset:0;background:conic-gradient(from 0deg,rgba(0,229,255,.85),transparent 22%);animation:spin 2.2s linear infinite}
-.radar::after{content:"";position:absolute;inset:0;border-radius:50%;background:radial-gradient(circle,transparent 58%,rgba(0,229,255,.35) 59%,transparent 61%),radial-gradient(circle,transparent 30%,rgba(0,229,255,.25) 31%,transparent 33%)}
-.exitip{font-size:42px;font-weight:800;letter-spacing:1px;line-height:1.1;color:#fff;text-shadow:0 0 28px rgba(0,229,255,.55),0 0 60px rgba(0,229,255,.22);font-variant-numeric:tabular-nums;margin:8px 0 10px}
+/* v5.45 current-node card redesign */
+.ring .inner{display:flex;flex-direction:column}
+.cur-head{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.cur-head h2{margin:0}
+.cur-state{display:inline-flex;align-items:center;gap:8px;border:1px solid rgba(0,255,163,.32);background:rgba(0,255,163,.06);border-radius:999px;padding:4px 12px 4px 10px}
+.cur-state .dot{width:9px;height:9px}
+.cur-state .live-txt{letter-spacing:1px}
+.dot.warn{background:var(--amber);box-shadow:0 0 14px var(--amber),0 0 0 6px rgba(255,176,32,.13)}
+.live-txt.warn{color:var(--amber)}
+.cur-dur{margin-left:auto;text-align:right;line-height:1.15}
+.cur-dur span{display:block;color:var(--mut2);font-size:11px;letter-spacing:2px}
+.cur-dur b{color:var(--green);font-size:21px;font-variant-numeric:tabular-nums;text-shadow:0 0 16px rgba(0,255,163,.35)}
+.cur-meta{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;color:var(--mut2);font-size:13px;margin:2px 0 4px}
+.cur-meta .sep{opacity:.45}
+.cur-meta .chip{padding:2px 10px;font-size:11.5px}
+.metrics4{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:14px}
+.metrics4 .metric{padding:10px 13px}
+.metrics4 .metric b{font-size:16px;white-space:nowrap}
+.metrics4 .metric b.since{font-size:13.5px}
+.tunband{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;margin-top:10px;border:1px solid var(--line);border-radius:10px;background:rgba(0,229,255,.03);padding:8px 13px;color:var(--mut2);font-size:12.5px;line-height:1.6;overflow-wrap:anywhere}
+.tunband b{color:var(--green);font-variant-numeric:tabular-nums}
+.tunband .sep{opacity:.45}
+.tunband .lbl{letter-spacing:1px}
+.cur-status{margin-top:12px;margin-bottom:16px;display:flex;flex-direction:column;gap:8px}
+.cur-status .disc{margin-top:0}
+.statusline{display:flex;flex-wrap:wrap;gap:4px 10px;color:var(--mut2);font-size:12.5px;line-height:1.7;overflow-wrap:anywhere}
+.statusline .sep{opacity:.45}
+.actions .spacer{flex:1}
+@media(max-width:640px){.metrics4{grid-template-columns:repeat(2,1fr)}.cur-dur b{font-size:18px}}
+.exitip{font-size:clamp(30px,5.2vw,44px);font-weight:800;letter-spacing:1px;line-height:1.1;color:#fff;text-shadow:0 0 28px rgba(0,229,255,.55),0 0 60px rgba(0,229,255,.22);font-variant-numeric:tabular-nums;margin:8px 0 10px}
 .chips{display:flex;flex-wrap:wrap;gap:7px}
 .chip{background:rgba(0,229,255,.07);border:1px solid rgba(0,229,255,.28);color:var(--cyan);border-radius:999px;padding:4px 12px;font-size:12px}
 .chip.green{background:rgba(0,255,163,.07);border-color:rgba(0,255,163,.32);color:var(--green)}
@@ -132,7 +158,8 @@ body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono
 .disc b{color:var(--amber)}
 .disc.bad{border-color:rgba(255,59,92,.5);background:rgba(255,59,92,.07);color:#ffb3c0}
 /* actions */
-.actions{display:flex;gap:10px;margin-top:18px;flex-wrap:wrap}
+.actions{display:flex;gap:10px;margin-top:auto;padding-top:16px;flex-wrap:wrap;align-items:center}
+.ring .actions{border-top:1px solid var(--line)}
 button{background:linear-gradient(135deg,#00b8d4,#00e5ff);color:#02141c;border:0;border-radius:10px;padding:9px 18px;cursor:pointer;font-size:13px;font-weight:700;letter-spacing:1px;box-shadow:0 0 18px rgba(0,229,255,.35)}
 button:hover{filter:brightness(1.15)}
 button.ghost{background:transparent;color:var(--cyan);border:1px solid rgba(0,229,255,.45);box-shadow:none}
@@ -403,7 +430,8 @@ document.querySelectorAll("[data-count]").forEach(function(el){
     if(d.health){
       var _failing=d.health.status==="failing";
       setText("m-live",_failing?"连接异常 · 健康检查失败，正在切换":"已连接 · 隧道已连接");
-      setText("m-livechip",_failing?"连接异常":"已连接");
+      var _md=document.getElementById("m-dot");if(_md)_md.className="dot"+(_failing?" warn":"");
+      var _ml=document.getElementById("m-live");if(_ml)_ml.className="live-txt"+(_failing?" warn":"");
     }
     if(d.vmap){
       document.querySelectorAll(".vbadge").forEach(function(el){
@@ -645,6 +673,7 @@ def _api_state():
     # 冷备队列（v5.23：只认选定国，不再回落他国显示——切国家后立刻清空，验出一个进一个；
     # 回落只留在自动切换内部（connect_node 选候选时仍先选定国、再他国已验证兜底），不断网）。
     _verified_nodes = [n for n in nodes if _verified(n["ip"])]
+    _prb_sort = get_probe()
     def _qvms(ip):
         # v5.22：验证延时（vms，真实建隧道+验出口的毫秒数）；没测过（当前节点等）排最后。
         _vm = _vrec(ip).get("vms")
@@ -654,19 +683,22 @@ def _api_state():
         _mb = _vrec(ip).get("mbps")
         return float(_mb) if isinstance(_mb, (int, float)) else -1.0
     def _qdur(ip):
-        # v5.43：实际连接时长分（上次/平均/最长稳健组合，无历史中性分）。
+        # v5.45：实际连接时长分（最长单次为主，无历史中性分）。
         return conn_stats_score((st.get("conn_stats") or {}).get(ip))
+    def _qstab(ip):
+        # v5.45：探针稳定分（缺失中性 0.5）。
+        return stability_score((_prb_sort.get(ip) or {}).get("up"))
     def _qkey(n):
-        # v5.43：队列排序——点赞优先，其次实际连接时长分（能连多久），
-        # 再速度降序、验证延时升序，评分只作平局（与自动切换同一口径）。
-        return (0 if n["ip"] in _likeset else 1, -_qdur(n["ip"]), -_qmbps(n["ip"]), _qvms(n["ip"]), -float(n.get("rank", 0) or 0))
+        # v5.45：队列排序——点赞优先，其次实际连接时长分（最长单次为主），
+        # 再探针稳定分、速度降序、验证延时升序，评分只作平局（与自动切换同一口径）。
+        return (0 if n["ip"] in _likeset else 1, -_qdur(n["ip"]), -_qstab(n["ip"]), -_qmbps(n["ip"]), _qvms(n["ip"]), -float(n.get("rank", 0) or 0))
     _q_fallback = None  # v5.23：队列不再回落他国显示，恒为 None（字段保留兼容）。
     if _cc_cfg:
         queue_nodes = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
     else:
         queue_nodes = sorted(_verified_nodes, key=_qkey)
     queue_nodes = _queue_with_current(queue_nodes, nodes, cur, _cc_cfg)
-    prb_q = get_probe()
+    prb_q = _prb_sort
     _qrows = []
     _pos = 0
     for nd in queue_nodes:
@@ -766,7 +798,7 @@ def _api_state():
             esc(("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"))
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.44</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.45</b>" % (
         esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -1061,7 +1093,7 @@ class Panel(BaseHTTPRequestHandler):
                     or register_mode_failed(st)
                     or bool((st.get("conn_failed") or {}).get("t")))
         _sys_txt = "异常" if _sys_bad else "在线"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.44</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.45</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1130,19 +1162,27 @@ class Panel(BaseHTTPRequestHandler):
             ex = cur.get("exit") or {}
             speed_s = ("%s Mbps" % ex.get("speed_mbps")) if ex.get("speed_mbps") is not None else "—"
             web_s = ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"
+            _iq_cur = _ipqc_text(_vrec(cur.get("ip", "")))
+            _meta_parts = []
+            if layer_chip:
+                _meta_parts.append(layer_chip)
+            _meta_parts.append("<span>%s %s</span>" % (flag(cur.get("country", "")), esc(ex.get("country", ""))))
+            if ex.get("isp"):
+                _meta_parts.append("<span>%s</span>" % esc(ex.get("isp", "")))
+            if _iq_cur:
+                _meta_parts.append("<span>%s</span>" % esc(_iq_cur))
+            _cur_meta = "<span class=sep>·</span>".join(_meta_parts)
             status = """<div class='hud ring'><div class=inner><span class=c3></span><span class=c4></span>
-            <h2>当前出口节点 <span class=tag>实时</span></h2>
-            <div class=live-row><div class=dot></div><div class=live-txt id=m-live>已连接 · 隧道已连接</div><div class=radar></div></div>
+            <div class=cur-head><h2>当前出口节点</h2><div class=cur-state><div class=dot id=m-dot></div><div class=live-txt id=m-live>已连接 · 隧道已连接</div></div><div class=cur-dur><span>已连接时长</span><b id=m-conn>%s</b></div></div>
             <div class=exitip id=m-exitip>%s</div>
-            <div class=chips><span class='chip green' id=m-livechip>已连接</span>%s<span class=chip>%s %s</span><span class=chip>%s</span></div>
-            <div class=metrics><div class=metric><span>连接自</span><b id=m-since>%s</b></div><div class=metric><span>已连接时长</span><b class=g id=m-conn>%s</b></div><div class=metric><span>后台最近验证</span><b id=m-verified>%s</b></div><div class=metric><span>实测速度</span><b class=c id=m-speed>%s</b></div><div class=metric><span>网页延时</span><b class=c id=m-web>%s</b></div><div class=metric><span>当前隧道</span><b class=g id=m-tun>%s</b></div><div class=metric><span>备用隧道</span><b id=m-standby>%s</b></div></div>
-            <div class=actions><form method=post action='%s/speed'><button class=ghost>测速</button></form><form method=post action='%s/blacklist/add'><button class=red>拉黑当前出口</button></form><form method=post action='%s/disconnect'><button class=red>断开</button></form></div>
+            <div class=cur-meta>%s</div>
+            <div class=metrics4><div class=metric><span>连接自</span><b class=since id=m-since>%s</b></div><div class=metric><span>后台最近验证</span><b id=m-verified>%s</b></div><div class=metric><span>实测速度</span><b class=c id=m-speed>%s</b></div><div class=metric><span>网页延时</span><b class=c id=m-web>%s</b></div></div>
+            <div class=tunband><span class=lbl>当前隧道</span><b id=m-tun>%s</b><span class=sep>·</span><span class=lbl>备用</span><span id=m-standby>%s</span></div>
+            <div class=actions><form method=post action='%s/speed'><button>测速</button></form><span class=spacer></span><form method=post action='%s/blacklist/add'><button class=red>拉黑当前出口</button></form><form method=post action='%s/disconnect'><button class=red>断开</button></form></div>
             </div></div>""" % (
-                esc(ex.get("ip", "—")), layer_chip, flag(cur.get("country", "")), esc(ex.get("country", "")),
-                esc(ex.get("isp", "")),
-                esc(cur.get("since", "")),
                 esc(fmt_duration(session_elapsed_sec(cur)) if session_elapsed_sec(cur) is not None else "—"),
-                esc(_lv.get("t", "")), esc(speed_s), esc(web_s),
+                esc(ex.get("ip", "—")), _cur_meta,
+                esc(cur.get("since", "")), esc(_lv.get("t", "")), esc(speed_s), esc(web_s),
                 esc(_act), esc(_sb_txt), base, base, base)
             # v5.10：当前卡片显示上次断开（时间 + 原因 + 处置；换 IP 时附新 IP）。
             # v5.14：始终渲染（没有时隐藏），实时轮询才能在断开后把它填出来。
@@ -1178,19 +1218,22 @@ class Panel(BaseHTTPRequestHandler):
                     _stab_txt += " · 不稳定"
             else:
                 _stab_txt = "出口稳定率 —（检查采集中）"
-            _stab_html = "<div class=note id=m-stability>%s</div>" % esc(_stab_txt)
-            _inb_html = "<div class=note id=m-inbound>%s</div>" % esc(_inbound_text(st.get("inbound") or {}))
+            _stab_html = "<span id=m-stability>%s</span>" % esc(_stab_txt)
+            _inb_html = "<span id=m-inbound>%s</span>" % esc(_inbound_text(st.get("inbound") or {}))
             # v5.36：fixed-ip 临时回落明确显示（fixed IP 不可用、当前是回落节点）。
             _fb = st.get("fixed_fallback") or {}
             if _fb.get("fixed_ip"):
                 _fb_html = "<div class=disc id=m-fixedfb>⚠ fixed IP %s 不可用，当前为临时回落节点保网，恢复后自动切回</div>" % esc(_fb.get("fixed_ip"))
             else:
                 _fb_html = "<div class=disc id=m-fixedfb style='display:none'></div>"
-            status = status.replace("<div class=actions>", _disc_html + _exitwarn_html + _fb_html + _stab_html + _inb_html + "<div class=actions>", 1)
+            _status_html = ("<div class=cur-status>" + _disc_html + _exitwarn_html + _fb_html
+                            + "<div class=statusline>" + _stab_html + "<span class=sep>·</span>" + _inb_html + "</div></div>")
+            status = status.replace("<div class=actions>", _status_html + "<div class=actions>", 1)
             # v5.36：健康检查失败时面板立刻显示异常，不顶着过期“已连接”。
             if (st.get("health") or {}).get("status") == "failing" or int(st.get("fail_count", 0) or 0) > 0:
                 status = status.replace("已连接 · 隧道已连接", "连接异常 · 健康检查失败，正在切换", 1)
-                status = status.replace("id=m-livechip>已连接<", "id=m-livechip>连接异常<", 1)
+                status = status.replace("class=dot id=m-dot", "class='dot warn' id=m-dot", 1)
+                status = status.replace("class=live-txt id=m-live", "class='live-txt warn' id=m-live", 1)
         else:
             # v5.34：区分“从未连接”与“连接已失效”（健康检查全部候选失败后清掉 current 时记的）。
             _cf = st.get("conn_failed") or {}
@@ -1202,14 +1245,13 @@ class Panel(BaseHTTPRequestHandler):
                 _live_txt = "未连接 · 隧道未建立"
                 _exit_txt = "未连接"
                 _chip_txt = "出口未建立"
-            _inb_line = "<div class=note id=m-inbound>%s</div>" % esc(_inbound_text(st.get("inbound") or {}))
+            _inb_line = "<span id=m-inbound>%s</span>" % esc(_inbound_text(st.get("inbound") or {}))
             status = """<div class='hud ring'><div class=inner><span class=c3></span><span class=c4></span>
-            <h2>当前出口节点 <span class=tag>未连接</span></h2>
-            <div class=live-row><div class='dot off'></div><div class='live-txt off'>%s</div><div class=radar></div></div>
+            <div class=cur-head><h2>当前出口节点</h2><div class=cur-state><div class='dot off'></div><div class='live-txt off'>%s</div></div></div>
             <div class=exitip>%s</div>
-            <div class=chips><span class=chip>%s</span></div>
-            %s
-            <div class=mut style='margin-top:12px'>从下方节点列表选一个连接，或按国家自动选最优。%s</div>
+            <div class=cur-meta><span>%s</span></div>
+            <div class=cur-status><div class=statusline>%s</div></div>
+            <div class=mut>从下方节点列表选一个连接，或按国家自动选最优。%s</div>
             </div></div>""" % (esc(_live_txt), esc(_exit_txt), esc(_chip_txt), _inb_line, esc(tun_s))
         # v5.12：已验证可切换 = 本国已验证的节点数 / 本国节点总数（无设定国家时为全局）。
         _cc_nodes = [n for n in nodes if (not _cc_cfg or (n.get("cc") or "").upper() == _cc_cfg)]
@@ -1278,7 +1320,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.44</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.45</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s</div></div>" % _tick
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1321,11 +1363,15 @@ class Panel(BaseHTTPRequestHandler):
             _mb = _vrec(ip).get("mbps")
             return float(_mb) if isinstance(_mb, (int, float)) else -1.0
         def _qdur(ip):
-            # v5.43：实际连接时长分（与 _api_state/自动切换同一公式）。
+            # v5.45：实际连接时长分（与 _api_state/自动切换同一公式）。
             return conn_stats_score((st.get("conn_stats") or {}).get(ip))
+        def _qstab(ip):
+            # v5.45：探针稳定分（缺失中性 0.5，与 _api_state/自动切换同一口径）。
+            return stability_score((prb_q.get(ip) or {}).get("up"))
         def _qkey(n):
-            # v5.43：点赞优先，其次实际连接时长分，再速度降序、验证延时升序；评分只作平局。
-            return (0 if n["ip"] in _likeset else 1, -_qdur(n["ip"]), -_qmbps(n["ip"]), _qvms(n["ip"]), -float(n.get("rank", 0) or 0))
+            # v5.45：点赞优先，其次实际连接时长分（最长单次为主），再探针稳定分、
+            # 速度降序、验证延时升序；评分只作平局。
+            return (0 if n["ip"] in _likeset else 1, -_qdur(n["ip"]), -_qstab(n["ip"]), -_qmbps(n["ip"]), _qvms(n["ip"]), -float(n.get("rank", 0) or 0))
         _q_fallback = None  # v5.23：队列不再回落他国显示，恒为 None。
         if _cc_cfg:
             queue_nodes = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
@@ -1394,7 +1440,7 @@ class Panel(BaseHTTPRequestHandler):
             <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
             <div class=mut style='margin-bottom:10px' id=q-sum>%s</div>
             <div id=q-rows>%s</div>
-            <details class=qnote><summary>队列说明（点开看）</summary><div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其次按实际连接时长排——上次/平均/最长一次连多久的稳健组合，没实际连过的给中性分排中间、不会被永久压底；再按速度从高到低、验证延时从低到高；每行“上次连接/最长/累计/次数”是这个节点真正当过当前节点的实测时长，只验证没用过的标“未实际连接过”；速度是验证通过后在隧道上下载测出来的，10 分钟复验时刷新；稳定是轮探历史通的比例，越高越不容易掉线）；切国家后队列立刻清空、只显示新国家，验出一个进一个。智能自动 / 固定国家模式下，主节点断开时先按此队列顺延，队列为空或都不可用时回落他国已验证节点、再回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。选定国节点还要过 ipqc 第二关（住宅家宽+原生 IP+纯净度≥90+国家一致）才给徽标，卡片上标纯净度分；ipqc 网站不可用时降级标“ipqc 未核验”，徽标照常。</div></details></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
+            <details class=qnote><summary>队列说明（点开看）</summary><div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其次按实际连接时长排——最长一次连多久权重最高、上次和平均为辅，没实际连过的给中性分排中间、不会被永久压底；时长接近时探针稳定分高的靠前，再按速度从高到低、验证延时从低到高；每行“上次连接/最长/累计/次数”是这个节点真正当过当前节点的实测时长，只验证没用过的标“未实际连接过”；速度是验证通过后在隧道上下载测出来的，10 分钟复验时刷新；稳定是轮探历史通的比例，越高越不容易掉线，没探过的按中间值算不吃亏）；切国家后队列立刻清空、只显示新国家，验出一个进一个。智能自动 / 固定国家模式下，主节点断开时先按此队列顺延，队列为空或都不可用时回落他国已验证节点、再回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。选定国节点还要过 ipqc 第二关（住宅家宽+原生 IP+纯净度≥90+国家一致）才给徽标，卡片上标纯净度分；ipqc 网站不可用时降级标“ipqc 未核验”，徽标照常。</div></details></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
         else:
             _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
@@ -1567,7 +1613,7 @@ class Panel(BaseHTTPRequestHandler):
         <div class=frow><a href='%s/?cc=%s&meas=0'>全部节点</a> · <a href='%s/?cc=%s&ver=1&meas=0'>可切换</a></div></div></details>""" % (
             esc(_sel_cc or "未选"), "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
-        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.44</div>"
+        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.45</div>"
         self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
 
     def do_POST(self):

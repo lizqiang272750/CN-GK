@@ -6,9 +6,9 @@ import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, is_blacklisted, close_session_in_state, conn_stats_score
+from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, is_blacklisted, close_session_in_state, conn_stats_score, stability_score
 from gc_nodes import rank_score, hist_get
-from gc_probe import _dev_mark, _dev_table, _verify_write, fav_verify, WHY_TEXT, ipqc_check
+from gc_probe import _dev_mark, _dev_table, _verify_write, fav_verify, WHY_TEXT, ipqc_check, get_probe
 
 class Router:
     """封装 ip rule/route 操作；所有方法失败返回 False，绝不抛异常。"""
@@ -1206,10 +1206,16 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                 _c = (_n.get("cc") or "").upper()
                 _vcc_cnt[_c] = _vcc_cnt.get(_c, 0) + 1
                 _vcc_best[_c] = max(_vcc_best.get(_c, 0.0), float(_n.get("rank", 0) or 0))
-        # v5.43：时长分/速度助手（自动选与手动顺延冷备共用同一排序口径）。
+        # v5.45：时长分/稳定分/速度助手（自动选与手动顺延冷备共用同一排序口径）。
         _cstats0 = get_state().get("conn_stats") or {}
+        try:
+            _probe0 = get_probe() or {}
+        except Exception:
+            _probe0 = {}
         def _vdur0(ip):
             return conn_stats_score(_cstats0.get(ip))
+        def _vstab0(ip):
+            return stability_score((_probe0.get(ip) or {}).get("up"))
         def _vmbps0(ip):
             _mb = (_vs0.get(ip) or {}).get("mbps")
             return float(_mb) if isinstance(_mb, (int, float)) else -1.0
@@ -1262,11 +1268,11 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                 _vm = (_vs0.get(ip) or {}).get("vms")
                 return float(_vm) if isinstance(_vm, (int, float)) else float("inf")
             def _vkey(n):
-                # v5.43：已验证节点排序与冷备队列统一口径——点赞优先，其次
-                # 实际连接时长分（能连多久比一时快更重要），再速度降序、
+                # v5.45：已验证节点排序与冷备队列统一口径——点赞优先，其次
+                # 实际连接时长分（最长单次为主），再探针稳定分、速度降序、
                 # 验证延时升序，评分作平局。
                 return (0 if n["ip"] in likeset else 1, -_vdur0(n["ip"]),
-                        -_vmbps0(n["ip"]), _vms0(n["ip"]),
+                        -_vstab0(n["ip"]), -_vmbps0(n["ip"]), _vms0(n["ip"]),
                         -float(n.get("rank", 0) or 0))
             _verified_nodes = [n for n in nodes if _is_verified(n["ip"])]
             _chain0 = auto_chain() if not cc_hint else []
@@ -1279,7 +1285,7 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                                  key=lambda n: (-_vcc_cnt.get(n["cc"], 0),
                                                 -_vcc_best.get(n["cc"], 0.0),
                                                 0 if n["ip"] in likeset else 1,
-                                                -_vdur0(n["ip"]), -_vmbps0(n["ip"]),
+                                                -_vdur0(n["ip"]), -_vstab0(n["ip"]), -_vmbps0(n["ip"]),
                                                 _vms0(n["ip"]),
                                                 -float(n.get("rank", 0) or 0)))
             else:
@@ -1631,7 +1637,7 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                                         -_vcc_cnt.get((n.get("cc") or "").upper(), 0),
                                         -_vcc_best.get((n.get("cc") or "").upper(), 0.0),
                                         0 if n["ip"] in likeset else 1,
-                                        -_vdur0(n["ip"]), -_vmbps0(n["ip"]),
+                                        -_vdur0(n["ip"]), -_vstab0(n["ip"]), -_vmbps0(n["ip"]),
                                         -float(n.get("rank", 0) or 0)))
             for cand in ver_fbs:
                 if _over_budget(): break
@@ -1655,7 +1661,7 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                                         -_vcc_cnt.get((n.get("cc") or "").upper(), 0),
                                         -_vcc_best.get((n.get("cc") or "").upper(), 0.0),
                                         0 if n["ip"] in likeset else 1,
-                                        -_vdur0(n["ip"]), -_vmbps0(n["ip"]),
+                                        -_vdur0(n["ip"]), -_vstab0(n["ip"]), -_vmbps0(n["ip"]),
                                         -float(n.get("rank", 0) or 0)))
             rest = [n for n in nodes
                     if not _is_verified(n["ip"]) and n["ip"] != target["ip"]

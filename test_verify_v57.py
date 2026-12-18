@@ -1383,7 +1383,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.44" in _data53.get("ticker", "")
+                     and "v5.45" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -3176,7 +3176,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.44" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.45" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3209,7 +3209,7 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "当前 1 + 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.44" in _html123,
+                     and _block123 is True and "v5.45" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3255,7 +3255,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.44" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.45" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3348,7 +3348,7 @@ results.append(check("W129 queue: current pinned, then duration order (good>no-h
                      and "上次连接 2小时0分" in (_rows129[1].get("conn_text") or "")
                      and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
                      and "已连接时长" in _html129 and "未实际连接过" in _html129
-                     and "v5.44" in _html129,
+                     and "v5.45" in _html129,
                      str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
 
 # ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
@@ -3451,7 +3451,7 @@ _st133 = {"mode": "auto", "cc": "US", "chain": ["US"],
           "watch_hits": [], "likes": []}
 _html133 = render_panel(_st133, pool=[US1, US2])
 _data133 = render_api(_st133, pool=[US1, US2])
-results.append(check("W133 layout: country+note folded, queue 3-line tags, static ticker, zh live, v5.44",
+results.append(check("W133 layout: country+note folded, queue 3-line tags, static ticker, zh live, v5.45",
                      "<details class='card fold'>" in _html133
                      and "国家选择器" in _html133 and "ccchip" in _html133
                      and "<details class=qnote>" in _html133
@@ -3464,8 +3464,125 @@ results.append(check("W133 layout: country+note folded, queue 3-line tags, stati
                      and "已连接 · 隧道已连接" in _html133
                      and "TUNNEL ACTIVE" not in _html133 and ">LIVE<" not in _html133
                      and "id=st-cause" in _html133 and "class=cause" in _html133
-                     and "v5.44" in _html133 and "v5.44" in _data133.get("ticker", ""),
+                     and "v5.45" in _html133 and "v5.45" in _data133.get("ticker", ""),
                      _html133[:800]))
+
+
+
+# ---------------- W134: v5.45 — current-node card redesign ----------------
+_now134 = time.time()
+_st134 = dict(_st133)
+_st134["current"] = dict(_cur("203.0.113.22", "US", "United States"),
+                         session_start_ts=_now134 - 44, session_last_seen_ts=_now134,
+                         layer={"kind": "primary", "cc": "US", "idx": 0})
+_st134["current"]["exit"] = {"ip": "203.0.113.22", "cc": "US", "country": "United States",
+                             "isp": "Verizon Business", "checked": "08:28:40",
+                             "speed_mbps": 10.9, "web_ms": 275}
+_st134["verify_status"] = {
+    "203.0.113.22": {"verified": True, "vt": _now134, "vms": 60, "mbps": 10.9,
+                     "vexit": "203.0.113.22",
+                     "ipqc": {"status": "pass", "score": 100, "why": None,
+                              "why_text": None, "exit_ip": "203.0.113.22"}}}
+_st134["dual"] = {"available": True, "active_dev": "geotun0", "standby_dev": "geotun1"}
+_st134["standby"] = {"status": "正在验证", "ip": "203.0.113.99", "since": _now134,
+                     "done": 3, "total": 3}
+_st134["last_disconnect"] = {"t": "08:27:56", "ip": "203.0.113.21",
+                             "why_text": "本机问题", "action": "正在切到已验证节点"}
+_st134["exit_stability"] = {"ip": "203.0.113.22", "window": [True], "lat_window": [275],
+                            "rate": 1.0, "samples": 1, "avg_latency_ms": 275,
+                            "latency_samples": 1, "unstable": False, "unstable_reason": None}
+_st134["inbound"] = {"ok": True, "detail": "ok", "last_ok": "08:27:55", "fail_count": 0}
+_st134["last_verify"] = {"t": "08:28:40", "ip": "203.0.113.22", "ok": True}
+_html134 = render_panel(_st134, pool=[US1, US2])
+_card134 = _html134.split("class=cur-head",1)[1].split("冷备队列",1)[0] if "class=cur-head" in _html134 else ""
+results.append(check("W134 current card: head state+duration, meta line, 4 metrics, tunnel band, status line, actions",
+                     "class=cur-head" in _html134 and "class=cur-state" in _card134
+                     and "id=m-dot" in _card134 and "id=m-live" in _card134
+                     and "class=cur-dur" in _card134 and "已连接时长" in _card134 and "id=m-conn" in _card134
+                     and "class=cur-meta" in _card134 and "Verizon Business" in _card134
+                     and "ipqc 100分" in _card134 and "主国家" in _card134
+                     and "class=metrics4" in _card134
+                     and _card134.count("class=metric>") == 4
+                     and "id=m-since" in _card134 and "id=m-verified" in _card134
+                     and "id=m-speed" in _card134 and "id=m-web" in _card134
+                     and "class=tunband" in _card134 and "id=m-tun" in _card134
+                     and "id=m-standby" in _card134 and "正在验证 203.0.113.99" in _card134
+                     and "class=cur-status" in _card134 and "class=statusline" in _card134
+                     and "id=m-disc" in _card134 and "上次断开" in _card134
+                     and "id=m-stability" in _card134 and "id=m-inbound" in _card134
+                     and "class=spacer" in _card134 and "拉黑当前出口" in _card134
+                     and "radar" not in _html134 and "m-livechip" not in _html134
+                     and "当前隧道</span>" in _card134 and "备用隧道" not in _card134
+                     and "v5.45" in _html134,
+                     _card134[:1200]))
+
+
+
+# ---------------- W135: v5.45 — sort: longest-session weight + probe stability ----------------
+# 最长单次权重：A 最长 3h 但上次只连 30min，B 最长 1.5h 上次 2h，其余相同；
+# 旧公式 B 在前，新公式（最长 0.55）A 必须在前。
+_sA135 = gc.conn_stats_score({"n": 5, "total_sec": 5 * 3600, "max_sec": 10800, "last_sec": 1800})
+_sB135 = gc.conn_stats_score({"n": 5, "total_sec": 5 * 3600, "max_sec": 5400, "last_sec": 7200})
+# 封顶：一次连 1 天和一次连 30 天同分（封顶），且打不过多次稳定长连。
+_sCap1_135 = gc.conn_stats_score({"n": 1, "total_sec": 86400, "max_sec": 86400, "last_sec": 86400})
+_sCap30_135 = gc.conn_stats_score({"n": 1, "total_sec": 30 * 86400, "max_sec": 30 * 86400, "last_sec": 30 * 86400})
+_sRep135 = gc.conn_stats_score({"n": 10, "total_sec": 10 * 28800, "max_sec": 28800, "last_sec": 28800})
+_sBad135 = gc.conn_stats_score({"n": 5, "total_sec": 1500, "max_sec": 600, "last_sec": 300})
+# 队列：两冷备都无连接历史（时长同为中性分），稳定分高者靠前，哪怕速度慢得多。
+_now135 = time.time()
+write_json("probe.json", {"203.0.113.21": {"ok": True, "ms": 40, "t": int(_now135), "up": 0.95},
+                          "203.0.113.23": {"ok": True, "ms": 40, "t": int(_now135), "up": 0.40}})
+_st135 = {"mode": "auto", "cc": "US", "chain": ["US"],
+          "current": dict(_cur("203.0.113.22", "US", "United States"),
+                          session_start_ts=_now135 - 600, session_last_seen_ts=_now135),
+          "favorites": [], "fav_status": {},
+          "verify_status": {
+              "203.0.113.21": {"verified": True, "vt": _now135, "vms": 50, "mbps": 1,
+                               "vexit": "203.0.113.21"},
+              "203.0.113.22": {"verified": True, "vt": _now135, "vms": 60, "mbps": 50,
+                               "vexit": "203.0.113.22"},
+              "203.0.113.23": {"verified": True, "vt": _now135, "vms": 50, "mbps": 99,
+                               "vexit": "203.0.113.23"}},
+          "conn_stats": {},
+          "fail_count": 0, "events": [], "watch": [], "watch_interval": 900,
+          "watch_hits": [], "likes": []}
+_rows135 = (render_api(_st135, pool=[US1, US2, US3]).get("queue", {}) or {}).get("rows") or []
+_html135 = render_panel(_st135, pool=[US1, US2, US3])
+results.append(check("W135 sort: longest-session weight, cap, neutral exploration, stability before speed",
+                     _sA135 > _sB135
+                     and _sCap1_135 == _sCap30_135 and _sCap1_135 < _sRep135
+                     and _sBad135 < gc.conn_stats_score(None)
+                     and gc.stability_score(None) == 0.5 and gc.stability_score("x") == 0.5
+                     and gc.stability_score(1.7) == 1.0 and gc.stability_score(-0.2) == 0.0
+                     and [r.get("ip") for r in _rows135] == ["203.0.113.22", "203.0.113.21", "203.0.113.23"]
+                     and "最长一次连多久权重最高" in _html135
+                     and "探针稳定分高的靠前" in _html135,
+                     str((_sA135, _sB135, _sCap1_135, _sRep135, [r.get("ip") for r in _rows135]))))
+# 自动切换同口径：都无连接历史时稳定分高者先试，哪怕速度慢。
+e = Env(pool=[US1, US2, US3], dual=True); e.install()
+write_json("probe.json", {"203.0.113.21": {"ok": True, "ms": 40, "t": int(time.time()), "up": 0.95},
+                          "203.0.113.23": {"ok": True, "ms": 40, "t": int(time.time()), "up": 0.40}})
+e.state["mode"] = "auto"; e.state["cc"] = "US"; e.state["chain"] = ["US"]
+e.state["verify_status"] = {
+    "203.0.113.21": {"verified": True, "vt": time.time(), "vms": 50, "mbps": 1,
+                     "vexit": "203.0.113.21"},
+    "203.0.113.22": {"verified": True, "vt": time.time(), "vms": 60, "mbps": 50,
+                     "vexit": "203.0.113.22"},
+    "203.0.113.23": {"verified": True, "vt": time.time(), "vms": 50, "mbps": 99,
+                     "vexit": "203.0.113.23"}}
+e.state["conn_stats"] = {}
+e.set_current(US2)
+e.state["current"]["session_start_ts"] = time.time() - 600
+e.tun.ok_ips = {"203.0.113.21", "203.0.113.22", "203.0.113.23"}
+e.tun.exit_ok_ips = {"203.0.113.21", "203.0.113.22", "203.0.113.23"}
+e.exit_map["default"] = {"status": "success", "query": "203.0.113.21",
+                         "countryCode": "US", "country": "United States",
+                         "isp": "Test ISP"}
+_ok135 = gc.connect_node({}, None, "US", exclude_ip="203.0.113.22")
+results.append(check("W135b auto-switch: stability-high verified first when duration tied",
+                     _ok135 is True
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.21",
+                     str((e.state.get("current"), e.events[-5:]))))
 
 
 print()

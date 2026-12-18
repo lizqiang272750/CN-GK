@@ -428,11 +428,13 @@ def close_session_in_state(st, reason, now=None, end_ts=None):
 
 
 def conn_stats_score(ent):
-    """连接时长排序分（分钟当量，越大越靠前）。
-    无历史给中性分 30：排在实测差的（上次几分钟就断）前面、实测好的
-    后面，新节点有探索位、不会被永久压底。有历史的用上次/平均/最长
-    稳健组合（0.5/0.3/0.2，各自封顶防一次偶然长连接霸榜），再按次数
-    向中性分收缩（w=n/(n+2)）：只连过一次的证据打折，连得越多越可信。"""
+    """连接时长排序分（分钟当量，越大越靠前）。v5.45 重设计：
+    最长单次连接是“这个节点能连多久”最硬的证据，权重提到 0.55，
+    上次 0.25、平均 0.20 为辅（各自封顶：最长 720 分钟、上次/平均
+    480 分钟，防一次偶然超长无限霸榜）。无历史给中性分 30：排在
+    实测差的（上次几分钟就断）前面、实测好的后面，新节点有探索位、
+    不会被永久压底。再按次数向中性分收缩（w=n/(n+2)）：只连过一次
+    的证据打折，连得越多越可信。"""
     if not isinstance(ent, dict):
         return CONN_STATS_NEUTRAL_MIN
     try:
@@ -444,9 +446,19 @@ def conn_stats_score(ent):
         max_m = min(float(ent.get("max_sec") or 0) / 60.0, 720.0)
     except Exception:
         return CONN_STATS_NEUTRAL_MIN
-    typical = 0.5 * last_m + 0.3 * avg_m + 0.2 * max_m
+    typical = 0.55 * max_m + 0.25 * last_m + 0.20 * avg_m
     w = n / (n + 2.0)
     return w * typical + (1.0 - w) * CONN_STATS_NEUTRAL_MIN
+
+
+def stability_score(up):
+    """v5.45：探针稳定分排序值（probe.json 的 up，0~1，轮探历史通的比例）。
+    缺失/非法给中性 0.5，不惩罚没探过的新节点；超出范围夹回 0~1。
+    排序里独立排在连接时长分之后、速度之前：时长是真实连接证据，
+    稳定分是端口级旁证，两者不混算、面板上也分开标，用户看得懂顺序。"""
+    if isinstance(up, bool) or not isinstance(up, (int, float)):
+        return 0.5
+    return max(0.0, min(1.0, float(up)))
 
 
 def conn_stats_text(ent):
