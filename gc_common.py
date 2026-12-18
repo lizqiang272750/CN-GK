@@ -55,6 +55,43 @@ PROBE_BATCH = 24    # 每轮轮探节点数（上游 48；E2 改 24）
 # 验证循环马上就有活干，不用等轮探 4 小时转完整池子。
 PROBE_CC_INTERVAL_SEC = 600  # 选定国家重探间隔（秒）：每 10 分钟回来探一次选定国家
 
+# v5.54：选定国补货（应急）模式。选定国已验证 ≤2 个就启动（不等归零、
+# 不看当前在哪国），恢复到 ≥3 个才退出（滞回，避免在 2 个边界反复开关；
+# 目标是常态保持 2 个以上）。补货期间停他国回落验证、档案加速、选定国
+# 轮探加密；不加进程/线程，验证仍串行、每轮上限不变。
+EMERGENCY_TRIGGER_VERIFIED = 2   # ≤2 个启动补货
+EMERGENCY_EXIT_VERIFIED = 3      # ≥3 个退出补货
+EMERGENCY_PROBE_CC_INTERVAL_SEC = 120  # 补货期间选定国重探间隔（2 分钟）
+EMERGENCY_TRANSIENT_TTL_SEC = 300      # 选定国暂时/被拒失败重验冷却（5 分钟）
+EMERGENCY_DEAD_TTL_SEC = 21600         # 选定国淘汰名单时长（6 小时，非 48 小时）
+
+
+def emergency_status(st, cc, verified_n, now=None):
+    """v5.54：补货模式判定（纯函数，面板/验证/轮探共用同一口径）。
+    触发：选定国已验证 ≤2（当前在哪国无关）；退出：≥3。state['emergency']
+    记 {cc, since} 供面板算持续时长与滞回；换选定国视为新一轮。
+    返回 dict 或 None（未触发/无选定国）。"""
+    cc = (cc or "").upper()
+    if not cc:
+        return None
+    try:
+        verified_n = int(verified_n)
+    except Exception:
+        return None
+    if verified_n >= EMERGENCY_EXIT_VERIFIED:
+        return None
+    now = time.time() if now is None else now
+    prev = (st or {}).get("emergency") if isinstance(st, dict) else None
+    since = now
+    if isinstance(prev, dict) and (prev.get("cc") or "").upper() == cc:
+        try:
+            since = float(prev.get("since") or now)
+        except Exception:
+            since = now
+    return {"active": True, "cc": cc, "verified_n": verified_n,
+            "since": since, "elapsed_sec": max(0, int(now - since)),
+            "level": "bad" if verified_n == 0 else "warn"}
+
 # v5.30（2026-12-08）：轮探稳定分与验证后测速。
 # 稳定分：probe.json 里每个节点多记两个滑动平均——up（通的比例，0~1，
 # 每次探查更新：通了往 1 靠、不通往 0 靠）、msa（延迟平均）。新结果权重

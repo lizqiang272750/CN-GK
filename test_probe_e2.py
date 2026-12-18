@@ -170,7 +170,7 @@ results.append(check("P7 no leftover .tmp files", leftovers == [], leftovers))
 # ---------------- P8: probe_loop / probe_sweep honour E2 constants ----------------
 loop_src = inspect.getsource(gc.probe_loop)
 results.append(check("P8 probe_loop sleeps PROBE_INTERVAL_SEC",
-                     "time.sleep(PROBE_INTERVAL_SEC)" in loop_src, loop_src.strip().splitlines()[-1]))
+                     "PROBE_INTERVAL_SEC" in loop_src and "EMERGENCY_PROBE_CC_INTERVAL_SEC" in loop_src, loop_src.strip().splitlines()[-1]))
 results.append(check("P8 probe_sweep default batch is PROBE_BATCH",
                      inspect.signature(gc.probe_sweep).parameters["batch"].default == gc.PROBE_BATCH,
                      inspect.signature(gc.probe_sweep).parameters["batch"].default))

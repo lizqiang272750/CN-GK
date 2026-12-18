@@ -168,14 +168,17 @@ def get_dead():
     for ip, v in d.items():
         try: t = float((v or {}).get("t", 0) or 0)
         except Exception: t = 0
-        if now - t <= DEAD_TTL_SEC: kept[ip] = v
+        # v5.54：淘汰条目可带自己的 ttl（选定国 6 小时），旧条目回落 48 小时。
+        try: _ttl = float((v or {}).get("ttl") or DEAD_TTL_SEC)
+        except Exception: _ttl = DEAD_TTL_SEC
+        if now - t <= _ttl: kept[ip] = v
     if len(kept) != len(d):
         try: save_json(p("dead.json"), kept)
         except Exception: pass
     return kept
 
 
-def evict_node(ip, reason="verify_failed"):
+def evict_node(ip, reason="verify_failed", dead_ttl=None):
     """把节点从累积池 nodes.json 移除，并记入淘汰名单（48 小时内抓取不再加回）。
     调用方保证不传当前节点；收藏只在池里消失，队列里显示“已下线（池中无）”。
     返回 True 表示该节点当时在池中。
@@ -197,7 +200,9 @@ def evict_node(ip, reason="verify_failed"):
         save_json(p("nodes.json"), new_pool)
         _enriched_invalidate()  # v5.32：池子文件重写了，富化池缓存作废，下次重建
     dead = get_dead()
-    dead[ip] = {"t": time.time(), "reason": reason}
+    dead[ip] = {"t": time.time(), "reason": reason,
+                "cc": ((removed_node or {}).get("cc") or "").upper(),
+                "ttl": float(dead_ttl) if dead_ttl else DEAD_TTL_SEC}
     save_json(p("dead.json"), dead)
     if removed_node is not None:
         try:
@@ -295,7 +300,16 @@ def fetch_nodes(force=False):
     cache = p("nodes.json")
     pool = load_json(cache, [])
     if not isinstance(pool, list): pool = []
-    if not force and pool and os.path.exists(cache) and time.time() - os.path.getmtime(cache) < FETCH_CACHE_SEC:
+    # v5.54：补货期间抓取缓存 300→120 秒（5 源并行轻量 HTTP，E2 负担小；
+    # 官方快照每次只给子集，抓勤一点更早攒到选定国新节点）。
+    _fetch_gap = FETCH_CACHE_SEC
+    try:
+        _gs, = gc_common._bind("get_state")
+        if (((_gs() or {}).get("emergency") or {}).get("active")):
+            _fetch_gap = 120
+    except Exception:
+        pass
+    if not force and pool and os.path.exists(cache) and time.time() - os.path.getmtime(cache) < _fetch_gap:
         return pool
     _old_ips = {n.get("ip") for n in pool if n.get("ip")}
     now = int(time.time())
@@ -361,7 +375,11 @@ def fetch_nodes(force=False):
                 by_ip[ip] = row
                 if _hn and _hn not in by_host:
                     by_host[_hn] = row
-    merged = [n for n in by_ip.values() if now - n.get("last_seen", now) <= POOL_TTL]
+    _cc0 = _selected_cc()
+    # v5.54：选定国节点保留期 48→96 小时（供给薄，别到期就扔；池满截断
+    # 本就选定国优先，见下）。他国仍 48 小时。
+    merged = [n for n in by_ip.values()
+              if now - n.get("last_seen", now) <= (POOL_TTL * 2 if _cc0 and (n.get("cc") or "").upper() == _cc0 else POOL_TTL)]
     # v5.17：选定国优先收录——截断时该国节点排前面，池满时先挤掉他国最久未见的，
     # 选定国节点永不因上限被挤掉；其余仍按新鲜度排。cc 为空（全局模式）时与原来一致。
     _cc = _selected_cc()

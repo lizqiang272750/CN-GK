@@ -23,8 +23,8 @@ import gc_probe
 import gc_tunnel
 import gc_panel
 import gc_archive
-from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, IPQC_MIN_SCORE, blacklist_entries, blacklist_add, blacklist_remove, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, node_priority_key, upgrade_priority_key, single_conn_sec, ipqc_sort_score, speed_sort_mbps, conn_stats_text, fmt_duration, session_elapsed_sec, is_manual_pick, clear_manual_pick
-from gc_nodes import _fetch_one, fetch_nodes, evict_node, pool_add, parse_remote, node_key, hist_get, enrich, enriched_pool, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
+from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, IPQC_MIN_SCORE, blacklist_entries, blacklist_add, blacklist_remove, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, node_priority_key, upgrade_priority_key, single_conn_sec, ipqc_sort_score, speed_sort_mbps, conn_stats_text, fmt_duration, session_elapsed_sec, is_manual_pick, clear_manual_pick, emergency_status
+from gc_nodes import _fetch_one, fetch_nodes, evict_node, get_dead, pool_add, parse_remote, node_key, hist_get, enrich, enriched_pool, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
 from gc_probe import probe_node, _dev_table, _dev_mark, fav_verify, verify_round, verify_loop, wake_verify, _prewarm_top, get_probe, probe_sweep, probe_loop, _ipqc_fetch, _ipqc_parse, ipqc_check
 from gc_tunnel import Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, slot_exit_check, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, _upgrade_check, auto_chain, inbound_probe
 from gc_panel import esc, flag
@@ -436,6 +436,15 @@ document.querySelectorAll("[data-count]").forEach(function(el){
           :("注册模式中 · 钉死 "+r.exit_ip+"（"+r.cc+"）· 已持续 "+Math.floor(r.elapsed_sec/60)+" 分钟 · 剩余 "+Math.ceil(r.remain_sec/60)+" 分钟");
       }else{rg.style.display="none";}
     }
+    // v5.54：补货模式横幅（0 个红、1-2 个黄，恢复 ≥3 自动清除）。
+    var em=document.getElementById("m-emergency");
+    if(em){
+      if(d.emergency&&d.emergency.active){
+        em.style.display="";
+        em.className="alert sw "+(d.emergency.level==="bad"?"sw-bad":"sw-ing");
+        em.textContent=d.emergency.text;
+      }else{em.style.display="none";}
+    }
     // v5.36：健康检查失败时立刻显示连接异常，不顶着过期“已连接”。
     if(d.health){
       var _failing=d.health.status==="failing";
@@ -506,6 +515,77 @@ def _register_banner_text(r):
             % (r.get("exit_ip", ""), r.get("cc", ""),
                int(r.get("elapsed_sec", 0)) // 60,
                -(-int(r.get("remain_sec", 0)) // 60)))
+
+
+_ARCHIVE_CC_CACHE = {"key": None, "counts": {}}
+
+def _archive_cc_count(cc):
+    """v5.54：档案里选定国节点数（按文件 mtime/size 缓存，面板 3 秒轮询
+    不反复解析大文件）。读不到返回 0。"""
+    try:
+        _path = p("nodes_archive.json")
+        _stt = os.stat(_path)
+        _key = (_stt.st_mtime, _stt.st_size)
+        if _ARCHIVE_CC_CACHE["key"] != _key:
+            _data = load_json(_path, {}) or {}
+            _counts = {}
+            for _e in _data.values():
+                if isinstance(_e, dict):
+                    _c = (_e.get("cc") or "").upper()
+                    _counts[_c] = _counts.get(_c, 0) + 1
+            _ARCHIVE_CC_CACHE["key"] = _key
+            _ARCHIVE_CC_CACHE["counts"] = _counts
+        return _ARCHIVE_CC_CACHE["counts"].get((cc or "").upper(), 0)
+    except Exception:
+        return 0
+
+
+def _emergency_panel(st, nodes, cc_cfg, verified_n, vrec, probe):
+    """v5.54：补货模式面板数据（_api_state 与服务端渲染共用）。
+    构成口径：已验证=新鲜徽标；轮探通=选定国池内轮探 ok；冷却中=选定国
+    失败记录未过重验冷却（暂时/被拒 5 分钟、其余 30 分钟，本机问题不算）；
+    dead=淘汰名单里选定国条目；档案=档案文件选定国条目。未触发返回 None。"""
+    _em = emergency_status(st, cc_cfg, verified_n)
+    if not _em:
+        return None
+    _now = time.time()
+    _cc_nodes = [n for n in nodes if (n.get("cc") or "").upper() == cc_cfg]
+    _probe_ok = sum(1 for n in _cc_nodes if ((probe or {}).get(n["ip"]) or {}).get("ok") is True)
+    _cooling = 0
+    _next = None
+    for n in _cc_nodes:
+        _v = vrec(n["ip"]) or {}
+        if _v.get("verified") is not False:
+            continue
+        _why = _v.get("why") or ""
+        if _why in ("local_dev", "local_resource", "exit_service", "route_flip"):
+            continue
+        _gap = 300 if _why in ("node_noresponse", "exit_dns", "exit_tcp", "node_refused") else FAV_VERIFY_TTL_SEC
+        try:
+            _until = float(_v.get("vt") or 0) + _gap
+        except Exception:
+            continue
+        if _until > _now:
+            _cooling += 1
+            _next = _until if _next is None else min(_next, _until)
+    try:
+        _dead_n = sum(1 for _e in (get_dead() or {}).values()
+                      if isinstance(_e, dict) and (_e.get("cc") or "").upper() == cc_cfg)
+    except Exception:
+        _dead_n = 0
+    _arc_n = _archive_cc_count(cc_cfg)
+    _elapsed = _em["elapsed_sec"]
+    _dur = ("%d 小时 %d 分" % (_elapsed // 3600, (_elapsed % 3600) // 60)) if _elapsed >= 3600 else ("%d 分钟" % max(1, _elapsed // 60))
+    _next_txt = time.strftime("%H:%M", time.localtime(_next)) if _next else "马上"
+    _comp = "已验证 %d / 轮探通 %d / 冷却中 %d / dead %d / 档案 %s %d" % (
+        verified_n, _probe_ok, _cooling, _dead_n, cc_cfg, _arc_n)
+    _text = "%s %s已验证仅 %d 个 · 补货验证中（已持续 %s · 下次重试 %s）· %s" % (
+        "⚠" if verified_n == 0 else "补货中：", cc_cfg, verified_n, _dur, _next_txt, _comp)
+    return {"active": True, "cc": cc_cfg, "verified_n": verified_n,
+            "level": _em["level"], "elapsed_sec": _elapsed,
+            "next_retry": _next_txt, "composition": _comp, "text": _text,
+            "probe_ok": _probe_ok, "cooling": _cooling, "dead": _dead_n,
+            "archive_cc": _arc_n}
 
 
 def _ipqc_text(rec):
@@ -756,6 +836,9 @@ def _api_state():
             _total = (_verifying or {}).get("total") or ""
             _vprog = "，正在验证 %s（第 %s/%s 个）" % (_verifying_ip, _done, _total) if _done and _total else "，正在验证 %s" % _verifying_ip
         qsum = "%s 暂无已验证节点%s；主节点断开时仍会自动切到其他国家已验证节点兜底，不断网" % (_cc_cfg or "全局", _vprog)
+    _emerg = _emergency_panel(st, nodes, _cc_cfg, _verified_n, _vrec, prb_q)
+    if _emerg:
+        qsum += "；补货中：" + _emerg["composition"]
     # 统计 + 原因统计（与 do_GET 同口径）。
     res_all = sum(1 for n in nodes if n.get("residential") is True)
     cc_all = len(set(n["cc"] for n in nodes))
@@ -819,7 +902,7 @@ def _api_state():
             esc(("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"))
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.53</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.54</b>" % (
         esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -895,6 +978,7 @@ def _api_state():
                            if (st.get("fixed_fallback") or {}).get("fixed_ip") else None),
         # v5.38：注册模式进轮询（横幅显隐/时长/失效报警，刷新与轮询同口径）。
         "register_mode": _register_api(st),
+        "emergency": _emerg,  # v5.54 补货模式横幅/构成
         "current": ({
             "ip": cur.get("ip", ""), "cc": cur.get("cc", ""), "isp": ex.get("isp", ""),
             "since": cur.get("since", ""), "exit_ip": ex.get("ip", "—"),
@@ -1116,7 +1200,7 @@ class Panel(BaseHTTPRequestHandler):
                     or register_mode_failed(st)
                     or bool((st.get("conn_failed") or {}).get("t")))
         _sys_txt = "异常" if _sys_bad else "在线"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.53</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.54</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1354,7 +1438,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.53</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.54</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s</div></div>" % _tick
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1482,6 +1566,16 @@ class Panel(BaseHTTPRequestHandler):
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
             <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
             <div class=mut id=q-sum>暂无已验证可切换节点 — 后台正在验证选定国家，验证通过一个这里就进一个；主节点断开时仍会自动切到其他国家已验证节点兜底，不断网。点赞只是偏好，不决定谁进队列。</div><div id=q-rows></div></div>""" % _cc_label
+        _emerg = _emergency_panel(st, nodes, _cc_cfg, _verified_n, _vrec, prb_q)
+        if _emerg:
+            _em_cls = "sw-bad" if _emerg["level"] == "bad" else "sw-ing"
+            emergency_html = "<div class='alert sw %s' id=m-emergency>%s</div>" % (_em_cls, esc(_emerg["text"]))
+            queue_card = queue_card.replace('id=q-sum>', 'id=q-sum>', 1)
+            # 冷备区构成行：插在 q-sum 之后（两分支同口径）。
+            queue_card = queue_card.replace('<div id=q-rows>',
+                "<div class=mut style='margin-bottom:10px'>补货中：%s</div><div id=q-rows>" % esc(_emerg["composition"]), 1)
+        else:
+            emergency_html = "<div id=m-emergency style='display:none'></div>"
         hist = get_history()
         likeset = set(st.get("likes", []))
 
@@ -1649,8 +1743,8 @@ class Panel(BaseHTTPRequestHandler):
         <div class=frow><a href='%s/?cc=%s&meas=0'>全部节点</a> · <a href='%s/?cc=%s&ver=1&meas=0'>可切换</a></div></div></details>""" % (
             esc(_sel_cc or "未选"), "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
-        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.53</div>"
-        self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
+        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.54</div>"
+        self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + emergency_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
 
     def do_POST(self):
         base = "/" + self.cfg["panel_path"]

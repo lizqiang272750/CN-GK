@@ -6,7 +6,7 @@ import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, node_priority_key, upgrade_priority_key, single_conn_sec, session_elapsed_sec, fmt_duration, UPGRADE_CHECK_INTERVAL_SEC, UPGRADE_COOLDOWN_SEC, UPGRADE_MIN_SESSION_SEC, UPGRADE_MIN_SINGLE_SEC, UPGRADE_SINGLE_RATIO, UPGRADE_SINGLE_MIN_GAP_SEC, manual_pick_ip, is_manual_pick, set_manual_pick, clear_manual_pick
+from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, node_priority_key, upgrade_priority_key, single_conn_sec, session_elapsed_sec, fmt_duration, UPGRADE_CHECK_INTERVAL_SEC, UPGRADE_COOLDOWN_SEC, UPGRADE_MIN_SESSION_SEC, UPGRADE_MIN_SINGLE_SEC, UPGRADE_SINGLE_RATIO, UPGRADE_SINGLE_MIN_GAP_SEC, manual_pick_ip, is_manual_pick, set_manual_pick, clear_manual_pick, emergency_status
 from gc_nodes import rank_score, hist_get
 from gc_probe import _dev_mark, _dev_table, _verify_write, fav_verify, WHY_TEXT, ipqc_check, get_probe
 
@@ -1208,7 +1208,7 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
         if not _is_verified(n["ip"]):
             return
         try:
-            _verify_write(n["ip"], False, _fail.get("ms", 0), None, why=_fail.get("why"))
+            _verify_write(n["ip"], False, _fail.get("ms", 0), None, why=_fail.get("why"), grace=False)  # v5.54 真试连失败立即摘徽标，不宽限
         except Exception:
             pass
     with TUNNEL.lock:
@@ -2228,7 +2228,15 @@ def _upgrade_check(cfg):
         except Exception:
             return False
 
-    cands = [n for n in enriched_pool()
+    _pool_all = enriched_pool()
+    # v5.54 保位：选定国已验证 ≤2（补货中）暂停择优——好不容易连上的
+    # 选定国节点不轻易换掉；择优目标本就只认选定国新鲜已验证（见下）。
+    _sel_verified_n = sum(1 for n in _pool_all
+                          if (n.get("cc") or "").upper() == sel_cc and _fresh(n["ip"])
+                          and not is_blacklisted(n["ip"], (vstat.get(n["ip"]) or {}).get("vexit")))
+    if emergency_status(st, sel_cc, _sel_verified_n, now):
+        return False
+    cands = [n for n in _pool_all
              if (n.get("cc") or "").upper() == sel_cc and n["ip"] != cur_ip
              and n["ip"] not in excl_ips and _fresh(n["ip"])
              and not is_blacklisted(n["ip"], (vstat.get(n["ip"]) or {}).get("vexit"))]

@@ -5,11 +5,12 @@ import base64, csv, hashlib, io, ipaddress, json, math, os, random, re
 import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, PROBE_CC_INTERVAL_SEC, PROBE_UP_ALPHA, PROBE_MSA_ALPHA, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json, is_oracle_exit, register_mode, is_blacklisted, IPQC_MIN_SCORE, IPQC_CACHE_TTL_SEC, IPQC_FAIL_CACHE_SEC, IPQC_TIMEOUT_SEC, IPQC_MAX_BYTES, IPQC_CACHE_MAX, conn_stats_score, stability_score, stable_long_score, node_priority_key, single_conn_sec
+from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, PROBE_CC_INTERVAL_SEC, EMERGENCY_PROBE_CC_INTERVAL_SEC, EMERGENCY_TRANSIENT_TTL_SEC, EMERGENCY_DEAD_TTL_SEC, emergency_status, PROBE_UP_ALPHA, PROBE_MSA_ALPHA, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json, is_oracle_exit, register_mode, is_blacklisted, IPQC_MIN_SCORE, IPQC_CACHE_TTL_SEC, IPQC_FAIL_CACHE_SEC, IPQC_TIMEOUT_SEC, IPQC_MAX_BYTES, IPQC_CACHE_MAX, conn_stats_score, stability_score, stable_long_score, node_priority_key, single_conn_sec
 try:
-    from gc_archive import ARCHIVE_BATCH, ARCHIVE_BATCH_DOWN, ARCHIVE_STEP_GAP_SEC
+    from gc_archive import ARCHIVE_BATCH, ARCHIVE_BATCH_DOWN, ARCHIVE_STEP_GAP_SEC, ARCHIVE_BATCH_EMERGENCY, ARCHIVE_STEP_GAP_EMERGENCY_SEC
 except Exception:
     ARCHIVE_BATCH, ARCHIVE_BATCH_DOWN, ARCHIVE_STEP_GAP_SEC = 4, 12, 300  # gc_archive 不在时回落到已确认的默认值
+    ARCHIVE_BATCH_EMERGENCY, ARCHIVE_STEP_GAP_EMERGENCY_SEC = 12, 60
 
 # ---------------------------------------------------------------- probing
 def probe_node(n, timeout=3.0):
@@ -81,6 +82,28 @@ PERMANENT_WHYS = {"node_auth", "node_config"}  # 永久不行：1 次直接淘�
 EVICT_AFTER_2_WHYS = {"node_refused"} | TRANSIENT_WHYS  # 连续 2 次失败才淘汰
 NEVER_EVICT_WHYS = LOCAL_WHYS | {"exit_timeout", "blacklisted"} | IPQC_WHYS  # 永不淘汰（本机/服务问题 + 出口太慢只降级 + ipqc 不合格只摘徽标）
 TRANSIENT_TTL_SEC = 1800  # 暂时失败重验 TTL（30 分钟）
+# v5.54：复验宽限——已验证节点复验失败一次（暂时/被拒/本机/出口太慢类）
+# 保留徽标到原 TTL 到期，5 分钟后复验，连续两次才摘；认证/配置/ipqc/
+# 拉黑类仍立即摘（身份或凭据问题不宽限）。
+GRACE_WHYS = EVICT_AFTER_2_WHYS | LOCAL_WHYS | {"exit_timeout"}
+GRACE_RECHECK_SEC = 300
+
+
+def _grace_until(prev, why, now=None):
+    """宽限截止时刻或 None。prev 须是新鲜已验证且没宽限过一次。"""
+    now = time.time() if now is None else now
+    if why not in GRACE_WHYS or not isinstance(prev, dict):
+        return None
+    if prev.get("verified") is not True or int(prev.get("recheck_fails") or 0) >= 1:
+        return None
+    try:
+        vt = float(prev.get("vt") or 0)
+    except Exception:
+        return None
+    if not vt or now - vt >= FAV_VERIFY_TTL_SEC:
+        return None
+    until = min(now + GRACE_RECHECK_SEC, vt + FAV_VERIFY_TTL_SEC)
+    return until if until > now else None
 
 
 def _build_why(slot, reason):
@@ -270,7 +293,7 @@ def _ipqc_gate(verified, exit_ip, node_cc, cc_cfg):
     return (verified, None, info)
 
 
-def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None, ipqc=None):
+def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None, ipqc=None, grace=True):
     """写通用验证记录 state['verify_status'][ip]（全部节点，不只收藏）：
     {verified: bool, vt: 时间戳, vms: 毫秒, vexit: 出口 IP, why: 原因码,
     why_text: 中文原因, fails: 连续失败次数, last_ok: 上次成功时间,
@@ -301,10 +324,21 @@ def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None, ipqc=None):
     # v5.39：ipqc 核验结果随验证记录走（面板显示纯净度分/未核验/不通过原因）；
     # 本次没核验（非选定国/隧道失败）时沿用上次的，不拿 None 覆盖。
     _ipqc = ipqc if ipqc is not None else prev.get("ipqc")
-    vs[ip] = {"verified": bool(verified), "vt": time.time(), "vms": ms, "vexit": exit_ip,
-              "why": why, "why_text": WHY_TEXT.get(why, "原因未知") if why else None,
-              "fails": _fails, "last_ok": _last_ok, "mbps": _mbps, "ok_count": _ok_count,
-              "ipqc": _ipqc}
+    _now = time.time()
+    _grace = None if (verified or not grace) else _grace_until(prev, why, _now)  # 切换试连失败 grace=False 立即摘徽标
+    if _grace:
+        # v5.54 宽限：徽标与原 vt/出口保留（不延长 TTL），记复验失败待复查。
+        vs[ip] = {"verified": True, "vt": prev.get("vt"), "vms": prev.get("vms"),
+                  "vexit": prev.get("vexit"), "why": why,
+                  "why_text": WHY_TEXT.get(why, "原因未知"),
+                  "fails": _fails, "last_ok": _last_ok, "mbps": _mbps,
+                  "ok_count": _ok_count, "ipqc": _ipqc,
+                  "recheck_fails": 1, "grace_until": _grace}
+    else:
+        vs[ip] = {"verified": bool(verified), "vt": _now, "vms": ms, "vexit": exit_ip,
+                  "why": why, "why_text": WHY_TEXT.get(why, "原因未知") if why else None,
+                  "fails": _fails, "last_ok": _last_ok, "mbps": _mbps, "ok_count": _ok_count,
+                  "ipqc": _ipqc, "recheck_fails": 0, "grace_until": None}
     # v5.37：verify_status 修剪——7 天前的记录删（徽标 TTL 最长 2 小时，
     # 旧记录只剩占 state.json 体积、拖慢每次状态读写）。
     _cut = time.time() - 7 * 86400
@@ -312,6 +346,7 @@ def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None, ipqc=None):
           and float(v.get("vt", 0) or 0) >= _cut}
     st["verify_status"] = vs
     set_state(st)
+    return bool(_grace)
 
 
 def _fav_verify_write(ip, verified, ms, exit_ip, why=None, ipqc=None):
@@ -325,11 +360,15 @@ def _fav_verify_write(ip, verified, ms, exit_ip, why=None, ipqc=None):
     st = get_state()
     fs = st.get("fav_status", {})
     ent = dict(fs.get(ip) or {})
+    _prev = dict(ent)
     prev_fails = ent.get("fails", 0) or 0
-    ent["verified"] = bool(verified)
-    ent["vt"] = time.time()
-    ent["vms"] = ms
-    ent["vexit"] = exit_ip
+    _grace = None if verified else _grace_until(_prev, why)
+    ent["verified"] = True if _grace else bool(verified)
+    ent["vt"] = _prev.get("vt") if _grace else time.time()
+    ent["recheck_fails"] = 1 if _grace else 0
+    ent["grace_until"] = _grace
+    ent["vms"] = _prev.get("vms") if _grace else ms
+    ent["vexit"] = _prev.get("vexit") if _grace else exit_ip
     ent["why"] = why
     ent["why_text"] = WHY_TEXT.get(why, "原因未知") if why else None
     if ipqc is not None:
@@ -349,12 +388,14 @@ def _fav_verify_write(ip, verified, ms, exit_ip, why=None, ipqc=None):
           and float(v.get("vt", 0) or 0) >= _cut}
     st["fav_status"] = fs
     vs = st.get("verify_status", {})
-    vs[ip] = {"verified": bool(verified), "vt": ent["vt"], "vms": ms, "vexit": exit_ip,
+    vs[ip] = {"verified": ent["verified"], "vt": ent["vt"], "vms": ent["vms"], "vexit": ent["vexit"],
               "why": why, "why_text": ent["why_text"], "fails": ent["fails"],
               "last_ok": ent.get("last_ok"), "ok_count": ent.get("ok_count", 0) or 0,
-              "ipqc": ent.get("ipqc")}
+              "ipqc": ent.get("ipqc"), "recheck_fails": ent["recheck_fails"],
+              "grace_until": ent["grace_until"]}
     st["verify_status"] = vs
     set_state(st)
+    return bool(_grace)
 
 
 def _verify_tunnel(ip, n, cfg, keep_up=False):
@@ -664,12 +705,16 @@ def _archive_probe_step(cfg, t_start=None):
     except Exception:
         return (0, 0)
     # 节流：每 5 分钟最多跑一次（verify_round 每轮都调，未到时间直接返回）。
+    # v5.54：补货模式（state['emergency'] 由 verify_round 维护）节流 60 秒。
     now = time.time()
+    _emerg = False
     try:
         st = get_state()
+        _em = (st.get("emergency") or {}) if isinstance(st, dict) else {}
+        _emerg = bool(_em.get("active")) and (_em.get("cc") or "").upper() == ((st.get("cc") or "").upper())
         arc = (st.get("archive") or {}) if isinstance(st, dict) else {}
         last_step = arc.get("last_step") or 0
-        if now - last_step < ARCHIVE_STEP_GAP_SEC:
+        if now - last_step < (ARCHIVE_STEP_GAP_EMERGENCY_SEC if _emerg else ARCHIVE_STEP_GAP_SEC):
             return (0, 0)
     except Exception:
         pass
@@ -687,6 +732,8 @@ def _archive_probe_step(cfg, t_start=None):
         batch = ARCHIVE_BATCH_DOWN if source_down() else ARCHIVE_BATCH
     except Exception:
         batch = ARCHIVE_BATCH
+    if _emerg:
+        batch = max(batch, ARCHIVE_BATCH_EMERGENCY)  # v5.54 补货：12 个
     try:
         data = load_archive()
     except Exception:
@@ -698,7 +745,7 @@ def _archive_probe_step(cfg, t_start=None):
     except Exception:
         cc_cfg = ""
     try:
-        cands = archive_pick(data, batch, cc_cfg, now)
+        cands = archive_pick(data, batch, cc_cfg, now, emergency=_emerg, only_cc=_emerg)
     except Exception:
         return (0, 0)
     if not cands:
@@ -871,7 +918,7 @@ def verify_round(cfg=None, limit=None):
                 best_vt = _vt; best = v
         return best or {}
 
-    def _stale(ip, ttl):
+    def _stale(ip, ttl, in_cc=False):
         # 只看时间，不看 verified 真假：通过与失败都按 TTL 算，过期前不重复验。
         # v5.10：失败记录里没有原因（v5.9 之前的旧记录）视为过期，下一轮就重验补原因，
         # 否则用户在面板上永远看不到这些节点的失败原因。
@@ -884,14 +931,25 @@ def verify_round(cfg=None, limit=None):
         # 也会被记成本机问题），下一轮就重验以拿到真正原因。
         if _e.get("verified") is False and _e.get("why") == "local_dev":
             return True
+        # v5.54：本机问题不记节点账——不进冷却，下一轮立刻重验
+        # （失败次数/淘汰本就不计，见 _verify_write/NEVER_EVICT_WHYS）。
+        if _e.get("verified") is False and _e.get("why") in LOCAL_WHYS:
+            return True
+        # v5.54：宽限期内不重复复验，到 grace_until 再验（连续第二次才摘）。
+        if _e.get("verified") is True and _e.get("grace_until"):
+            try:
+                return now >= float(_e.get("grace_until") or 0)
+            except Exception:
+                pass
         _ttl = ttl
         # v5.18：已验证节点 10 分钟复验——verified 记录超过 600 秒就算过期，
         # 重新建隧道验一次；复验失败就按现有规则写 verified=False，节点出队列，
         # 直到下次验过才回来。队列里只留 10 分钟内确认还通的节点。
         if _e.get("verified") is True:
             _ttl = min(ttl, VERIFY_RECHECK_SEC)
-        elif _e.get("verified") is False and _e.get("why") in TRANSIENT_WHYS:
-            _ttl = min(ttl, TRANSIENT_TTL_SEC)
+        elif _e.get("verified") is False and _e.get("why") in TRANSIENT_WHYS | {"node_refused"}:
+            # v5.54：选定国暂时/被拒失败冷却 30 分钟→5 分钟（供给薄，别晾着）。
+            _ttl = min(ttl, EMERGENCY_TRANSIENT_TTL_SEC if in_cc else TRANSIENT_TTL_SEC)
         return (now - _last_vt(ip)) >= _ttl
 
     def _no_why(ip):
@@ -935,12 +993,32 @@ def verify_round(cfg=None, limit=None):
         return FAV_VERIFY_TTL_SEC if (cc_cfg and (n.get("cc") or "").upper() == cc_cfg) else VERIFY_TTL_SEC
     def _in_cc(n):
         return bool(cc_cfg and (n.get("cc") or "").upper() == cc_cfg)
+    # v5.54：补货判定——选定国新鲜已验证 ≤2 启动（当前在哪国无关），≥3 退出。
+    def _fresh_cc_verified(ip):
+        _e = _last_entry(ip)
+        try:
+            return _e.get("verified") is True and (now - _vt(_e)) < FAV_VERIFY_TTL_SEC
+        except Exception:
+            return False
+    _cc_verified_n = sum(1 for n in nodes if _in_cc(n) and _fresh_cc_verified(n["ip"])
+                         and not is_blacklisted(n["ip"], _last_entry(n["ip"]).get("vexit")))
+    _emerg = emergency_status(st, cc_cfg, _cc_verified_n, now) if cc_cfg else None
+    try:
+        _st_em = get_state()
+        if _emerg:
+            _st_em["emergency"] = {"active": True, "cc": cc_cfg, "since": _emerg["since"],
+                                   "verified_n": _cc_verified_n}
+        elif _st_em.get("emergency"):
+            _st_em["emergency"] = None
+        set_state(_st_em)
+    except Exception:
+        pass
     cands = [n for n in nodes
-             if n["ip"] in probe_ok and _stale(n["ip"], _ttl_for(n))
+             if n["ip"] in probe_ok and _stale(n["ip"], _ttl_for(n), _in_cc(n))
              and not is_blacklisted(n["ip"])
              and (not cc_cfg or _in_cc(n))]
     _fallback_cc = None
-    if not cands and cc_cfg:
+    if not cands and cc_cfg and not _emerg:  # v5.54：补货期间不回落验他国
         # 选定国还有新鲜的已验证节点 = 还有可用节点，不回落，等过期再验。
         def _fresh_verified(ip):
             _e = _last_entry(ip)
@@ -977,9 +1055,24 @@ def verify_round(cfg=None, limit=None):
                 print("[verify] 主国家 %s 无可用节点，回落验证 %s（可用 %d 个）"
                       % (cc_cfg, _fallback_cc, _cc_n.get(_fallback_cc, 0)), flush=True)
     if not _fallback_cc:
+        _cstats = st.get("conn_stats") or {}
+        def _hist_tier(n):
+            # v5.54 候选排序按历史：验成功过/真连过的先（单次长者更先），
+            # 新抓到的选定国节点其次（优先入队），其余新节点靠后。
+            _e = _last_entry(n["ip"])
+            _cs = _cstats.get(n["ip"]) or {}
+            if (_e.get("ok_count") or 0) > 0 or (_cs.get("n") or 0) > 0:
+                return (0, -single_conn_sec(_cs))
+            try:
+                if _in_cc(n) and now - float(n.get("first_seen") or 0) < 900:
+                    return (1, 0.0)
+            except Exception:
+                pass
+            return (2, 0.0)
         cands.sort(key=lambda n: (0 if _in_cc(n) else 1,
                                   0 if n["ip"] in likes else 1,
                                   -_recheck(n["ip"]),
+                                  _hist_tier(n),
                                   -_no_why(n["ip"]),
                                   -_stability(n["ip"]),
                                   -float(n.get("rank", 0) or 0)))
@@ -1070,7 +1163,9 @@ def verify_round(cfg=None, limit=None):
                 if target_ip != cur_ip:
                     failed_ips.append((target_ip, why))
         # v5.12：全部写 verify_status（fav_status 只留作兼容读，不再写）。
-        _verify_write(target_ip, verified, ms, exit_ip, why, mbps, _iq)
+        _grace_kept = _verify_write(target_ip, verified, ms, exit_ip, why, mbps, _iq)
+        if _grace_kept:
+            failed_ips = [(i, w) for i, w in failed_ips if i != target_ip]  # 宽限期不淘汰
         _mark_last(target_ip, verified)
         done += 1
     # v5.8：验证不通过的节点出池（数量不重要，必须是真实能连的）。熔断：一轮里
@@ -1089,7 +1184,9 @@ def verify_round(cfg=None, limit=None):
                 if _why in NEVER_EVICT_WHYS:
                     continue
                 if _why in PERMANENT_WHYS:
-                    _evict = True
+                    # v5.54：选定国认证/配置连续 2 次才淘汰（供给薄，一次可能是误判）。
+                    _fails_p = ((_vs.get(_fip) or {}).get("fails", 0) or 0)
+                    _evict = _fails_p >= 2 if _in_cc(by_ip.get(_fip) or {}) else True
                 elif _why in EVICT_AFTER_2_WHYS:
                     _fails = ((_vs.get(_fip) or {}).get("fails", 0) or 0)
                     _evict = _fails >= 2
@@ -1097,7 +1194,9 @@ def verify_round(cfg=None, limit=None):
                     _evict = True  # 未知原因：按旧行为淘汰（宁可错杀，不留坏节点）
                 if _evict:
                     try:
-                        if evict_node(_fip): _evicted.append(_fip)
+                        # v5.54：选定国 dead 6 小时（他国仍 48 小时）。
+                        _dt = EMERGENCY_DEAD_TTL_SEC if _in_cc(by_ip.get(_fip) or {}) else None
+                        if evict_node(_fip, dead_ttl=_dt): _evicted.append(_fip)
                     except Exception: pass
             if _evicted:
                 print("[verify] 淘汰 %d 个验证不通过的节点：%s" % (len(_evicted), ",".join(_evicted)), flush=True)
@@ -1175,7 +1274,9 @@ def probe_sweep(batch=PROBE_BATCH):
         return _t(n) < cycle_start
     others = [n for n in nodes if not _in_cc(n)]
     # 选定国家轮：距上次探选定国家 >= 10 分钟（或从没探过）就先探选定国家。
-    cc_due = bool(cc) and (now - cc_last) >= PROBE_CC_INTERVAL_SEC
+    _em = (st.get("emergency") or {}) if isinstance(st, dict) else {}
+    _cc_gap = EMERGENCY_PROBE_CC_INTERVAL_SEC if (_em.get("active") and (_em.get("cc") or "").upper() == cc) else PROBE_CC_INTERVAL_SEC
+    cc_due = bool(cc) and (now - cc_last) >= _cc_gap  # v5.54 补货时 2 分钟
     cands = []
     if cc_due:
         in_cc = [n for n in nodes if _in_cc(n)]
@@ -1251,4 +1352,13 @@ def probe_loop():
             if did: print("[probe] 本轮轮探 %d 个节点" % did, flush=True)
         except Exception as ex:
             print("[probe] error:", ex, flush=True)
-        time.sleep(PROBE_INTERVAL_SEC)
+        # v5.54：补货期间轮探循环 2 分钟一轮（选定国节点少，24 并行轻探，
+        # 不加线程）；平时仍 5 分钟。
+        _gap = PROBE_INTERVAL_SEC
+        try:
+            _get_state, = gc_common._bind("get_state")
+            if ((_get_state() or {}).get("emergency") or {}).get("active"):
+                _gap = EMERGENCY_PROBE_CC_INTERVAL_SEC
+        except Exception:
+            pass
+        time.sleep(_gap)

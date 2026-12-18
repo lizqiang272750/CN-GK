@@ -1299,11 +1299,13 @@ _buf47 = _io47.StringIO()
 with _ctx47.redirect_stdout(_buf47):
     gc.verify_round({})
 starts = [ev[2] for ev in e.tun.log if ev[0] == "start_idle"]
-results.append(check("W47 fallback verifies the strongest other country first (JP x2 before GB)",
-                     starts == ["138.64.209.183", "138.64.209.184", "198.51.100.99"], str(starts)))
-results.append(check("W47 fallback logs the country it fell back to",
-                     "回落验证 JP" in _buf47.getvalue() and "主国家 US 无可用节点" in _buf47.getvalue(),
-                     repr(_buf47.getvalue())))
+# v5.54 新口径：US 已验证 0（≤2 补货中）不回落验他国，空闲槽留给 US。
+results.append(check("W47 v5.54 emergency: no fallback to other countries while US <=2",
+                     starts == [] and e.state.get("emergency", {}).get("active") is True, str(starts)))
+results.append(check("W47 v5.54 emergency state recorded",
+                     (e.state.get("emergency") or {}).get("cc") == "US"
+                     and (e.state.get("emergency") or {}).get("verified_n") == 0,
+                     str(e.state.get("emergency"))))
 
 # ---------------- W48: v5.14 — no fallback when the selected country still has a fresh verified node ----------------
 _pool48 = [node("203.0.113.21", "US", "United States", rank=900),
@@ -1399,7 +1401,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.53" in _data53.get("ticker", "")
+                     and "v5.54" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -2129,8 +2131,9 @@ _d79 = {
     "203.0.113.54|1194": _arc_entry("203.0.113.54", "US", fails=0),
 }
 _n79 = _gca.archive_prune(_d79, _now79)
-results.append(check("W79 archive_prune: 3 fails / dead >30d deleted, 2 fails and healthy kept",
-                     _n79 == 2 and "203.0.113.51|1194" not in _d79
+# v5.54：选定国 US 档案连败门槛 6，fails=3 保留；JP 死超 30 天删除。
+results.append(check("W79 archive_prune: selected-cc protected, JP dead >30d deleted",
+                     _n79 == 1 and "203.0.113.51|1194" in _d79
                      and "203.0.113.52|1194" not in _d79
                      and "203.0.113.53|1194" in _d79 and "203.0.113.54|1194" in _d79,
                      str(list(_d79.keys()))))
@@ -3192,7 +3195,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.53" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.54" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3225,7 +3228,7 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "当前 1 + 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.53" in _html123,
+                     and _block123 is True and "v5.54" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3271,7 +3274,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.53" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.54" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3364,7 +3367,7 @@ results.append(check("W129 queue: current pinned, then speed order before durati
                      and "上次连接 2小时0分" in (_rows129[2].get("conn_text") or "")
                      and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
                      and "已连接时长" in _html129 and "未实际连接过" in _html129
-                     and "v5.53" in _html129,
+                     and "v5.54" in _html129,
                      str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
 
 # ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
@@ -3480,7 +3483,7 @@ results.append(check("W133 layout: country+note folded, queue 3-line tags, stati
                      and "已连接 · 隧道已连接" in _html133
                      and "TUNNEL ACTIVE" not in _html133 and ">LIVE<" not in _html133
                      and "id=st-cause" in _html133 and "class=cause" in _html133
-                     and "v5.53" in _html133 and "v5.53" in _data133.get("ticker", ""),
+                     and "v5.54" in _html133 and "v5.54" in _data133.get("ticker", ""),
                      _html133[:800]))
 
 
@@ -3529,7 +3532,7 @@ results.append(check("W134 current card: head state+duration, meta line, 4 metri
                      and "class=cur-actions" in _card134 and "拉黑当前出口" in _card134
                      and "radar" not in _html134 and "m-livechip" not in _html134
                      and "当前隧道</span>" in _card134 and "备用隧道" not in _card134
-                     and "v5.53" in _html134,
+                     and "v5.54" in _html134,
                      _card134[:1200]))
 
 
@@ -3740,7 +3743,7 @@ results.append(check("W139 layout v5.52: stretch align, uniform gap, queue scrol
                      and ".qtag{display:inline-block" in _html138 and "font-size:13.5px" in _html138
                      and "qr.scrollTop=_qst" in _html138
                      and "margin-top:auto" not in _html138
-                     and "v5.53" in _html138
+                     and "v5.54" in _html138
                      and "健康时也会择优切换" in _html138,
                      _html138[:600]))
 
@@ -4001,7 +4004,7 @@ results.append(check("W148 actions beside current IP, no bottom actions row, gen
                      and "/disconnect" in _html138
                      and "padding:26px" in _html138
                      and "clamp(34px,5.6vw,48px)" in _html138
-                     and "v5.53" in _html138,
+                     and "v5.54" in _html138,
                      _html138[:600]))
 
 
@@ -4102,6 +4105,62 @@ results.append(check("W150e queue note explains dual priority",
                      and "可能不是上面冷备显示的第 1 位" in _html138
                      and "单次最长至少 2 小时" in _html138,
                      _html138[:600]))
+
+# ---------------- W151: v5.54 — selected-cc replenishment (emergency) mode ----------------
+_now151 = time.time()
+# 触发 ≤2（当前在哪国无关）、退出 ≥3、since 滞回保留
+results.append(check("W151 emergency trigger <=2, exit >=3, hysteresis since kept",
+                     gc.emergency_status({}, "US", 2, _now151)["active"] is True
+                     and gc.emergency_status({}, "US", 1, _now151)["level"] == "warn"
+                     and gc.emergency_status({}, "US", 0, _now151)["level"] == "bad"
+                     and gc.emergency_status({}, "US", 3, _now151) is None
+                     and gc.emergency_status({"emergency": {"cc": "US", "since": _now151 - 3600}}, "US", 2, _now151)["elapsed_sec"] == 3600
+                     and gc.emergency_status({}, "", 0, _now151) is None))
+# 复验宽限：暂时失败一次保留徽标、第二次摘、认证立即摘
+import gc_probe as _gcp151
+_prev151 = {"verified": True, "vt": _now151 - 660, "vexit": "203.0.113.21", "vms": 100}
+results.append(check("W151b recheck grace: transient once kept, auth/second removed",
+                     _gcp151._grace_until(_prev151, "exit_tcp", _now151) is not None
+                     and _gcp151._grace_until(_prev151, "local_dev", _now151) is not None
+                     and _gcp151._grace_until(_prev151, "node_auth", _now151) is None
+                     and _gcp151._grace_until(dict(_prev151, recheck_fails=1), "exit_tcp", _now151) is None
+                     and _gcp151._grace_until(dict(_prev151, vt=_now151 - 1900), "exit_tcp", _now151) is None))
+# 档案补货：只测选定国、选定国冷却 1 小时（他国仍 24 小时且被 only_cc 排除）
+import gc_archive as _gca151
+_d151 = {"203.0.113.71|1194": _arc_entry("203.0.113.71", "US", fails=1, last_probe=_now151 - 7200),
+         "138.64.209.71|1194": _arc_entry("138.64.209.71", "JP", fails=0)}
+_p151 = _gca151.archive_pick(_d151, 12, "US", _now151, emergency=True, only_cc=True)
+_p151b = _gca151.archive_pick(_d151, 12, "US", _now151)
+results.append(check("W151c archive emergency: selected-only, 1h retry gap",
+                     [k for k, e in _p151] == ["203.0.113.71|1194"]
+                     and "203.0.113.71|1194" not in [k for k, e in _p151b],
+                     str(([k for k, e in _p151], [k for k, e in _p151b]))))
+# 面板：0 个红色横幅 HTML 本身 + 构成；1 个黄色；3 个无横幅
+_st151 = {"mode": "auto", "cc": "US", "chain": ["US", "JP"],
+          "current": _cur("187.149.99.126", "MX", "Mexico"),
+          "favorites": [], "fav_status": {}, "verify_status": {},
+          "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": [],
+          "dual": {"available": True, "active_dev": "geotun0", "standby_dev": "geotun1"}}
+_api151 = render_api(_st151, pool=[US1, US2, JP])
+_html151 = render_panel(_st151, pool=[US1, US2, JP]) if "render_panel" in dir() else ""
+results.append(check("W151d panel emergency api: 0 verified bad level + composition",
+                     (_api151.get("emergency") or {}).get("level") == "bad"
+                     and "US已验证仅 0 个" in (_api151.get("emergency") or {}).get("text", "")
+                     and "已验证 0 / 轮探通" in (_api151.get("emergency") or {}).get("composition", "")
+                     and "补货中" in (_api151.get("queue") or {}).get("sum", ""),
+                     str(_api151.get("emergency"))))
+if _html151:
+    results.append(check("W151e panel emergency banner html itself (bad class)",
+                         "id=m-emergency" in _html151 and "alert sw sw-bad' id=m-emergency" in _html151
+                         and "补货验证中" in _html151 and "v5.54" in _html151))
+# 择优保位：已验证 ≤2 时不择优（_upgrade_env 默认当前+队首共 2 个已验证）
+e = _upgrade_env()
+del e.state["verify_status"]["203.0.113.21"]  # 只剩当前+队首 2 个已验证
+results.append(check("W151f upgrade paused while selected verified <=2",
+                     gc._upgrade_check({}) is False
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.22",
+                     str(e.state.get("current"))))
+
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

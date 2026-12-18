@@ -58,6 +58,13 @@ ARCHIVE_BATCH = 4               # 正常时每轮重测的档案节点数
 ARCHIVE_BATCH_DOWN = 12         # 源头中断时每轮重测数
 ARCHIVE_STEP_GAP_SEC = 300      # 档案重测节流：每轮（5 分钟）最多跑一次
 ARCHIVE_RETRY_GAP_SEC = 86400   # 冷却：24 小时内刚失败过的不重复测
+# v5.54：补货模式下选定国档案加速（只加速选定国，他国档案节奏不变，
+# 更稳妥：不把空闲槽时间浪费在兜底国家上）。
+ARCHIVE_BATCH_EMERGENCY = 12        # 补货时每轮重测的选定国档案数
+ARCHIVE_STEP_GAP_EMERGENCY_SEC = 60  # 补货时档案重测节流（1 分钟）
+ARCHIVE_RETRY_GAP_EMERGENCY_SEC = 3600  # 补货时选定国档案失败冷却（1 小时）
+ARCHIVE_MAX_FAILS_SELECTED = 6      # v5.54：选定国档案连败删除门槛（稀缺资产）
+ARCHIVE_DEAD_TTL_SELECTED_SEC = 7776000  # v5.54：选定国档案保留 90 天
 ARCHIVE_MAX_FAILS = 3           # 连续 3 次重测失败 → 永久删除
 ARCHIVE_DEAD_TTL_SEC = 2592000  # 死超过 30 天没活过 → 永久删除
 ARCHIVE_24H_SEC = 86400         # 复活率的滑动窗口（最近 24 小时）
@@ -279,6 +286,11 @@ def archive_prune(data, now):
     - 连续 3 次重测失败 → 永久删除；
     - 死超过 30 天没活过 → 永久删除；
     - 超过硬上限 10000 → 删最差的（安全网；正常上限 5000 由新增时保证）。"""
+    try:
+        _gs, = gc_common._bind("get_state")
+        _sel = (((_gs() or {}).get("cc") or "").strip().upper())
+    except Exception:
+        _sel = ""
     n = 0
     for k in list(data.keys()):
         e = data[k]
@@ -291,7 +303,10 @@ def archive_prune(data, now):
             last_alive = float(last_alive)
         except Exception:
             last_alive = 0.0
-        if fails >= ARCHIVE_MAX_FAILS or (now - last_alive > ARCHIVE_DEAD_TTL_SEC):
+        _is_sel = bool(_sel) and (e.get("cc") or "").upper() == _sel
+        _mf = ARCHIVE_MAX_FAILS_SELECTED if _is_sel else ARCHIVE_MAX_FAILS
+        _dt = ARCHIVE_DEAD_TTL_SELECTED_SEC if _is_sel else ARCHIVE_DEAD_TTL_SEC
+        if fails >= _mf or (now - last_alive > _dt):
             del data[k]
             n += 1
     if len(data) > ARCHIVE_HARD_MAX:
@@ -299,7 +314,7 @@ def archive_prune(data, now):
     return n
 
 
-def archive_pick(data, batch, cc, now):
+def archive_pick(data, batch, cc, now, emergency=False, only_cc=False):
     """挑本轮要重测的档案节点（纯函数，不读盘不写盘）。
     优先：(1) 美国节点先测；(2) 以前稳定分高、活得久的（ok_count 多、
     最后一次活着近）；(3) 好久没测过的轮着来（同等条件下 last_probe 越小越先）。
@@ -319,7 +334,11 @@ def archive_pick(data, batch, cc, now):
             last_probe = float(last_probe)
         except Exception:
             last_probe = 0.0
-        if fails > 0 and last_probe and now - last_probe < ARCHIVE_RETRY_GAP_SEC:
+        _is_sel = bool(cc) and (e.get("cc") or "").upper() == (cc or "").upper()
+        if only_cc and not _is_sel:
+            continue  # v5.54：补货期间档案只测选定国
+        _gap = ARCHIVE_RETRY_GAP_EMERGENCY_SEC if (emergency and _is_sel) else ARCHIVE_RETRY_GAP_SEC
+        if fails > 0 and last_probe and now - last_probe < _gap:
             continue
         cands.append((k, e))
 
