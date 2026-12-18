@@ -1399,7 +1399,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.50" in _data53.get("ticker", "")
+                     and "v5.51" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -3192,7 +3192,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.50" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.51" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3225,7 +3225,7 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "当前 1 + 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.50" in _html123,
+                     and _block123 is True and "v5.51" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3271,7 +3271,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.50" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.51" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3364,7 +3364,7 @@ results.append(check("W129 queue: current pinned, then duration order (good>no-h
                      and "上次连接 2小时0分" in (_rows129[1].get("conn_text") or "")
                      and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
                      and "已连接时长" in _html129 and "未实际连接过" in _html129
-                     and "v5.50" in _html129,
+                     and "v5.51" in _html129,
                      str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
 
 # ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
@@ -3480,7 +3480,7 @@ results.append(check("W133 layout: country+note folded, queue 3-line tags, stati
                      and "已连接 · 隧道已连接" in _html133
                      and "TUNNEL ACTIVE" not in _html133 and ">LIVE<" not in _html133
                      and "id=st-cause" in _html133 and "class=cause" in _html133
-                     and "v5.50" in _html133 and "v5.50" in _data133.get("ticker", ""),
+                     and "v5.51" in _html133 and "v5.51" in _data133.get("ticker", ""),
                      _html133[:800]))
 
 
@@ -3529,7 +3529,7 @@ results.append(check("W134 current card: head state+duration, meta line, 4 metri
                      and "class=cur-actions" in _card134 and "拉黑当前出口" in _card134
                      and "radar" not in _html134 and "m-livechip" not in _html134
                      and "当前隧道</span>" in _card134 and "备用隧道" not in _card134
-                     and "v5.50" in _html134,
+                     and "v5.51" in _html134,
                      _card134[:1200]))
 
 
@@ -3564,17 +3564,17 @@ _st135 = {"mode": "auto", "cc": "US", "chain": ["US"],
           "watch_hits": [], "likes": []}
 _rows135 = (render_api(_st135, pool=[US1, US2, US3]).get("queue", {}) or {}).get("rows") or []
 _html135 = render_panel(_st135, pool=[US1, US2, US3])
-results.append(check("W135 sort: longest-session weight, cap, neutral exploration, stability before speed",
+results.append(check("W135 sort v5.51: speed before stability when single/ipqc tied",
                      _sA135 > _sB135
                      and _sCap1_135 == _sCap30_135 and _sCap1_135 < _sRep135
                      and _sBad135 < gc.conn_stats_score(None)
                      and gc.stability_score(None) == 0.5 and gc.stability_score("x") == 0.5
                      and gc.stability_score(1.7) == 1.0 and gc.stability_score(-0.2) == 0.0
-                     and [r.get("ip") for r in _rows135] == ["203.0.113.22", "203.0.113.21", "203.0.113.23"]
-                     and "最长一次连多久权重最高" in _html135
-                     and "探针稳定分高的靠前" in _html135,
+                     and [r.get("ip") for r in _rows135] == ["203.0.113.22", "203.0.113.23", "203.0.113.21"]
+                     and "单次连接时长最长者优先" in _html135
+                     and "再速度快者优先，再稳定分高者优先" in _html135,
                      str((_sA135, _sB135, _sCap1_135, _sRep135, [r.get("ip") for r in _rows135]))))
-# 自动切换同口径：都无连接历史时稳定分高者先试，哪怕速度慢。
+# 自动切换同口径：单次/ipqc 都相同时速度快者先试（稳定只排第四）。
 e = Env(pool=[US1, US2, US3], dual=True); e.install()
 write_json("probe.json", {"203.0.113.21": {"ok": True, "ms": 40, "t": int(time.time()), "up": 0.95},
                           "203.0.113.23": {"ok": True, "ms": 40, "t": int(time.time()), "up": 0.40}})
@@ -3591,13 +3591,13 @@ e.set_current(US2)
 e.state["current"]["session_start_ts"] = time.time() - 600
 e.tun.ok_ips = {"203.0.113.21", "203.0.113.22", "203.0.113.23"}
 e.tun.exit_ok_ips = {"203.0.113.21", "203.0.113.22", "203.0.113.23"}
-e.exit_map["default"] = {"status": "success", "query": "203.0.113.21",
+e.exit_map["default"] = {"status": "success", "query": "203.0.113.23",
                          "countryCode": "US", "country": "United States",
                          "isp": "Test ISP"}
 _ok135 = gc.connect_node({}, None, "US", exclude_ip="203.0.113.22")
-results.append(check("W135b auto-switch: stability-high verified first when duration tied",
+results.append(check("W135b auto-switch v5.51: fastest verified first when single/ipqc tied",
                      _ok135 is True
-                     and (e.state.get("current") or {}).get("ip") == "203.0.113.21",
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.23",
                      str((e.state.get("current"), e.events[-5:]))))
 
 
@@ -3720,17 +3720,18 @@ _st138 = {"mode": "auto", "cc": "US", "chain": ["US"],
           "watch_hits": [], "likes": []}
 _rows138 = (render_api(_st138, pool=[US1, US2, US3]).get("queue", {}) or {}).get("rows") or []
 _html138 = render_panel(_st138, pool=[US1, US2, US3])
-results.append(check("W138 queue: stability 100% beats 61% on duration micro-diff; 8h still dominates",
-                     [r.get("ip") for r in _rows138] == ["203.0.113.22", "203.0.113.23", "203.0.113.21"]
-                     and gc.stable_long_score(gc.conn_stats_score(
-                         {"n": 1, "total_sec": 28800, "max_sec": 28800, "last_sec": 28800}), 0.61)
-                         > gc.stable_long_score(gc.conn_stats_score(None), 1.0)
-                     and "综合分=时长分+20×稳定分" in _html138,
+results.append(check("W138 queue v5.51: single duration strict first, micro-diff not compensated",
+                     [r.get("ip") for r in _rows138] == ["203.0.113.22", "203.0.113.21", "203.0.113.23"]
+                     and gc.single_conn_sec(None) == 1800
+                     and gc.single_conn_sec({"n": 1, "max_sec": 28800}) == 28800
+                     and gc.ipqc_sort_score({"ipqc": {"status": "unknown"}}) == 90
+                     and gc.ipqc_sort_score({}) == 90
+                     and "排序顺序：点赞优先，其次单次连接时长最长者优先，再 ipqc 评分高者优先" in _html138,
                      str([r.get("ip") for r in _rows138])))
 
 
 # ---------------- W139: v5.47 — equal-height grid, uniform spacing, upgrade note ----------------
-results.append(check("W139 layout v5.50: stretch align, uniform gap, queue scroll, slightly bigger",
+results.append(check("W139 layout v5.51: stretch align, uniform gap, queue scroll, slightly bigger",
                      "align-items:stretch" in _html138 and ".grid>.card{margin:0" in _html138
                      and "gap:18px;justify-content:space-between" in _html138
                      and "#q-rows{flex:1 1 auto;min-height:0;max-height:500px;overflow-y:auto" in _html138
@@ -3739,7 +3740,7 @@ results.append(check("W139 layout v5.50: stretch align, uniform gap, queue scrol
                      and ".qtag{display:inline-block" in _html138 and "font-size:13.5px" in _html138
                      and "qr.scrollTop=_qst" in _html138
                      and "margin-top:auto" not in _html138
-                     and "v5.50" in _html138
+                     and "v5.51" in _html138
                      and "健康时也会择优切换" in _html138,
                      _html138[:600]))
 
@@ -3991,7 +3992,7 @@ results.append(check("W147 manual again overwrites pick; disconnect clears it",
                           e.state.get("manual_pick"), e.events[-5:]))))
 
 
-# ---------------- W148: v5.50 — buttons beside current node, generous layout ----------------
+# ---------------- W148: v5.51 — buttons beside current node, generous layout ----------------
 results.append(check("W148 actions beside current IP, no bottom actions row, generous sizing",
                      "cur-iprow" in _html138 and "cur-actions" in _html138
                      and _html138.index("<div class=cur-actions>") < _html138.index("<div class=cur-meta>")
@@ -4000,8 +4001,52 @@ results.append(check("W148 actions beside current IP, no bottom actions row, gen
                      and "/disconnect" in _html138
                      and "padding:26px" in _html138
                      and "clamp(34px,5.6vw,48px)" in _html138
-                     and "v5.50" in _html138,
+                     and "v5.51" in _html138,
                      _html138[:600]))
+
+
+# ---------------- W149: v5.51 — lexicographic priority: single > ipqc > speed > stability ----------------
+def _k149(single, ipqc, mbps, stab, liked=False):
+    ent = {"n": 1, "max_sec": single} if single is not None else None
+    rec = {"ipqc": {"status": "pass", "score": ipqc}} if ipqc is not None else {"ipqc": {"status": "unknown"}}
+    return gc.node_priority_key(liked, ent, rec, mbps, stab, 50, 1)
+results.append(check("W149 lexicographic: single beats ipqc, ipqc beats speed, speed beats stability",
+                     # 单次长但 ipqc 低/速度慢/稳定低，仍胜
+                     _k149(28800, 90, 1, 0.1) < _k149(3600, 100, 99, 1.0)
+                     # 单次同，ipqc 高胜（哪怕速度慢稳定低）
+                     and _k149(3600, 100, 1, 0.1) < _k149(3600, 95, 99, 1.0)
+                     # 单次+ipqc 同，速度快胜（哪怕稳定低）
+                     and _k149(3600, 100, 50, 0.1) < _k149(3600, 100, 10, 1.0)
+                     # 前三同，稳定高胜
+                     and _k149(3600, 100, 50, 1.0) < _k149(3600, 100, 50, 0.5)
+                     # 无历史中性 30 分钟：压不过 8 小时、排在 8 分钟实测前
+                     and _k149(28800, 90, 1, 0.1) < _k149(None, 100, 99, 1.0) < _k149(480, 100, 99, 1.0)
+                     # ipqc 未核验=90：不压已知 100
+                     and _k149(3600, 100, 1, 0.1) < _k149(3600, None, 99, 1.0)
+                     # 点赞最优先保留
+                     and _k149(480, 90, 1, 0.1, liked=True) < _k149(28800, 100, 99, 1.0),
+                     ""))
+# 队列渲染同口径：21 单次 8h ipqc90 慢，23 单次 1h ipqc100 快 -> 21 在前
+_now149 = time.time()
+write_json("probe.json", {"203.0.113.21": {"ok": True, "ms": 40, "t": int(_now149), "up": 0.1},
+                          "203.0.113.23": {"ok": True, "ms": 40, "t": int(_now149), "up": 1.0}})
+_st149 = dict(_st138)
+_st149["verify_status"] = {
+    "203.0.113.21": {"verified": True, "vt": _now149, "vms": 50, "mbps": 1,
+                     "vexit": "203.0.113.21", "ipqc": {"status": "pass", "score": 90}},
+    "203.0.113.22": {"verified": True, "vt": _now149, "vms": 60, "mbps": 50,
+                     "vexit": "203.0.113.22"},
+    "203.0.113.23": {"verified": True, "vt": _now149, "vms": 50, "mbps": 99,
+                     "vexit": "203.0.113.23", "ipqc": {"status": "pass", "score": 100}}}
+_st149["conn_stats"] = {
+    "203.0.113.21": {"n": 1, "total_sec": 28800, "max_sec": 28800, "last_sec": 28800,
+                     "last_end_ts": _now149, "last_reason": "manual_switch"},
+    "203.0.113.23": {"n": 1, "total_sec": 3600, "max_sec": 3600, "last_sec": 3600,
+                     "last_end_ts": _now149, "last_reason": "manual_switch"}}
+_rows149 = (render_api(_st149, pool=[US1, US2, US3]).get("queue", {}) or {}).get("rows") or []
+results.append(check("W149b queue render: 8h ipqc90 slow before 1h ipqc100 fast",
+                     [r.get("ip") for r in _rows149] == ["203.0.113.22", "203.0.113.21", "203.0.113.23"],
+                     str([r.get("ip") for r in _rows149])))
 
 
 print()

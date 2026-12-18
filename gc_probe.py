@@ -5,7 +5,7 @@ import base64, csv, hashlib, io, ipaddress, json, math, os, random, re
 import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, PROBE_CC_INTERVAL_SEC, PROBE_UP_ALPHA, PROBE_MSA_ALPHA, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json, is_oracle_exit, register_mode, is_blacklisted, IPQC_MIN_SCORE, IPQC_CACHE_TTL_SEC, IPQC_FAIL_CACHE_SEC, IPQC_TIMEOUT_SEC, IPQC_MAX_BYTES, IPQC_CACHE_MAX, conn_stats_score, stability_score, stable_long_score
+from gc_common import FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, PROBE_CC_INTERVAL_SEC, PROBE_UP_ALPHA, PROBE_MSA_ALPHA, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json, is_oracle_exit, register_mode, is_blacklisted, IPQC_MIN_SCORE, IPQC_CACHE_TTL_SEC, IPQC_FAIL_CACHE_SEC, IPQC_TIMEOUT_SEC, IPQC_MAX_BYTES, IPQC_CACHE_MAX, conn_stats_score, stability_score, stable_long_score, node_priority_key, single_conn_sec
 try:
     from gc_archive import ARCHIVE_BATCH, ARCHIVE_BATCH_DOWN, ARCHIVE_STEP_GAP_SEC
 except Exception:
@@ -540,8 +540,8 @@ def _prewarm_top(cfg):
         mb = (vstat.get(ip) or {}).get("mbps")
         return float(mb) if isinstance(mb, (int, float)) else -1.0
 
-    # v5.46：预热队首与冷备队列/自动切换同一排序（点赞>稳定长连综合分>
-    # 时长>稳定>速度>延时>评分）。旧口径点赞>速度>延时没跟 v5.43/v5.45
+    # v5.51：预热队首与冷备队列/自动切换同一排序（点赞>单次时长>ipqc>
+    # 速度>稳定>延时>rank）。旧口径点赞>速度>延时没跟 v5.43/v5.45
     # 更新，预热的常不是队首，切换时只能停掉重建、加速落空。
     _cstats_w = st.get("conn_stats") or {}
     try:
@@ -563,10 +563,9 @@ def _prewarm_top(cfg):
              and (not cc_cfg or (n.get("cc") or "").upper() == cc_cfg)]
     if not cands:
         return False
-    cands.sort(key=lambda n: (0 if n["ip"] in likeset else 1,
-                              -stable_long_score(_wdur(n["ip"]), _wstab(n["ip"])),
-                              -_wdur(n["ip"]), -_wstab(n["ip"]), -_mbps(n["ip"]),
-                              _vms(n["ip"]), -float(n.get("rank", 0) or 0)))
+    cands.sort(key=lambda n: node_priority_key(
+        n["ip"] in likeset, _cstats_w.get(n["ip"]), vstat.get(n["ip"]),
+        _mbps(n["ip"]), _wstab(n["ip"]), _vms(n["ip"]), n.get("rank")))
     top = cands[0]
     # 空闲槽已连着队首：不用重建（已预热）。
     try:

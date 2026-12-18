@@ -289,16 +289,16 @@ SESSION_MAX_SEC = 30 * 86400      # 单次时长 sanity 封顶（防时钟跳变
 # 节点时，主动切过去（此前只在断开/不稳/ipqc 不合格时切换，健康时
 # 8 小时节点只能干等）。门槛故意保守，防乒乓、防为小差距折腾出口：
 # 队首最长单次 ≥2 小时（硬证据，不是中性分/速度撑起来的“优”），且
-# 稳定长连综合分 ≥ 当前 3 倍且至少高 60 分钟当量（当前分含本次会话
-# 已连时长，不会把已证明能长连的当前节点切走）；当前会话至少连满
+# 单次时长 ≥ 当前有效单次（历史最长与本次已连取大）3 倍且至少长
+# 1 小时（不会把已证明能长连的当前节点切走）；当前会话至少连满
 # 3 分钟；两次择优切换间隔 ≥30 分钟（失败也计冷却，防反复试坏队首）；
 # 评估最多每 5 分钟一次，复用健康检查循环，不加线程/定时器。
 UPGRADE_CHECK_INTERVAL_SEC = 300
 UPGRADE_COOLDOWN_SEC = 1800
 UPGRADE_MIN_SESSION_SEC = 180
 UPGRADE_HEAD_MAX_SEC = 7200
-UPGRADE_SCORE_RATIO = 3.0
-UPGRADE_SCORE_MIN_GAP = 60.0
+UPGRADE_SINGLE_RATIO = 3.0     # v5.51：队首单次须为当前有效单次的 3 倍
+UPGRADE_SINGLE_MIN_GAP_SEC = 3600  # 且至少长 1 小时
 
 # v5.47：手动选择没有时限。用户手动切到某节点后，择优/自动回切等
 # “健康时主动换更好节点”的逻辑永久暂停，直到该节点断开/不稳/ipqc
@@ -530,6 +530,46 @@ def stable_long_score(dur_score, stab):
         return float(dur_score) + 20.0 * float(stab)
     except Exception:
         return CONN_STATS_NEUTRAL_MIN
+
+
+# v5.51：排序严格词典序（用户口径）：点赞 > 单次连接时长 > ipqc 评分
+# > 速度 > 稳定分 > 验证延时 > rank。不再合成综合分互相抵偿。
+SINGLE_NEUTRAL_SEC = 1800      # 无历史单次按 30 分钟中性：排在真长连后、
+                               # 短命实测（<30 分钟）前，保留探索位不垫底
+IPQC_NEUTRAL_SCORE = 90.0      # ipqc 未核验按合格线 90 中性：不压已知高分
+
+def single_conn_sec(ent):
+    """单次连接时长排序值（秒）：有历史取最长单次，无历史中性 30 分钟。"""
+    if isinstance(ent, dict):
+        try:
+            if int(ent.get("n") or 0) > 0:
+                return max(0.0, float(ent.get("max_sec") or 0))
+        except Exception:
+            pass
+    return float(SINGLE_NEUTRAL_SEC)
+
+def ipqc_sort_score(rec):
+    """ipqc 评分排序值：已核验取纯净度分；未核验/无记录按 90 中性；
+    不合格取实际分（无分按 0，本来就没徽标不进队列）。"""
+    iq = rec.get("ipqc") if isinstance(rec, dict) else None
+    if isinstance(iq, dict) and iq.get("status") in ("pass", "fail"):
+        try:
+            return float(iq.get("score"))
+        except Exception:
+            return 0.0 if iq.get("status") == "fail" else IPQC_NEUTRAL_SCORE
+    return IPQC_NEUTRAL_SCORE
+
+def node_priority_key(liked, ent, ipqc_rec, mbps, stability, vms, rank):
+    """全路径统一排序键（升序）：点赞、单次时长、ipqc、速度、稳定、
+    验证延时、rank。mbps 缺失传 -1、vms 缺失传 inf、stability 已中性化。"""
+    try: mb = float(mbps)
+    except Exception: mb = -1.0
+    try: vm = float(vms)
+    except Exception: vm = float("inf")
+    try: rk = float(rank or 0)
+    except Exception: rk = 0.0
+    return (0 if liked else 1, -single_conn_sec(ent), -ipqc_sort_score(ipqc_rec),
+            -mb, -stability_score(stability), vm, -rk)
 
 
 def conn_stats_text(ent):

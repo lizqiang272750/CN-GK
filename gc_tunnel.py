@@ -6,7 +6,7 @@ import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, session_elapsed_sec, fmt_duration, UPGRADE_CHECK_INTERVAL_SEC, UPGRADE_COOLDOWN_SEC, UPGRADE_MIN_SESSION_SEC, UPGRADE_HEAD_MAX_SEC, UPGRADE_SCORE_RATIO, UPGRADE_SCORE_MIN_GAP, manual_pick_ip, is_manual_pick, set_manual_pick, clear_manual_pick
+from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, node_priority_key, single_conn_sec, session_elapsed_sec, fmt_duration, UPGRADE_CHECK_INTERVAL_SEC, UPGRADE_COOLDOWN_SEC, UPGRADE_MIN_SESSION_SEC, UPGRADE_HEAD_MAX_SEC, UPGRADE_SINGLE_RATIO, UPGRADE_SINGLE_MIN_GAP_SEC, manual_pick_ip, is_manual_pick, set_manual_pick, clear_manual_pick
 from gc_nodes import rank_score, hist_get
 from gc_probe import _dev_mark, _dev_table, _verify_write, fav_verify, WHY_TEXT, ipqc_check, get_probe
 
@@ -1075,8 +1075,8 @@ def _primary_ready(chain):
             return v.get("verified") is True and (now - float(v.get("vt", 0) or 0)) < FAV_VERIFY_TTL_SEC
         except Exception:
             return False
-    # v5.46：回切目标与冷备队列同一顺序（点赞>稳定长连综合分>时长>稳定>
-    # 速度>验证延时>评分），排第一的就是队列队首，不再只按验证延时。
+    # v5.51：回切目标与冷备队列同一顺序（点赞>单次>ipqc>速度>稳定>延时>
+    # rank），排第一的就是队列队首。
     def _pvms(ip):
         _vm = (vstat.get(ip) or {}).get("vms")
         return float(_vm) if isinstance(_vm, (int, float)) else float("inf")
@@ -1094,10 +1094,9 @@ def _primary_ready(chain):
         return float(_mb) if isinstance(_mb, (int, float)) else -1.0
     _ready = sorted([n for n in _cc_nodes if _fresh_verified(n)
                      and not is_blacklisted(n["ip"], (vstat.get(n["ip"]) or {}).get("vexit"))],
-                    key=lambda n: (0 if n["ip"] in likes else 1,
-                                   -stable_long_score(_pdur(n["ip"]), _pstab(n["ip"])),
-                                   -_pdur(n["ip"]), -_pstab(n["ip"]), -_pmbps(n["ip"]),
-                                   _pvms(n["ip"]), -float(n.get("rank", 0) or 0)))
+                    key=lambda n: node_priority_key(
+                        n["ip"] in likes, _cstats_p.get(n["ip"]), vstat.get(n["ip"]),
+                        _pmbps(n["ip"]), _pstab(n["ip"]), _pvms(n["ip"]), n.get("rank")))
     if _ready:
         return _ready[0]
     hist = get_history()
@@ -1299,13 +1298,11 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
             # （该国已验证数多、最高评分高）排进回落段。点赞只是偏好。
             by_ip = {n["ip"]: n for n in nodes}
             def _vkey(n):
-                # v5.46：已验证节点排序与冷备队列统一口径——点赞优先，其次
-                # 稳定长连综合分（时长分+20×稳定分），再时长分、稳定分、
-                # 速度降序、验证延时升序，评分作平局。
-                return (0 if n["ip"] in likeset else 1,
-                        -stable_long_score(_vdur0(n["ip"]), _vstab0(n["ip"])),
-                        -_vdur0(n["ip"]), -_vstab0(n["ip"]), -_vmbps0(n["ip"]),
-                        _vms0(n["ip"]), -float(n.get("rank", 0) or 0))
+                # v5.51：已验证节点排序与冷备队列统一词典序——点赞 > 单次
+                # 时长 > ipqc > 速度 > 稳定 > 验证延时 > rank。
+                return node_priority_key(
+                    n["ip"] in likeset, _cstats0.get(n["ip"]), _vs0.get(n["ip"]),
+                    _vmbps0(n["ip"]), _vstab0(n["ip"]), _vms0(n["ip"]), n.get("rank"))
             _verified_nodes = [n for n in nodes if _is_verified(n["ip"])]
             _chain0 = auto_chain() if not cc_hint else []
             # 选定国优先看 state['cc']（选择器/模式表单设的），没有才看链首。
@@ -1315,12 +1312,11 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                 ver_in = sorted([n for n in _verified_nodes if n["cc"] == _cc_sel], key=_vkey)
                 ver_out = sorted([n for n in _verified_nodes if n["cc"] != _cc_sel],
                                  key=lambda n: (-_vcc_cnt.get(n["cc"], 0),
-                                                -_vcc_best.get(n["cc"], 0.0),
-                                                0 if n["ip"] in likeset else 1,
-                                                -stable_long_score(_vdur0(n["ip"]), _vstab0(n["ip"])),
-                                                -_vdur0(n["ip"]), -_vstab0(n["ip"]), -_vmbps0(n["ip"]),
-                                                _vms0(n["ip"]),
-                                                -float(n.get("rank", 0) or 0)))
+                                                -_vcc_best.get(n["cc"], 0.0))
+                                 + node_priority_key(
+                                     n["ip"] in likeset, _cstats0.get(n["ip"]),
+                                     _vs0.get(n["ip"]), _vmbps0(n["ip"]),
+                                     _vstab0(n["ip"]), _vms0(n["ip"]), n.get("rank")))
             else:
                 ver_in, ver_out = sorted(_verified_nodes, key=_vkey), []
             verset = {n["ip"] for n in ver_in} | {n["ip"] for n in ver_out}
@@ -1691,11 +1687,10 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
             ver_fbs.sort(key=lambda n: (0 if (n.get("cc") or "").upper() == _tcc else 1,
                                         -_vcc_cnt.get((n.get("cc") or "").upper(), 0),
                                         -_vcc_best.get((n.get("cc") or "").upper(), 0.0),
-                                        0 if n["ip"] in likeset else 1,
-                                        -stable_long_score(_vdur0(n["ip"]), _vstab0(n["ip"])),
-                                        -_vdur0(n["ip"]), -_vstab0(n["ip"]), -_vmbps0(n["ip"]),
-                                        _vms0(n["ip"]),
-                                        -float(n.get("rank", 0) or 0)))
+                                        ) + node_priority_key(
+                                            n["ip"] in likeset, _cstats0.get(n["ip"]),
+                                            _vs0.get(n["ip"]), _vmbps0(n["ip"]),
+                                            _vstab0(n["ip"]), _vms0(n["ip"]), n.get("rank")))
             for cand in ver_fbs:
                 if _over_budget(): break
                 if try_one(cand):
@@ -1723,11 +1718,10 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
             ver_fbs.sort(key=lambda n: (0 if (n.get("cc") or "").upper() == _tcc else 1,
                                         -_vcc_cnt.get((n.get("cc") or "").upper(), 0),
                                         -_vcc_best.get((n.get("cc") or "").upper(), 0.0),
-                                        0 if n["ip"] in likeset else 1,
-                                        -stable_long_score(_vdur0(n["ip"]), _vstab0(n["ip"])),
-                                        -_vdur0(n["ip"]), -_vstab0(n["ip"]), -_vmbps0(n["ip"]),
-                                        _vms0(n["ip"]),
-                                        -float(n.get("rank", 0) or 0)))
+                                        ) + node_priority_key(
+                                            n["ip"] in likeset, _cstats0.get(n["ip"]),
+                                            _vs0.get(n["ip"]), _vmbps0(n["ip"]),
+                                            _vstab0(n["ip"]), _vms0(n["ip"]), n.get("rank")))
             rest = [n for n in nodes
                     if not _is_verified(n["ip"]) and n["ip"] != target["ip"]
                     and (prev is None or n["ip"] != prev["ip"])
@@ -2166,9 +2160,9 @@ def _upgrade_check(cfg):
       ≥ UPGRADE_COOLDOWN_SEC（失败也计冷却）；
     - 队首 = 选定国新鲜已验证（30 分钟徽标）、未拉黑、非回切排除期，
       按冷备队列同一排序排第一；
-    - 队首最长单次 ≥ UPGRADE_HEAD_MAX_SEC，且稳定长连综合分
-      ≥ 当前 UPGRADE_SCORE_RATIO 倍且至少高 UPGRADE_SCORE_MIN_GAP。
-      当前分把本次会话已连时长算进去（当前已连越久越难被换掉）；
+    - 队首最长单次 ≥ UPGRADE_HEAD_MAX_SEC，且单次时长 ≥ 当前有效单次
+      （历史最长与本次已连取大）UPGRADE_SINGLE_RATIO 倍、至少长
+      UPGRADE_SINGLE_MIN_GAP_SEC（当前已连越久越难被换掉）；
     - 当前被点赞而队首没被点赞时不切（用户偏好优先）。
     切换走 connect_node 点名试连 + keep_current_on_fail：队首连不上
     就留在当前（双隧道零断网、单隧道只回切原节点），不顺延其他冷备。
@@ -2211,14 +2205,8 @@ def _upgrade_check(cfg):
     excl_ips = {ip for ip, until in excl.items()
                 if isinstance(until, (int, float)) and until > now}
 
-    def _dur(ip):
-        return conn_stats_score(cstats.get(ip))
-
     def _stab(ip):
         return stability_score((probe.get(ip) or {}).get("up"))
-
-    def _score(ip):
-        return stable_long_score(_dur(ip), _stab(ip))
 
     def _vms(ip):
         vm = (vstat.get(ip) or {}).get("vms")
@@ -2242,10 +2230,10 @@ def _upgrade_check(cfg):
              and not is_blacklisted(n["ip"], (vstat.get(n["ip"]) or {}).get("vexit"))]
     if not cands:
         return False
-    cands.sort(key=lambda n: (0 if n["ip"] in likeset else 1,
-                              -_score(n["ip"]), -_dur(n["ip"]), -_stab(n["ip"]),
-                              -_mbps(n["ip"]), _vms(n["ip"]),
-                              -float(n.get("rank", 0) or 0)))
+    # v5.51：队首判定与队列同一词典序（点赞>单次>ipqc>速度>稳定>延时）。
+    cands.sort(key=lambda n: node_priority_key(
+        n["ip"] in likeset, cstats.get(n["ip"]), vstat.get(n["ip"]),
+        _mbps(n["ip"]), _stab(n["ip"]), _vms(n["ip"]), n.get("rank")))
     head = cands[0]
     if cur_ip in likeset and head["ip"] not in likeset:
         return False
@@ -2256,28 +2244,23 @@ def _upgrade_check(cfg):
         head_max = 0
     if head_max < UPGRADE_HEAD_MAX_SEC:
         return False
-    # 当前分含本次会话：把已连时长并进历史再算，当前连得越久越难被换。
-    cur_ent = dict(cstats.get(cur_ip) or {})
+    # v5.51：触发只看单次时长差距——当前有效单次 = 历史最长与本次已连
+    # 取大（当前连得越久越难被换）；队首须 ≥2 小时（上）、≥当前 3 倍
+    # 且至少长 1 小时。ipqc/速度/稳定只决定谁是队首，不抵偿时长差距。
+    cur_ent = cstats.get(cur_ip) or {}
     try:
-        _n = int(cur_ent.get("n") or 0)
-        cur_ent = {"n": _n + 1,
-                   "total_sec": int(cur_ent.get("total_sec") or 0) + int(elapsed),
-                   "max_sec": max(int(cur_ent.get("max_sec") or 0), int(elapsed)),
-                   "last_sec": int(elapsed)}
+        cur_single = max(int(cur_ent.get("max_sec") or 0), int(elapsed))
     except Exception:
-        cur_ent = {"n": 1, "total_sec": int(elapsed),
-                   "max_sec": int(elapsed), "last_sec": int(elapsed)}
-    cur_score = stable_long_score(conn_stats_score(cur_ent), _stab(cur_ip))
-    head_score = _score(head["ip"])
-    if (head_score < cur_score * UPGRADE_SCORE_RATIO
-            or head_score - cur_score < UPGRADE_SCORE_MIN_GAP):
+        cur_single = int(elapsed)
+    if (head_max < cur_single * UPGRADE_SINGLE_RATIO
+            or head_max - cur_single < UPGRADE_SINGLE_MIN_GAP_SEC):
         return False
     # 先写冷却再尝试：失败也进冷却，防每轮评估都撞同一个坏队首。
     st2 = get_state(); st2["last_upgrade_switch"] = now; set_state(st2)
-    add_event("择优切换：冷备队首 %s 单次最长连过 %s（综合分 %.0f），"
-              "显著优于当前 %s（已连 %s，综合分 %.0f），主动切换"
-              % (head["ip"], fmt_duration(head_max), head_score,
-                 cur_ip, fmt_duration(elapsed), cur_score))
+    add_event("择优切换：冷备队首 %s 单次最长连过 %s，显著优于当前 %s"
+              "（有效单次 %s），主动切换"
+              % (head["ip"], fmt_duration(head_max),
+                 cur_ip, fmt_duration(cur_single)))
     ok = connect_node(cfg, head, expect_current_ip=cur_ip,
                       end_reason="upgrade_switch", keep_current_on_fail=True)
     if ok:
