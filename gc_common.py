@@ -285,18 +285,20 @@ CONN_STATS_TTL_SEC = 90 * 86400   # 90 天没再连过的节点统计删掉
 CONN_STATS_NEUTRAL_MIN = 30.0     # 无历史节点的中性时长分（分钟当量，探索位）
 SESSION_MAX_SEC = 30 * 86400      # 单次时长 sanity 封顶（防时钟跳变记出天文数字）
 
-# v5.52：择优升级切换——当前节点健康但冷备队首速度显著更快时主动
-# 切过去（此前只在断开/不稳/ipqc 不合格时切换）。门槛故意保守，
-# 防乒乓、防为小差距折腾出口：队首须有实测速度，且 ≥ 当前速度
-# 2 倍并至少快 10 Mbps；当前无速度数据按中性 5 Mbps 算（队首须
-# ≥15 Mbps 才切，不凭未知乱切）；当前会话至少连满 3 分钟；两次
-# 择优间隔 ≥30 分钟（失败也计冷却）；评估最多每 5 分钟一次，
-# 复用健康检查循环，不加线程/定时器。
+# v5.53：双排序口径。正常排序/切换（冷备队列、断开后自动切换、
+# 预热、回切、手动顺延、他国回落）= 点赞 > 速度 > 单次时长 >
+# ipqc > 稳定；择优切换（健康时主动升级）单独口径 = 点赞 >
+# 单次时长 > 速度 > ipqc > 稳定。择优触发回到时长差距（v5.51
+# 判据）：队首单次最长 ≥2 小时、≥ 当前有效单次 3 倍且至少长
+# 1 小时。门槛故意保守，防乒乓、防为小差距折腾出口；当前会话
+# 至少连满 3 分钟；两次择优间隔 ≥30 分钟（失败也计冷却）；评估
+# 最多每 5 分钟一次，复用健康检查循环，不加线程/定时器。
 UPGRADE_CHECK_INTERVAL_SEC = 300
 UPGRADE_COOLDOWN_SEC = 1800
 UPGRADE_MIN_SESSION_SEC = 180
-UPGRADE_SPEED_RATIO = 2.0          # v5.52：队首速度须为当前 2 倍
-UPGRADE_SPEED_MIN_GAP_MBPS = 10.0  # 且至少快 10 Mbps
+UPGRADE_MIN_SINGLE_SEC = 7200      # v5.53：择优队首单次最长须 ≥2 小时
+UPGRADE_SINGLE_RATIO = 3.0         # 且 ≥ 当前有效单次 3 倍
+UPGRADE_SINGLE_MIN_GAP_SEC = 3600  # 且至少比当前有效单次长 1 小时
 
 # v5.47：手动选择没有时限。用户手动切到某节点后，择优/自动回切等
 # “健康时主动换更好节点”的逻辑永久暂停，直到该节点断开/不稳/ipqc
@@ -349,7 +351,7 @@ SESSION_END_TEXT = {
     "blacklist": "拉黑当前出口",
     "register_exit": "退出注册模式切换",
     "switchback": "自动回切主国家",
-    "upgrade_switch": "择优切换到更快节点",
+    "upgrade_switch": "择优切换到稳定长连节点",
     "fixed_ip_return": "切回固定 IP",
     "manual_disconnect": "手动断开",
     "all_candidates_failed": "全部候选失败",
@@ -530,8 +532,10 @@ def stable_long_score(dur_score, stab):
         return CONN_STATS_NEUTRAL_MIN
 
 
-# v5.52：排序严格词典序（用户口径）：点赞 > 速度 > 单次连接时长
-# > ipqc 评分 > 稳定分 > 验证延时 > rank。不合成综合分互相抵偿。
+# v5.53：双排序严格词典序（用户口径），不合成综合分互相抵偿。
+# 正常排序/切换：点赞 > 速度 > 单次连接时长 > ipqc > 稳定 > 延时
+# > rank（node_priority_key）。择优切换：点赞 > 单次时长 > 速度
+# > ipqc > 稳定 > 延时 > rank（upgrade_priority_key）。
 SPEED_NEUTRAL_MBPS = 5.0       # 无速度数据按 5 Mbps 中性：排在已知快
                                # 节点后、已知慢（<5）节点前，保留探索位
 SINGLE_NEUTRAL_SEC = 1800      # 无历史单次按 30 分钟中性：排在真长连后、
@@ -570,15 +574,28 @@ def speed_sort_mbps(mbps):
         return SPEED_NEUTRAL_MBPS
     return mb if mb >= 0 else SPEED_NEUTRAL_MBPS
 
-def node_priority_key(liked, ent, ipqc_rec, mbps, stability, vms, rank):
-    """全路径统一排序键（升序）：点赞、速度、单次时长、ipqc、稳定、
-    验证延时、rank。mbps 缺失传 -1（中性化）、vms 缺失传 inf。"""
+def _priority_tail(vms, rank):
     try: vm = float(vms)
     except Exception: vm = float("inf")
     try: rk = float(rank or 0)
     except Exception: rk = 0.0
+    return vm, -rk
+
+def node_priority_key(liked, ent, ipqc_rec, mbps, stability, vms, rank):
+    """正常排序/切换键（升序，v5.53）：点赞、速度、单次时长、ipqc、
+    稳定、验证延时、rank。冷备队列显示、断开后自动切换、预热、
+    回切、手动顺延、他国回落共用。mbps 缺失传 -1（中性化）。"""
+    vm, rk = _priority_tail(vms, rank)
     return (0 if liked else 1, -speed_sort_mbps(mbps), -single_conn_sec(ent),
-            -ipqc_sort_score(ipqc_rec), -stability_score(stability), vm, -rk)
+            -ipqc_sort_score(ipqc_rec), -stability_score(stability), vm, rk)
+
+def upgrade_priority_key(liked, ent, ipqc_rec, mbps, stability, vms, rank):
+    """择优切换键（升序，v5.53）：点赞、单次时长、速度、ipqc、稳定、
+    验证延时、rank。只用于健康时主动升级选目标——与冷备显示顺序
+    （速度优先）不同，择优目标可能不是队列第 1 位，属预期行为。"""
+    vm, rk = _priority_tail(vms, rank)
+    return (0 if liked else 1, -single_conn_sec(ent), -speed_sort_mbps(mbps),
+            -ipqc_sort_score(ipqc_rec), -stability_score(stability), vm, rk)
 
 
 def conn_stats_text(ent):

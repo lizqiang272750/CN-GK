@@ -1399,7 +1399,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.52" in _data53.get("ticker", "")
+                     and "v5.53" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -3192,7 +3192,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.52" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.53" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3225,7 +3225,7 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "当前 1 + 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.52" in _html123,
+                     and _block123 is True and "v5.53" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3271,7 +3271,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.52" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.53" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3364,7 +3364,7 @@ results.append(check("W129 queue: current pinned, then speed order before durati
                      and "上次连接 2小时0分" in (_rows129[2].get("conn_text") or "")
                      and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
                      and "已连接时长" in _html129 and "未实际连接过" in _html129
-                     and "v5.52" in _html129,
+                     and "v5.53" in _html129,
                      str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
 
 # ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
@@ -3480,7 +3480,7 @@ results.append(check("W133 layout: country+note folded, queue 3-line tags, stati
                      and "已连接 · 隧道已连接" in _html133
                      and "TUNNEL ACTIVE" not in _html133 and ">LIVE<" not in _html133
                      and "id=st-cause" in _html133 and "class=cause" in _html133
-                     and "v5.52" in _html133 and "v5.52" in _data133.get("ticker", ""),
+                     and "v5.53" in _html133 and "v5.53" in _data133.get("ticker", ""),
                      _html133[:800]))
 
 
@@ -3529,7 +3529,7 @@ results.append(check("W134 current card: head state+duration, meta line, 4 metri
                      and "class=cur-actions" in _card134 and "拉黑当前出口" in _card134
                      and "radar" not in _html134 and "m-livechip" not in _html134
                      and "当前隧道</span>" in _card134 and "备用隧道" not in _card134
-                     and "v5.52" in _html134,
+                     and "v5.53" in _html134,
                      _card134[:1200]))
 
 
@@ -3740,7 +3740,7 @@ results.append(check("W139 layout v5.52: stretch align, uniform gap, queue scrol
                      and ".qtag{display:inline-block" in _html138 and "font-size:13.5px" in _html138
                      and "qr.scrollTop=_qst" in _html138
                      and "margin-top:auto" not in _html138
-                     and "v5.52" in _html138
+                     and "v5.53" in _html138
                      and "健康时也会择优切换" in _html138,
                      _html138[:600]))
 
@@ -3778,21 +3778,21 @@ def _upgrade_env(mode="auto", head_max=28800, cur_elapsed=600, head_ok=True,
 
 e = _upgrade_env()
 _r140 = gc._upgrade_check({})
-results.append(check("W140 upgrade: healthy slow current switches to much faster head, reason recorded",
+results.append(check("W140 upgrade v5.53: healthy current switches to long-single head, reason recorded",
                      _r140 is True
                      and (e.state.get("current") or {}).get("ip") == "203.0.113.23"
                      and (e.state.get("conn_stats", {}).get("203.0.113.22") or {}).get("last_reason") == "upgrade_switch"
                      and any("择优切换" in ev for ev in e.events),
                      str((e.state.get("current"), e.events[-5:]))))
-# 差距小（队首 8 Mbps 对当前 2，倍数够但只快 6 <10）不触发
-e = _upgrade_env(head_mbps=8)
-results.append(check("W140b upgrade: speed gap <10Mbps does not trigger",
+# 队首单次 <2 小时不触发（哪怕速度快得多）
+e = _upgrade_env(head_max=5400, head_mbps=99)
+results.append(check("W140b upgrade v5.53: head single <2h does not trigger despite speed",
                      gc._upgrade_check({}) is False
                      and (e.state.get("current") or {}).get("ip") == "203.0.113.22",
                      str(e.events[-3:])))
-# 当前本身已快（20 Mbps，队首 30 不到 2 倍）不被换掉
-e = _upgrade_env(cur_mbps=20)
-results.append(check("W140c upgrade: current already fast stays",
+# 当前有效单次已长（本次已连 3 小时，队首 8h 不到 3 倍）不被换掉
+e = _upgrade_env(cur_elapsed=10800)
+results.append(check("W140c upgrade v5.53: current already long-connected stays",
                      gc._upgrade_check({}) is False
                      and (e.state.get("current") or {}).get("ip") == "203.0.113.22",
                      str(e.events[-3:])))
@@ -3847,7 +3847,7 @@ def _exit143(cfg, timeout=12):
 gc.exit_check = _exit143
 _ctx143 = {"last_watch": 0, "last_fav": 0, "last_switchback_check": 0, "last_upgrade_check": 0}
 gc._health_tick({}, _ctx143)
-results.append(check("W143 health tick: healthy + much faster head -> upgrade switch",
+results.append(check("W143 health tick: healthy + long-single head -> upgrade switch",
                      (e.state.get("current") or {}).get("ip") == "203.0.113.23",
                      str((e.state.get("current"), e.events[-5:]))))
 
@@ -4001,7 +4001,7 @@ results.append(check("W148 actions beside current IP, no bottom actions row, gen
                      and "/disconnect" in _html138
                      and "padding:26px" in _html138
                      and "clamp(34px,5.6vw,48px)" in _html138
-                     and "v5.52" in _html138,
+                     and "v5.53" in _html138,
                      _html138[:600]))
 
 
@@ -4053,27 +4053,55 @@ results.append(check("W149b queue render: 1h ipqc100 fast before 8h ipqc90 slow"
                      str([r.get("ip") for r in _rows149])))
 
 
-# ---------------- W150: v5.52 — upgrade speed criteria edge cases ----------------
-# 当前无速度数据按中性 5 算：队首 30（≥15）触发。
-e = _upgrade_env()
-del e.state["verify_status"]["203.0.113.22"]["mbps"]
-results.append(check("W150 upgrade: current speed unknown (neutral 5), head 30 triggers",
+# ---------------- W150: v5.53 — dual priority: normal speed-first vs upgrade single-first ----------------
+def _uk150(single, ipqc, mbps, stab, liked=False):
+    ent = {"n": 1, "max_sec": single} if single is not None else None
+    rec = {"ipqc": {"status": "pass", "score": ipqc}} if ipqc is not None else {"ipqc": {"status": "unknown"}}
+    return gc.upgrade_priority_key(liked, ent, rec, mbps, stab, 50, 1)
+results.append(check("W150 upgrade key lexicographic: single > speed > ipqc > stability",
+                     # 单次长但慢/ipqc 低/稳定低，择优仍胜
+                     _uk150(28800, 90, 1, 0.1) < _uk150(3600, 100, 99, 1.0)
+                     # 单次同，速度快胜
+                     and _uk150(3600, 90, 99, 0.1) < _uk150(3600, 100, 10, 1.0)
+                     # 单次+速度同，ipqc 高胜
+                     and _uk150(3600, 100, 50, 0.1) < _uk150(3600, 95, 50, 1.0)
+                     # 前三同，稳定高胜
+                     and _uk150(3600, 100, 50, 1.0) < _uk150(3600, 100, 50, 0.5)
+                     # 点赞最优先；无历史中性 30 分钟压不过 8 小时
+                     and _uk150(480, 90, 1, 0.1, liked=True) < _uk150(28800, 100, 99, 1.0)
+                     and _uk150(28800, 90, 1, 0.1) < _uk150(None, 100, 99, 1.0),
+                     ""))
+# 同一组节点：正常队首=最快（.21 99Mbps 单次短），择优队首=单次最长
+# （.23 8h 但慢）——择优切 .23，不是冷备显示第 1 位 .21，事件/横幅写明。
+e = _upgrade_env(head_mbps=1, cur_mbps=2)
+e.state["verify_status"]["203.0.113.21"]["mbps"] = 99
+e.state["conn_stats"]["203.0.113.21"] = {"n": 1, "total_sec": 480, "max_sec": 480,
+                                          "last_sec": 480, "last_end_ts": time.time(),
+                                          "last_reason": "manual_switch"}
+_r150 = gc._upgrade_check({})
+results.append(check("W150b dual: normal head fastest, upgrade picks longest-single (not display #1)",
+                     _r150 is True
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.23"
+                     and any("按单次时长选" in ev for ev in e.events)
+                     and "按单次时长选" in (e.state.get("switch") or {}).get("msg", ""),
+                     str((e.state.get("current"), e.state.get("switch"), e.events[-4:]))))
+# 触发边界：队首恰 2 小时、当前有效单次 40 分钟（3 倍且长 80 分钟）触发
+e = _upgrade_env(head_max=7200, cur_elapsed=2400)
+results.append(check("W150c upgrade boundary: head exactly 2h vs current 40min triggers",
                      gc._upgrade_check({}) is True
                      and (e.state.get("current") or {}).get("ip") == "203.0.113.23",
                      str(e.events[-3:])))
-# 当前无速度数据、队首 12（<15）不触发。
-e = _upgrade_env(head_mbps=12)
-del e.state["verify_status"]["203.0.113.22"]["mbps"]
-results.append(check("W150b upgrade: current unknown, head 12 (<15) does not trigger",
+# 队首 2 小时、当前有效单次 50 分钟（不到 3 倍）不触发
+e = _upgrade_env(head_max=7200, cur_elapsed=3000)
+results.append(check("W150d upgrade boundary: head 2h vs current 50min (<3x) does not trigger",
                      gc._upgrade_check({}) is False
                      and (e.state.get("current") or {}).get("ip") == "203.0.113.22"))
-# 队首无实测速度（靠中性排队首）不触发：证据不足不折腾。
-e = _upgrade_env(cur_mbps=1)
-del e.state["verify_status"]["203.0.113.23"]["mbps"]
-del e.state["verify_status"]["203.0.113.21"]["mbps"]
-results.append(check("W150c upgrade: head without measured speed does not trigger",
-                     gc._upgrade_check({}) is False
-                     and (e.state.get("current") or {}).get("ip") == "203.0.113.22"))
+# 队列说明写清双口径
+results.append(check("W150e queue note explains dual priority",
+                     "择优是另一套顺序" in _html138
+                     and "可能不是上面冷备显示的第 1 位" in _html138
+                     and "单次最长至少 2 小时" in _html138,
+                     _html138[:600]))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))
