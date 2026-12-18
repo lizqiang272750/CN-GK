@@ -1410,7 +1410,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.56" in _data53.get("ticker", "")
+                     and "v5.57" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -2295,12 +2295,12 @@ _html83 = render_panel(_st83, pool=[US1, US2, JP])
 results.append(check("W83 /api/state archive counters match, source_down flag set; panel shows summary + banner",
                      "档案 US 5" in _data83.get("stats", {}).get("archive", "")
                      and "其他国家 0" in _data83.get("stats", {}).get("archive", "")
-                     and "今日复活(US) 2/4" in _data83.get("stats", {}).get("archive", "")
+                     and "今日复活/重测(US) 2/4" in _data83.get("stats", {}).get("archive", "")
                      and "可立即重测 5" in _data83.get("stats", {}).get("archive", "")
                      and "源头中断" in _data83.get("stats", {}).get("archive", "")
                      and _data83.get("source_down", {}).get("down") is True
                      and _data83.get("source_down", {}).get("since")
-                     and "档案 US 5" in _html83 and "今日复活(US) 2/4" in _html83
+                     and "档案 US 5" in _html83 and "今日复活/重测(US) 2/4" in _html83
                      and "m-srcdown" in _html83 and "VPN Gate 源头中断" in _html83,
                      str(_data83.get("stats", {})) + " :: " + str(_data83.get("source_down"))))
 # 源头正常时横幅隐藏（元素在、display:none），摘要写“源头正常”。
@@ -2557,7 +2557,7 @@ results.append(check("W92 panel splits outbound/inbound (stability + inbound row
                      and _data92.get("inbound", {}).get("ok") is True
                      and "入站入口：正常" in _data92.get("inbound", {}).get("text", "")
                      and _data92.get("exit_stability", {}).get("avg_latency_ms") == 256
-                     and "出口稳定率 80% · 平均延迟 256ms（最近 5 次检查）" in _html92
+                     and "出口检查稳定率 80% · 平均延时 256ms（最近 5 次检查）" in _html92
                      and "入站入口：正常" in _html92
                      and "m-stability" in _html92 and "m-inbound" in _html92,
                      str((_data92.get("exit_stability"), _data92.get("inbound")))))
@@ -2776,7 +2776,7 @@ _html99 = render_panel(_st99, pool=[US1, US2, JP])
 results.append(check("W99 panel stability row shows average latency in card and /api/state",
                      _data99.get("exit_stability", {}).get("avg_latency_ms") == 1191
                      and _data99.get("exit_stability", {}).get("unstable_reason") == "latency"
-                     and "出口稳定率 100% · 平均延迟 1191ms（最近 10 次检查） · 不稳定" in _html99,
+                     and "出口检查稳定率 100% · 平均延时 1191ms（最近 10 次检查） · 不稳定" in _html99,
                      str((_data99.get("exit_stability"),))))
 
 # ---------------- W100: v5.36 — fail-once switch + exclude period + health state ----------------
@@ -3219,7 +3219,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.56" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.57" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3252,7 +3252,7 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "已验证 1 个 · 当前未验证 + 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.56" in _html123,
+                     and _block123 is True and "v5.57" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3298,7 +3298,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.56" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.57" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3391,7 +3391,7 @@ results.append(check("W129 queue: current pinned, then speed order before durati
                      and "上次连接 2小时0分" in (_rows129[2].get("conn_text") or "")
                      and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
                      and "已连接时长" in _html129 and "未实际连接过" in _html129
-                     and "v5.56" in _html129,
+                     and "v5.57" in _html129,
                      str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
 
 # ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
@@ -3508,7 +3508,7 @@ results.append(check("W133 layout: country+note folded, queue 3-line tags, stati
                      and "已连接 · 隧道已连接" in _html133
                      and "TUNNEL ACTIVE" not in _html133 and ">LIVE<" not in _html133
                      and "id=st-cause" in _html133 and "class=cause" in _html133
-                     and "v5.56" in _html133 and "v5.56" in _data133.get("ticker", ""),
+                     and "v5.57" in _html133 and "v5.57" in _data133.get("ticker", ""),
                      _html133[:800]))
 
 
@@ -3557,7 +3557,7 @@ results.append(check("W134 current card: head state+duration, meta line, 4 metri
                      and "class=cur-actions" in _card134 and "拉黑当前出口" in _card134
                      and "radar" not in _html134 and "m-livechip" not in _html134
                      and "当前隧道</span>" in _card134 and "备用隧道" not in _card134
-                     and "v5.56" in _html134,
+                     and "v5.57" in _html134,
                      _card134[:1200]))
 
 
@@ -3768,7 +3768,7 @@ results.append(check("W139 layout v5.52: stretch align, uniform gap, queue scrol
                      and ".qtag{display:inline-block" in _html138 and "font-size:13.5px" in _html138
                      and "qr.scrollTop=_qst" in _html138
                      and "margin-top:auto" not in _html138
-                     and "v5.56" in _html138
+                     and "v5.57" in _html138
                      and "健康时也会择优切换" in _html138,
                      _html138[:600]))
 
@@ -4029,7 +4029,7 @@ results.append(check("W148 actions beside current IP, no bottom actions row, gen
                      and "/disconnect" in _html138
                      and "padding:26px" in _html138
                      and "clamp(34px,5.6vw,48px)" in _html138
-                     and "v5.56" in _html138,
+                     and "v5.57" in _html138,
                      _html138[:600]))
 
 
@@ -4171,7 +4171,7 @@ _html151 = render_panel(_st151, pool=[US1, US2, JP]) if "render_panel" in dir() 
 results.append(check("W151d panel emergency api: 0 verified bad level + composition",
                      (_api151.get("emergency") or {}).get("level") == "bad"
                      and "US已验证仅 0 个" in (_api151.get("emergency") or {}).get("text", "")
-                     and "已验证 0 / 轮探通" in (_api151.get("emergency") or {}).get("composition", "")
+                     and "池内US" in (_api151.get("emergency") or {}).get("composition", "")
                      and "补货中" not in (_api151.get("queue") or {}).get("sum", "")
                      and _html151.count((_api151.get("emergency") or {}).get("composition", "x")) == 1,
                      str(_api151.get("emergency"))))
@@ -4179,7 +4179,7 @@ if _html151:
     results.append(check("W151e panel emergency banner html itself (bad class)",
                          "id=m-emergency" in _html151 and "alert sw sw-bad' id=m-emergency" in _html151
                          and ("补货验证中" in _html151 or "等待重连，补货暂停" in _html151)
-                         and "冷却最早到期" in _html151 and "v5.56" in _html151))
+                         and "冷却最早到期" in _html151 and "v5.57" in _html151))
 # 择优保位：已验证 ≤2 时不择优（_upgrade_env 默认当前+队首共 2 个已验证）
 e = _upgrade_env()
 del e.state["verify_status"]["203.0.113.21"]  # 只剩当前+队首 2 个已验证
@@ -4437,7 +4437,7 @@ results.append(check("W153 archive quota evicts selected partition only; protect
                      _n153f == 1 and _gca.archive_counts(_d153c, "US") == (2, 2, 4)
                      and list(_d153d.keys()) == ["138.64.209.183|1194"],
                      str((_n153f, _gca.archive_counts(_d153c, "US"), list(_d153d.keys())))))
-# W153 面板分区摘要：档案 US x · 其他国家 y · 今日复活(US) a/b · 可立即重测 k。
+# W153 面板分区摘要：档案 US x · 其他国家 y · 今日复活/重测(US) a/b · 档案中可立即重测 k。
 _arc_reset()
 write_json("nodes_archive.json", {
     "203.0.113.21|1194": _arc_entry("203.0.113.21", "US"),
@@ -4453,7 +4453,7 @@ _st153 = {"mode": "auto", "cc": "US", "current": _cur("138.64.209.183", "JP", "J
 gc.get_state = lambda: _st153
 _sum153 = _gca.archive_summary_text()
 results.append(check("W153 archive panel summary: partition counts, today revived x/y, ready k",
-                     _sum153 == "档案 US 2 · 其他国家 3 · 今日复活(US) 2/10 · 可立即重测 1 · 源头正常",
+                     _sum153 == "档案 US 2 · 其他国家 3 · 今日复活/重测(US) 2/10 · 档案中可立即重测 1 · 源头正常",
                      _sum153))
 
 # W154 H10：手动连通未验证选定国节点 → 写徽标+ok_count+进档案。
@@ -5518,7 +5518,7 @@ _sum207 = _gca.archive_summary_text()
 _gca.archive_note_step(4, 1, 0, time.time(), cc="US")
 _sum207b = _gca.archive_summary_text()
 results.append(check("W207 legacy revived counter shows 6/— then 7/— (no jump, no fake denominator)",
-                     "今日复活(US) 6/—" in _sum207 and "今日复活(US) 7/—" in _sum207b,
+                     "今日复活/重测(US) 6/—" in _sum207 and "今日复活/重测(US) 7/—" in _sum207b,
                      str((_sum207, _sum207b))))
 # W208 第二源确认错国 vs 无结果降级（验证侧）
 e = Env(pool=[JP, US1], dual=True); e.install(); e.set_current(JP)
@@ -5549,7 +5549,7 @@ results.append(check("W209 system chip id + api system + ipqc banner element",
                      "id=sys-chip-txt" in _html209 and "异常" in _html209
                      and (_api209.get("system") or {}).get("text") == "异常"
                      and "id=m-ipqc-breaker" in _html209
-                     and "v5.56" in _html209,
+                     and "v5.57" in _html209,
                      str(_api209.get("system"))))
 # W210 补货横幅无活动隧道等待重连（API text 本身）
 _st210 = dict(_st151)
@@ -5578,6 +5578,53 @@ _src212 = _insp212.getsource(_gct203.health_loop)
 results.append(check("W212 health_loop ticks before first sleep",
                      _src212.index("_health_tick") < _src212.index("time.sleep(30)"),
                      _src212[:200]))
+
+# ---------------- W213-W217: v5.57 重启不断网 + 尾巴收尾 ----------------
+import inspect as _insp213
+_src213 = _insp213.getsource(_gct203.TunnelSlot.start)
+results.append(check("W213 openvpn starts in own session (survives gatecore restart)",
+                     "start_new_session=True" in _src213 and "DEVNULL" in _src213,
+                     _src213[-400:]))
+# W214 认领核对：pidfile 指向本进程（comm 不是 openvpn）必须拒绝
+_slot214 = _gct203.TunnelSlot("geotun9", "current9.ovpn", "openvpn9.log", "openvpn9.pid")
+with open(os.path.join(DATA, "openvpn9.pid"), "w") as _f:
+    _f.write(str(os.getpid()))
+results.append(check("W214 adopt rejects pid reuse / wrong process",
+                     _slot214.adopt() is None and _slot214._pid_is_ours(os.getpid()) is False
+                     and _slot214._pid_is_ours(99999999) is False, ""))
+# W215 update_state_fields 只写字段不覆盖并发 current
+e = Env(pool=[US1], dual=True); e.install(); e.set_current(US1)
+import gc_common as _gcc215
+_gcc215.update_state_fields(standby=None, fail_count=0)
+results.append(check("W215 update_state_fields preserves current/manual fields",
+                     (e.state.get("current") or {}).get("ip") == US1["ip"]
+                     and e.state.get("standby") is None, str(e.state.get("current"))))
+# W216 pool_ipcc_cached 精简 + mtime 失效
+write_json("nodes.json", [dict(US1), dict(JP)])
+import gc_common as _gcc216
+_pc216 = _gcc216.pool_ipcc_cached()
+write_json("nodes.json", [dict(US1)])
+_pc216b = _gcc216.pool_ipcc_cached()
+results.append(check("W216 pool_ipcc_cached slim ip/cc and invalidates on change",
+                     len(_pc216) == 2 and set(_pc216[0].keys()) == {"ip", "cc"}
+                     and len(_pc216b) == 1, str((_pc216, _pc216b))))
+# W217 isp 查询出锁 + enriched stale 返回（结构断言）
+import gc_nodes as _gcn217
+_src217 = _insp213.getsource(_gcn217._isp_lookup)
+_src217b = _insp213.getsource(_gcn217.enriched_pool)
+results.append(check("W217 isp network outside file lock; enriched stale-while-revalidate",
+                     _src217.index("urlopen") > _src217.index("todo =")
+                     and "acquire(blocking=False)" in _src217b, ""))
+
+# W218 面板巡检口径：速度/稳定标注来源、API标称、补货漏斗
+_html218 = render_panel(_st209, pool=[US1])
+_api218 = render_api(_st210, pool=[US1, US2, JP])
+results.append(check("W218 panel metric labels carry source (speed/stability/API nominal)",
+                     "当前实测速度" in _html218 and "API标称延时" in _html218
+                     and "API标称速度" in _html218 and "出口检查稳定率" in _html218
+                     and "池内US" in (_api218.get("emergency") or {}).get("text", "")
+                     and "池外 dead" in (_api218.get("emergency") or {}).get("text", ""),
+                     (_api218.get("emergency") or {}).get("text", "")))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

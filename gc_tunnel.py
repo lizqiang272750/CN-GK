@@ -101,9 +101,46 @@ class TunnelSlot:
         self.dev = dev; self.table = _dev_table(dev); self.mark = _dev_mark(dev)
         self.cfg_name = cfg_name; self.log_name = log_name; self.pid_name = pid_name
         self.proc = None; self.node = None
+        self.adopted_pid = None  # v5.57 重启后认领的存活 OpenVPN pid
+    def _pidfile_pid(self):
+        try:
+            with open(p(self.pid_name), encoding="utf-8") as f:
+                pid = int((f.read() or "").strip())
+            return pid if pid > 1 else None
+        except Exception:
+            return None
+    def _pid_is_ours(self, pid):
+        """v5.57 认领安全核对：pid 必须活着、comm=openvpn、命令行含
+        本槽 cfg 路径——防 pid 复用认错进程、防认领别人的隧道。"""
+        if not pid:
+            return False
+        try:
+            with open("/proc/%d/comm" % pid, encoding="utf-8") as f:
+                if f.read().strip() != "openvpn":
+                    return False
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                args = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+            return p(self.cfg_name) in args
+        except Exception:
+            return False
+    def adopt(self):
+        """认领重启后仍存活的本槽 OpenVPN（pidfile+进程名+命令行+
+        dev 四者齐全才认）。成功记 adopted_pid 返回 pid，否则 None。"""
+        pid = self._pidfile_pid()
+        if pid and self._pid_is_ours(pid) and os.path.exists("/sys/class/net/" + self.dev):
+            self.adopted_pid = pid
+            return pid
+        self.adopted_pid = None
+        return None
     def is_up(self):
-        return bool(self.proc and self.proc.poll() is None
-                    and os.path.exists("/sys/class/net/" + self.dev))
+        if not os.path.exists("/sys/class/net/" + self.dev):
+            return False
+        if self.proc and self.proc.poll() is None:
+            return True
+        # v5.57：认领的独立进程同样算 up（重启后 proc 是 None）。
+        if self.adopted_pid and self._pid_is_ours(self.adopted_pid):
+            return True
+        return bool(self.adopt())
     def stop(self, deadline_sec=10):
         """H12 停槽总 deadline（默认 10 秒）：此前 terminate 等 8 秒 +
         两轮 pgrep/等设备消失最坏 31 秒，切换预算在候选间才检查，
@@ -125,6 +162,13 @@ class TunnelSlot:
                 except Exception:
                     pass
         self.proc = None
+        # v5.57：认领的独立进程也要停（核对命令行后才发信号）。
+        if self.adopted_pid and self._pid_is_ours(self.adopted_pid):
+            try:
+                os.kill(self.adopted_pid, signal.SIGTERM)
+            except Exception:
+                pass
+        self.adopted_pid = None
         self.node = None
         try:
             pat = "openvpn --config " + p(self.cfg_name)
@@ -137,7 +181,9 @@ class TunnelSlot:
                     break
                 for pid_s in out:
                     try:
-                        os.kill(int(pid_s), _sig)
+                        _pid_i = int(pid_s)
+                        if self._pid_is_ours(_pid_i):
+                            os.kill(_pid_i, _sig)
                     except Exception:
                         pass
                 while _left() > 0 and os.path.exists("/sys/class/net/" + self.dev):
@@ -210,9 +256,14 @@ class TunnelSlot:
         except Exception:
             pass
         log = open(p(self.log_name), "wb")  # 每轮截断：否则上一轮的 Completed 标记会让就绪判断假阳性
+        # v5.57 重启不断网：独立会话（setsid）+ stdin 断开，gatecore
+        # 重启/退出不再连带杀隧道（还需 systemd unit KillMode=process，
+        # 见部署说明；KillMode=control-group 时 cgroup 全杀，setsid 无效）。
         self.proc = subprocess.Popen(
             ["openvpn", "--config", cfg_path, "--writepid", p(self.pid_name)],
-            stdout=log, stderr=log)
+            stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+            start_new_session=True, close_fds=True)
+        self.adopted_pid = None
         self.node = n
         t0 = time.time()
         while time.time() - t0 < timeout:
@@ -243,7 +294,7 @@ class TunnelSlot:
                     try: self.proc.wait(timeout=2)
                     except Exception: pass
         except Exception: pass
-        self.proc = None; self.node = None
+        self.proc = None; self.node = None; self.adopted_pid = None
         for _ in range(6):
             if not os.path.exists("/sys/class/net/" + self.dev): break
             time.sleep(0.5)
@@ -2363,13 +2414,13 @@ def _connect_node_impl(cfg, target, cc_hint="", track_switch=False, exclude_ip=N
                     add_event("✗ %s %s，未切换（备用隧道，未影响当前连接）"
                               % (n["ip"], _fail["text"]))
                     TUNNEL.stop_slot(slot)
-                    _st = get_state(); _st["standby"] = None; set_state(_st)
+                    gc_common.update_state_fields(standby=None)
                     return False
             if not info or info.get("status") != "success":
                 hist_update(node_key(n), False)
                 add_event("✗ %s 出口验证失败（%s，备用隧道，未影响当前连接）" % (n["ip"], WHY_TEXT.get(_why, "原因未知") if _why else "原因未知"))
                 TUNNEL.stop_slot(slot)
-                _st = get_state(); _st["standby"] = None; set_state(_st)
+                gc_common.update_state_fields(standby=None)
                 _fail_note(_why, WHY_TEXT.get(_why, "原因未知") if _why else "出口验证失败",
                            round((time.time() - t0) * 1000), stage="exit")
                 return False
@@ -2388,7 +2439,7 @@ def _connect_node_impl(cfg, target, cc_hint="", track_switch=False, exclude_ip=N
                 hist_update(node_key(n), False)
                 add_event("✗ %s 路由切换失败，当前连接保持" % n["ip"])
                 TUNNEL.stop_slot(slot)
-                _st = get_state(); _st["standby"] = None; set_state(_st)
+                gc_common.update_state_fields(standby=None)
                 _fail_note(None, "路由切换失败", round((time.time() - t0) * 1000), stage="flip", invalidate=False)
                 return False
             _gw = exit_check(cfg, timeout=min(12, _cand_left(t0)))
@@ -2428,7 +2479,7 @@ def _connect_node_impl(cfg, target, cc_hint="", track_switch=False, exclude_ip=N
                 else:
                     TUNNEL.stop_slot(slot)
                     _rolled = True
-                _st = get_state(); _st["standby"] = None; set_state(_st)
+                gc_common.update_state_fields(standby=None)
                 hist_update(node_key(n), False)
                 if _old is not None and not _rolled:
                     _route_stuck[0] = True
@@ -2801,11 +2852,11 @@ def reconcile_startup(cfg):
                 _slot = _s
     _proc_ok = False
     if _slot is not None:
+        # v5.57：认领核对 pidfile+进程名+命令行+dev（此前 pgrep 模糊
+        # 匹配，pid 复用/别的槽进程都能冒充）。认领成功后 slot.is_up
+        # 与 stop 都认 adopted_pid，重启不断网闭环。
         try:
-            _pat = "openvpn --config " + p(_slot.cfg_name)
-            _out = subprocess.run(["pgrep", "-f", _pat], capture_output=True,
-                                  text=True, timeout=5).stdout.split()
-            _proc_ok = bool(_out)
+            _proc_ok = bool(_slot.adopt())
         except Exception:
             _proc_ok = False
     elif _dev:
@@ -2883,6 +2934,11 @@ def reconcile_startup(cfg):
         _st["standby"] = None
         _st["conn_failed"] = {"t": time.strftime("%H:%M:%S"),
                               "reason": "重启后隧道残影已清理"}
+        # v5.57 重启清理也是断开，上次断开字段同步更新（此前停在旧节点）
+        _st["last_disconnect"] = {"t": time.strftime("%H:%M:%S"),
+                                  "ip": (_st.get("current") or {}).get("ip") or cur.get("ip", ""),
+                                  "why_text": "服务重启，隧道残影已清理",
+                                  "action": "正在自动重连"}
         _st["health"] = {"status": "failed", "fail_count": 0,
                          "t": time.strftime("%H:%M:%S")}
         if isinstance(_st.get("dual"), dict):
@@ -3198,7 +3254,7 @@ def _health_reswitch(cfg, cur, mode, note, end_reason="health_fail", dead_why="n
         nodes = enriched_pool()
         tgt = next((n for n in nodes if n["ip"] == cur.get("ip")), None)
         if tgt and connect_node(cfg, tgt, expect_current_ip=cur.get("ip"), end_reason=end_reason) is True:
-            _st3 = get_state(); _st3["fixed_fallback"] = None; set_state(_st3)
+            gc_common.update_state_fields(fixed_fallback=None)
             return True
         # v5.36：fixed-ip 临时回落保网——同一节点连不上就先切已验证节点保网，
         # 面板/事件明确标记，fixed IP 恢复后健康检查自动切回（见 _health_tick）。
@@ -3218,7 +3274,7 @@ def _health_reswitch(cfg, cur, mode, note, end_reason="health_fail", dead_why="n
                             exclude_ip=cur.get("ip"), expect_current_ip=cur.get("ip"), end_reason=end_reason)
     # manual：不切换，等用户处理；fail_count 清零（与旧行为一致）。
     add_event("手动模式：不自动切换，等面板操作")
-    _st = get_state(); _st["fail_count"] = 0; set_state(_st)
+    gc_common.update_state_fields(fail_count=0)
     return True
 
 

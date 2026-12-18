@@ -824,7 +824,7 @@ results.append(check("V27 备用卡轮次 0 可验时显示上次轮次与原因
                      "上次轮次 19:07:03 · 无过期候选" in _html4
                      and "上次验证 1.2.3.4" not in _html4))
 results.append(check("V27 池子验证行显示抓取新增/移出与淘汰",
-                     "抓取 19:12:03 新增 3 移出 1 · 淘汰 2（19:08:07）" in _html4))
+                     "抓取 19:12:03 新增 3 移出 1 · 最近淘汰 2 个（19:08:07）" in _html4))
 st4b = _copy.deepcopy(st4)
 st4b["last_verify_round"] = {"t": "19:07:03", "done": 2, "reason": "验了 2 个"}
 st4b["last_verify"] = {"ip": "1.2.3.4", "ok": True, "t": "19:07:01"}

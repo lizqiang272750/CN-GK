@@ -1335,9 +1335,7 @@ def verify_round(cfg=None, limit=None):
         # v5.17：每轮都留一条记录（包括跳过的轮次），面板备用隧道卡片据此显示
         # “上次轮次 HH:MM:SS · 无过期候选”——轮次在跑、只是没东西可验时也不再像卡死。
         try:
-            _st = get_state()
-            _st["last_verify_round"] = {"t": time.strftime("%H:%M:%S"), "done": done, "reason": reason}
-            set_state(_st)
+            gc_common.update_state_fields(last_verify_round={"t": time.strftime("%H:%M:%S"), "done": done, "reason": reason})
         except Exception:
             pass
     if limit is None:
@@ -1674,9 +1672,7 @@ def verify_round(cfg=None, limit=None):
         _mine["ip"] = None
     def _mark_last(ip, ok):
         try:
-            _st = get_state()
-            _st["last_verify"] = {"ip": ip, "ok": bool(ok), "t": time.strftime("%H:%M:%S")}
-            set_state(_st)
+            gc_common.update_state_fields(last_verify={"ip": ip, "ok": bool(ok), "t": time.strftime("%H:%M:%S")})
         except Exception:
             pass
     _ti = [0]  # 主验证候选指针（档案保留名额没用满时第二段续跑）
@@ -1793,9 +1789,7 @@ def verify_round(cfg=None, limit=None):
             if _evicted:
                 print("[verify] 淘汰 %d 个验证不通过的节点：%s" % (len(_evicted), ",".join(_evicted)), flush=True)
                 try:
-                    _st3 = get_state()
-                    _st3["last_evict"] = {"t": time.strftime("%H:%M:%S"), "n": len(_evicted)}
-                    set_state(_st3)
+                    gc_common.update_state_fields(last_evict={"t": time.strftime("%H:%M:%S"), "n": len(_evicted)})
                 except Exception:
                     pass
     _clear_verifying()
@@ -1878,10 +1872,7 @@ def probe_sweep(batch=PROBE_BATCH):
             due.sort(key=_other_key)
             cands.extend(due[:rest])
         try:
-            st["probe_cc_last"] = now
-            st["probe_cycle_start"] = cycle_start
-            st["probe_last_sweep"] = now  # ticker“下次轻探”真实值数据源
-            set_state(st)
+            gc_common.update_state_fields(probe_cc_last=now, probe_cycle_start=cycle_start, probe_last_sweep=now)
         except Exception:
             pass
     else:
@@ -1892,9 +1883,7 @@ def probe_sweep(batch=PROBE_BATCH):
         due.sort(key=_other_key)
         cands.extend(due[:batch])
         try:
-            st["probe_cycle_start"] = cycle_start
-            st["probe_last_sweep"] = now  # ticker“下次轻探”真实值数据源
-            set_state(st)
+            gc_common.update_state_fields(probe_cycle_start=cycle_start, probe_last_sweep=now)
         except Exception:
             pass
     results = {}

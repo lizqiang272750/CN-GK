@@ -318,14 +318,14 @@ document.querySelectorAll("[data-count]").forEach(function(el){
     var dot=r.verifying?"<span class=pdot style='background:#ffb020'></span>":"<span class=pdot style='background:#00ffa3'></span>";
     var live,bts,meta="";
     var swf="<form method=post action='"+BASE+"/switch'><input type=hidden name=ip value='"+esc(r.ip)+"'><button class=sm>切换</button></form>";
-    if(r.is_cur){live="<span class='badge main'>主节点</span>";if(r.blacklisted)live+=" <span class='badge bad'>已拉黑</span>";else if(r.ipqc)meta+="<span class=qtag>"+esc(r.ipqc)+"</span>";bts="<span class='badge idle'>当前连接</span>";}
+    if(r.is_cur){live="<span class='badge main'>主节点</span>";if(r.blacklisted)live+=" <span class='badge bad'>已拉黑</span>";else if(r.ipqc)meta+="<span class=qtag>"+esc(r.ipqc)+"</span>";if(r.mbps!=null)meta+="<span class=qtag>验证速度 "+r.mbps+" Mbps</span>";if(r.stability!=null)meta+="<span class=qtag>轮探稳定 "+Math.round(r.stability*100)+"%</span>";bts="<span class='badge idle'>当前连接</span>";}
     else if(r.verifying){live="<span class='badge verifying'>验证中…</span>";bts=swf;}
     else{
       live="<span class='badge verified'>✓ 已验证可切换</span>";
       if(r.probe_ms!=null)meta+="<span class=qtag>轮探 "+r.probe_ms+" ms</span>";
       if(r.vms!=null)meta+="<span class=qtag>验证 "+r.vms+" ms</span>";
-      if(r.mbps!=null)meta+="<span class=qtag>速度 "+r.mbps+" Mbps</span>";
-      if(r.stability!=null)meta+="<span class=qtag>稳定 "+Math.round(r.stability*100)+"%</span>";
+      if(r.mbps!=null)meta+="<span class=qtag>验证速度 "+r.mbps+" Mbps</span>";
+      if(r.stability!=null)meta+="<span class=qtag>轮探稳定 "+Math.round(r.stability*100)+"%</span>";
       if(r.ipqc)meta+="<span class=qtag>"+esc(r.ipqc)+"</span>";
       bts=swf;
     }
@@ -406,11 +406,11 @@ document.querySelectorAll("[data-count]").forEach(function(el){
         ib.innerHTML="⚠ 入口不通（"+esc(d.inbound.detail_text||"")+"），代理暂不可用";
       }else{ib.style.display="none";}
     }
-    // v5.34/v5.35：出口稳定率与入站状态行（出站/入站分开显示，不再共用一个“已连接”）。
+    // v5.34/v5.35：出口检查稳定率与入站状态行（出站/入站分开显示，不再共用一个“已连接”）。
     if(d.exit_stability&&d.exit_stability.samples){
       var srate=d.exit_stability.rate==null?1:d.exit_stability.rate;
-      var stxt="出口稳定率 "+Math.round(srate*100)+"%";
-      if(d.exit_stability.avg_latency_ms!=null)stxt+=" · 平均延迟 "+d.exit_stability.avg_latency_ms+"ms";
+      var stxt="出口检查稳定率 "+Math.round(srate*100)+"%";
+      if(d.exit_stability.avg_latency_ms!=null)stxt+=" · 平均延时 "+d.exit_stability.avg_latency_ms+"ms";
       stxt+="（最近 "+d.exit_stability.samples+" 次检查）";
       if(d.exit_stability.unstable)stxt+=" · 不稳定";
       setText("m-stability",stxt);
@@ -627,8 +627,15 @@ def _emergency_panel(st, nodes, cc_cfg, verified_n, vrec, probe):
     _elapsed = _em["elapsed_sec"]
     _dur = ("%d 小时 %d 分" % (_elapsed // 3600, (_elapsed % 3600) // 60)) if _elapsed >= 3600 else ("%d 分钟" % max(1, _elapsed // 60))
     _next_txt = time.strftime("%H:%M", time.localtime(_next)) if _next else "马上"
-    _comp = "已验证 %d / 轮探通 %d / 冷却中 %d / dead %d / 档案 %s %d" % (
-        verified_n, _probe_ok, _cooling, _dead_n, cc_cfg, _arc_n)
+    # v5.57 互斥漏斗：池内选定国总数 = 已验证+冷却中+轮探通待验+其余待验；
+    # dead/档案在池外单列，数字能对上账。
+    _pool_cc_n = len(_cc_nodes)
+    _probe_pending = max(0, min(_probe_ok, _pool_cc_n - verified_n - _cooling))
+    _rest_pending = max(0, _pool_cc_n - verified_n - _cooling - _probe_pending)
+    _comp = ("池内%s %d：已验证 %d · 冷却中 %d · 轮探通待验 %d · 其余待验 %d；"
+             "池外 dead %d · 档案 %s %d" % (
+        cc_cfg, _pool_cc_n, verified_n, _cooling, _probe_pending,
+        _rest_pending, _dead_n, cc_cfg, _arc_n))
     # v5.56 名实相符：_next 是池内失败冷却最早到期，不是系统下次
     # 干活时间（抓取/轮探/恢复都在这之前动）；无活动隧道时补货
     # 验证根本没跑（守卫挡住），横幅明说等待重连、补货暂停。
@@ -751,7 +758,7 @@ def _ticker_text(st, tun_s, tick_cur, counts, cc_cfg, pool_n, cc_all):
     _label = ("%s已验证" % cc_cfg) if cc_cfg else "全池已验证"
     return ("● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; %s %d 个（冷备 %d 个可切换）"
             " &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; %s"
-            " &nbsp;·&nbsp; <b>CN-GK v5.56</b>") % (
+            " &nbsp;·&nbsp; <b>CN-GK v5.57</b>") % (
         esc(tun_s), tick_cur, _label, counts["selected"], counts["cold"],
         pool_n, cc_all, esc(next_probe_text(
             st, emergency=bool(cc_cfg and emergency_status(st, cc_cfg, counts["selected"])))))
@@ -976,7 +983,7 @@ def _api_state():
             _pos += 1
             role = "冷备 %d" % _pos
         _pe = prb_q.get(ip)
-        _qrows.append({"ip": ip, "cc": nd["cc"], "flag": flag(nd["cc"]),
+        _qrows.append({"ip": ip, "cc": (nd["cc"] or "").upper(), "flag": flag(nd["cc"]),
                        "isp": (nd.get("isp") or "")[:30] or "—", "role": role,
                        "liked": ip in _likeset, "verifying": bool(_verifying_ip and ip == _verifying_ip),
                        "is_cur": is_cur,
@@ -1076,14 +1083,14 @@ def _api_state():
     if _hv.get("t"):
         _harvest_txt = "抓取 %s 新增 %d 移出 %d" % (_hv.get("t", ""), _hv.get("added", 0) or 0, _hv.get("removed", 0) or 0)
     if _ev.get("t"):
-        _harvest_txt += (" · " if _harvest_txt else "") + "淘汰 %d（%s）" % (_ev.get("n", 0) or 0, _ev.get("t", ""))
+        _harvest_txt += (" · " if _harvest_txt else "") + "最近淘汰 %d 个（%s）" % (_ev.get("n", 0) or 0, _ev.get("t", ""))
     # v5.33：节点档案（面板四个数 + 源头中断横幅；只读内存计数器，不读档案文件）。
     try:
         _arc = archive_panel_stats()
         _arc_txt = archive_summary_text(_arc)
     except Exception:
         _arc = {"count": 0, "revived_today": 0, "rate": None, "source_down": False, "source_since": None}
-        _arc_txt = "档案 %s 0 · 其他国家 0 · 今日复活(%s) 0/— · 可立即重测 0 · 源头正常" % (_cc_cfg or "—", _cc_cfg or "—")
+        _arc_txt = "档案 %s 0 · 其他国家 0 · 今日复活/重测(%s) 0/— · 档案中可立即重测 0 · 源头正常" % (_cc_cfg or "—", _cc_cfg or "—")
     # v5.34：出站稳定率 + 入站状态 + 连接失效标记（与 do_GET 同口径，供 3 秒轮询）。
     _es = st.get("exit_stability") or {}
     _inb = st.get("inbound") or {}
@@ -1140,7 +1147,7 @@ def _api_state():
             "conn_text": (fmt_duration(session_elapsed_sec(cur))
                           if session_elapsed_sec(cur) is not None else "—"),
             "verified": (st.get("last_verify") or {}).get("t", ""),
-            "speed": ("%s Mbps" % ex.get("speed_mbps")) if ex.get("speed_mbps") is not None else "—",
+            "speed": ("%s Mbps（%s测）" % (ex.get("speed_mbps"), ex.get("speed_t"))) if ex.get("speed_mbps") is not None and ex.get("speed_t") else (("%s Mbps" % ex.get("speed_mbps")) if ex.get("speed_mbps") is not None else "—"),
             "web": ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—",
             "tun": _act, "standby": _sb_txt,
             "disc": _disc_out,
@@ -1367,7 +1374,7 @@ class Panel(BaseHTTPRequestHandler):
                     e = hist_get(_h, n)
                     return (e.get("ok", 0) + 1.0) / (_tot2(n) + 2.0) if _tot2(n) else 0.0
                 ranked = [n for n in ranked if _tot2(n) >= 3]
-                ranked.sort(key=lambda n: (-_adj(n), -_tot2(n), -n["rank"]))
+                ranked.sort(key=lambda n: (0 if (cur and n["ip"] == cur.get("ip")) else (1 if _verified(n["ip"]) else 2), -_adj(n), -_tot2(n), -n["rank"]))  # v5.57 当前/已验证置顶，负评分不插队
                 res_ranked = sum(1 for n in ranked if n.get("residential") is True)
         except Exception as ex:
             nodes = []; ranked = []; res_ranked = 0; res_all = 0; cc_all = 0
@@ -1385,7 +1392,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "注册模式 · " + mode_chip
         # v5.36：系统状态如实显示——健康失败/入口不通/连接失效时不写死“在线”。
         _sys_txt = _system_status(st)["text"]
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.56</div></div><div class=sys-right><span class=sys-chip>● 系统 <b id=sys-chip-txt>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.57</div></div><div class=sys-right><span class=sys-chip>● 系统 <b id=sys-chip-txt>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1448,7 +1455,7 @@ class Panel(BaseHTTPRequestHandler):
             _sb_txt = "单隧道"
         if cur:
             ex = cur.get("exit") or {}
-            speed_s = ("%s Mbps" % ex.get("speed_mbps")) if ex.get("speed_mbps") is not None else "—"
+            speed_s = ("%s Mbps（%s测）" % (ex.get("speed_mbps"), ex.get("speed_t"))) if ex.get("speed_mbps") is not None and ex.get("speed_t") else (("%s Mbps" % ex.get("speed_mbps")) if ex.get("speed_mbps") is not None else "—")
             web_s = ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"
             _iq_cur = _ipqc_text(_vrec(cur.get("ip", "")))
             _meta_parts = []
@@ -1464,7 +1471,7 @@ class Panel(BaseHTTPRequestHandler):
             <div class=cur-head><h2>当前出口节点</h2><div class=cur-state><div class=dot id=m-dot></div><div class=live-txt id=m-live>已连接 · 隧道已连接</div></div><div class=cur-dur><span>已连接时长</span><b id=m-conn>%s</b></div></div>
             <div class=cur-iprow><div class=exitip id=m-exitip>%s</div><div class=cur-actions><form method=post action='%s/speed'><button>测速</button></form><form method=post action='%s/blacklist/add'><button class=red>拉黑当前出口</button></form><form method=post action='%s/disconnect'><button class=red>断开</button></form></div></div>
             <div class=cur-meta>%s</div>
-            <div class=metrics4><div class=metric><span>连接自</span><b class=since id=m-since>%s</b></div><div class=metric><span>后台最近验证</span><b id=m-verified>%s</b></div><div class=metric><span>实测速度</span><b class=c id=m-speed>%s</b></div><div class=metric><span>网页延时</span><b class=c id=m-web>%s</b></div></div>
+            <div class=metrics4><div class=metric><span>连接自</span><b class=since id=m-since>%s</b></div><div class=metric><span>后台最近验证</span><b id=m-verified>%s</b></div><div class=metric><span>当前实测速度</span><b class=c id=m-speed>%s</b></div><div class=metric><span>网页延时</span><b class=c id=m-web>%s</b></div></div>
             <div class=tunband><span class=lbl>当前隧道</span><b id=m-tun>%s</b><span class=sep>·</span><span class=lbl>备用</span><span id=m-standby>%s</span></div>
             <div class=cur-status-slot></div>
             </div></div>""" % (
@@ -1506,14 +1513,14 @@ class Panel(BaseHTTPRequestHandler):
             # v5.34：出站与入站分开显示——稳定率行 + 入站状态行（与 _api_state 同口径）。
             _stab = st.get("exit_stability") or {}
             if _stab.get("samples"):
-                _stab_txt = "出口稳定率 %d%%" % int(round(float(_stab.get("rate", 1.0) or 1.0) * 100))
+                _stab_txt = "出口检查稳定率 %d%%" % int(round(float(_stab.get("rate", 1.0) or 1.0) * 100))
                 if _stab.get("avg_latency_ms") is not None:
-                    _stab_txt += " · 平均延迟 %dms" % int(_stab.get("avg_latency_ms") or 0)
+                    _stab_txt += " · 平均延时 %dms" % int(_stab.get("avg_latency_ms") or 0)
                 _stab_txt += "（最近 %d 次检查）" % int(_stab.get("samples") or 0)
                 if _stab.get("unstable"):
                     _stab_txt += " · 不稳定"
             else:
-                _stab_txt = "出口稳定率 —（检查采集中）"
+                _stab_txt = "出口检查稳定率 —（检查采集中）"
             _stab_html = "<span id=m-stability>%s</span>" % esc(_stab_txt)
             _inb_html = "<span id=m-inbound>%s</span>" % esc(_inbound_text(st.get("inbound") or {}))
             # v5.36：fixed-ip 临时回落明确显示（fixed IP 不可用、当前是回落节点）。
@@ -1567,7 +1574,7 @@ class Panel(BaseHTTPRequestHandler):
             _e["total"] += 1
             if _verified(_n["ip"]):
                 _e["verified"] += 1
-        _ver_label = ("%s已验证可切换" % _cc_cfg) if _cc_cfg else "全池已验证可切换"
+        _ver_label = ("%s已验证 / 池内%s总数" % (_cc_cfg, _cc_cfg)) if _cc_cfg else "全池已验证 / 池内总数"
         stats = """<div class=stats><div class=stat><b id=st-pool>%d</b><span>节点池</span></div><div class=stat><b class=g id=st-res>%d</b><span>家宽节点</span></div><div class=stat><b class=c id=st-cc>%d</b><span>覆盖国家</span></div><div class=stat><b class=g id=st-ver>%d / %d</b><span>%s</span></div></div>""" % (
             len(nodes), res_all, cc_all, _verified_n, _cc_n, esc(_ver_label))
         # v5.10：池子按原因统计（已验证 / 节点无响应 / 出口不通 / 连接被拒·认证 / 本机问题 / 待验证）。
@@ -1579,7 +1586,7 @@ class Panel(BaseHTTPRequestHandler):
         if _hv.get("t"):
             _harvest_txt = "抓取 %s 新增 %d 移出 %d" % (_hv.get("t", ""), _hv.get("added", 0) or 0, _hv.get("removed", 0) or 0)
         if _ev.get("t"):
-            _harvest_txt += (" · " if _harvest_txt else "") + "淘汰 %d（%s）" % (_ev.get("n", 0) or 0, _ev.get("t", ""))
+            _harvest_txt += (" · " if _harvest_txt else "") + "最近淘汰 %d 个（%s）" % (_ev.get("n", 0) or 0, _ev.get("t", ""))
         _cause_txt = "池子验证：全池已验证 %d · 节点无响应 %d · 出口不通 %d · 连接被拒/认证 %d · 本机问题 %d · ipqc 不合格 %d · 已拉黑 %d · 待验证 %d" % (
             _cause_n["verified"], _cause_n["noresponse"], _cause_n["exit"],
             _cause_n["refused"], _cause_n["local"], _cause_n["ipqc"],
@@ -1605,7 +1612,7 @@ class Panel(BaseHTTPRequestHandler):
                         for v, label in [("manual", "手动（不自动切换）"), ("auto", "智能自动"), ("fixed-country", "固定国家"), ("fixed-ip", "固定 IP")])
         ctrl = """<div class=card><h2>控制</h2>
         <div class=frow><form method=post action='%s/mode'><label>模式</label> <select name=mode>%s</select>
-        <label>国家</label> <input name=cc size=3 value='%s' placeholder='JP'> <button>保存模式</button></form>
+        <label>国家</label> <input name=cc size=3 value='%s' placeholder='如 US'> <button>保存模式</button></form>
         <form method=post action='%s/refresh'><button class=gray>刷新节点列表</button></form>
         <form method=post action='%s/register/on'><button class=gray>开启注册模式（钉死当前出口）</button></form></div>
         <div class=note>注册模式：注册/登录账号时钉死当前已验证出口 IP，期间不自动切换、手动切换与改模式被拒绝；钉死节点失效或出口 IP 变化时网关拒绝转发（fail-closed），绝不跳 IP、绝不降级直连。默认 2 小时过期，横幅上可延长或退出。</div>
@@ -1670,7 +1677,7 @@ class Panel(BaseHTTPRequestHandler):
                 else:
                     pos += 1
                     role = "冷备 %d" % pos
-                sub = "%s · %s · %s" % (role, esc(nd["cc"]), esc((nd.get("isp") or "")[:30]) or "—")
+                sub = "%s · %s · %s" % (role, esc((nd["cc"] or "").upper()), esc((nd.get("isp") or "")[:30]) or "—")
                 if ip in _likeset:
                     sub = "♥ " + sub
                 # 队列里的节点都已验证（只认真实隧道验证）。正在重验的标“验证中…”。
@@ -1683,6 +1690,12 @@ class Panel(BaseHTTPRequestHandler):
                         live += " <span class='badge bad'>已拉黑</span>"
                     elif _iqt_cur:
                         meta += "<span class=qtag>%s</span>" % esc(_iqt_cur)
+                    _mb_cur = _vrec(ip).get("mbps")
+                    if isinstance(_mb_cur, (int, float)):
+                        meta += "<span class=qtag>验证速度 %s Mbps</span>" % _mb_cur
+                    _pe_cur = prb_q.get(ip)
+                    if _pe_cur and isinstance(_pe_cur.get("up"), (int, float)):
+                        meta += "<span class=qtag>轮探稳定 %s%%</span>" % int(round(_pe_cur.get("up") * 100))
                     btns = "<span class='badge idle'>当前连接</span>"
                     dot_html = "<span class=pdot style='background:#00ffa3'></span>"
                 elif _verifying_ip and ip == _verifying_ip:
@@ -1699,9 +1712,9 @@ class Panel(BaseHTTPRequestHandler):
                         meta += "<span class=qtag>验证 %s ms</span>" % int(_vm2)
                     _mb2 = _vrec(ip).get("mbps")
                     if isinstance(_mb2, (int, float)):
-                        meta += "<span class=qtag>速度 %s Mbps</span>" % _mb2
+                        meta += "<span class=qtag>验证速度 %s Mbps</span>" % _mb2
                     if _pe and isinstance(_pe.get("up"), (int, float)):
-                        meta += "<span class=qtag>稳定 %s%%</span>" % int(round(_pe.get("up") * 100))
+                        meta += "<span class=qtag>轮探稳定 %s%%</span>" % int(round(_pe.get("up") * 100))
                     _iqt = _ipqc_text(_vrec(ip))
                     if _iqt:
                         meta += "<span class=qtag>%s</span>" % esc(_iqt)
@@ -1748,14 +1761,20 @@ class Panel(BaseHTTPRequestHandler):
             tot = e.get("ok", 0) + e.get("fail", 0)
             rate = ("%d%%（%d次）" % (round(e["ok"] * 100 / tot), tot)) if tot else "—"
             ms = e.get("ms"); ms = ("%s ms" % ms) if ms is not None else "—"
-            if n.get("residential") is True: badge = "<span class=badge>家宽</span>"
+            _iqt_n = _ipqc_text(_vrec(n["ip"]))
+            if _iqt_n.startswith("ipqc ") and "分" in _iqt_n and "不通过" not in _iqt_n:
+                badge = "<span class=badge>家宽(ipqc)</span>"  # v5.57 ipqc 已判住宅，合并信号
+            elif n.get("residential") is True: badge = "<span class=badge>家宽</span>"
             elif n.get("residential") is False: badge = "<span class='badge dc'>机房</span>"
             else: badge = "<span class=mut>未知</span>"
-            own = badge + " " + esc((n.get("isp") or "")[:30])
+            own = badge + " <span title='%s'>%s</span>" % (esc(n.get("isp") or ""), esc(n.get("isp") or "—"))
             is_cur = bool(cur) and n["ip"] == cur.get("ip")
             now = "<span class='badge now'>当前</span>" if is_cur else ""
             pe = prb.get(n["ip"])
-            if pe and pe.get("ok") is True:
+            if is_cur or _verified(n["ip"]):
+                # v5.57 已验证/当前连接以真实隧道验证为准，旧轮探红点不作准
+                dot = "<span class=pdot style='background:#1db954' title='已验证可切换（轮探旧结果不作准）'></span>"
+            elif pe and pe.get("ok") is True:
                 dot = "<span class=pdot style='background:#1db954' title='轮探可达 · %s ms · %s 探测'></span>" % (pe.get("ms"), time.strftime("%H:%M", time.localtime(pe.get("t", 0))))
             elif pe and pe.get("ok") is False:
                 dot = "<span class=pdot style='background:#d3382c' title='不可达 · %s 探测'></span>" % time.strftime("%H:%M", time.localtime(pe.get("t", 0)))
@@ -1786,9 +1805,9 @@ class Panel(BaseHTTPRequestHandler):
                 # v5.30：已验证节点显示实测速度与轮探稳定分（与冷备队列同一口径）。
                 _mb = _vrec(n["ip"]).get("mbps")
                 if isinstance(_mb, (int, float)):
-                    _vrest += " <span class=mut>速度 %s Mbps</span>" % _mb
+                    _vrest += " <span class=mut>验证速度 %s Mbps</span>" % _mb
                 if pe and isinstance(pe.get("up"), (int, float)):
-                    _vrest += " <span class=mut>稳定 %s%%</span>" % int(round(pe.get("up") * 100))
+                    _vrest += " <span class=mut>轮探稳定 %s%%</span>" % int(round(pe.get("up") * 100))
                 if tot: _vrest += " / %s" % rate
             elif _verify_failed(n["ip"]):
                 _vb = "<span class='badge bad'>隧道验证失败</span>"
@@ -1805,16 +1824,16 @@ class Panel(BaseHTTPRequestHandler):
                 elif pe and pe.get("ok") is True:
                     _vrest = "<span class=badge>轮探通 %s ms</span>" % pe.get("ms")
                     if isinstance(pe.get("up"), (int, float)):
-                        _vrest += " <span class=mut>稳定 %s%%</span>" % int(round(pe.get("up") * 100))
+                        _vrest += " <span class=mut>轮探稳定 %s%%</span>" % int(round(pe.get("up") * 100))
                 elif pe and pe.get("ok") is False:
                     _vrest = "<span class=mut>不可达</span>"
                 else:
                     _vrest = "%s / %s" % (ms, rate)
             cell = ("<span class=vbadge data-ip='%s'>%s</span>" % (esc(n["ip"]), _vb)) + _vrest
-            rows.append("<tr%s><td>%s<b>%s</b></td><td>%s %s</td><td>%s</td><td>%s</td><td>%s ms</td><td>%s Mbps</td><td>%s</td><td>%s</td><td><span class=rank>%s</span></td>"
+            rows.append("<tr%s><td>%s<b>%s</b></td><td>%s %s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td><span class=rank>%s</span></td>"
                         "<td>%s<form method=post action='%s/switch'><input type=hidden name=ip value='%s'><button class=sm>切换</button></form></td></tr>" % (
                 " class=cur" if is_cur else "", dot,
-                esc(n["ip"]), flag(n["cc"]), esc(n["cc"]), own, esc(n.get("proto", "")), n.get("ping") or 200, round((n.get("speed") or 0) / 1e6),
+                esc(n["ip"]), flag(n["cc"]), esc((n["cc"] or "").upper()), own, esc(n.get("proto", "")), ("%s ms" % n.get("ping")) if n.get("ping") else "—", ("%s Mbps" % round((n.get("speed") or 0) / 1e6)) if n.get("speed") else "—",
                 n.get("sessions") or 0, cell, n.get("rank", 0), now, base, esc(n["ip"])))
         if meas_only and not rows:
             rows.append("<tr><td colspan=10 class=mut>暂无连接过 ≥3 次的节点（本机历史记录不足）。</td></tr>")
@@ -1822,9 +1841,9 @@ class Panel(BaseHTTPRequestHandler):
         if cc:
             auto_btn = "<form method=post action='%s/auto'><input type=hidden name=cc value='%s'><button>连 %s 最优</button></form>" % (base, esc(cc), esc(cc))
         table = """<div class=card><h2>节点（%s，共 %d 个，家宽 %d 个%s）</h2><div class=frow>%s</div>
-        <div class=tblwrap><table><tr><th>IP</th><th>国家</th><th>归属</th><th>协议</th><th>API延迟</th><th>速度</th><th>在线</th><th>实测 / 成功率</th><th>评分</th><th></th></tr>%s</table></div>
-        <div class=note>归属按主机名 / 运营者 / ip-api 多信号判定：vpn+数字主机名或个人运营者 = 家宽，public-vpn 学术服务器与机房归属 = 机房。实测与成功率来自本机历史连接记录，越用越准；成功率后的（n次）是实测次数，次数越多越可信。默认只显示连接过 ≥3 次的节点并按成功率排序。评分含家宽 / UDP / 实测时延加权。IP 前的圆点是后台可达轮探（E2 调低后约 125 分钟轮完一遍全池）：绿 = 轮探通、红 = 不可达、灰 = 未探或 tls-auth 探不了；轮探通只代表端口有响应，不代表隧道能建起来。真正能秒切换的是标“✓ 已验证可切换”的节点（后台已在空闲隧道上真实建隧道验过出口，轮探通过的节点都会排队验，只验选定国家，选定国空了才回落他国），以及实测成功率高的节点。标“隧道验证失败”的是最近真实建隧道没通的（后跟失败原因），别切。没有历史记录的节点，实测列直接显示轮探结果。</div></div>""" % (
-            esc(cc or "全部"), len(ranked), res_ranked, "" if cc else "，显示前 60", auto_btn, "".join(rows))
+        <div class=tblwrap><table><tr><th>IP</th><th>国家</th><th>归属</th><th>协议</th><th>API标称延时</th><th>API标称速度</th><th>在线会话(API)</th><th>实测 / 成功率</th><th>评分</th><th></th></tr>%s</table></div>
+        <div class=note>归属按主机名 / 运营者 / ip-api 多信号判定：vpn+数字主机名或个人运营者 = 家宽，public-vpn 学术服务器与机房归属 = 机房。实测与成功率来自本机历史连接记录，越用越准；成功率后的（n次）是实测次数，次数越多越可信。默认只显示连接过 ≥3 次的节点并按成功率排序。评分含家宽 / UDP / 实测延时加权。IP 前的圆点是后台可达轮探（E2 调低后约 125 分钟轮完一遍全池）：绿 = 轮探通、红 = 不可达、灰 = 未探或 tls-auth 探不了；轮探通只代表端口有响应，不代表隧道能建起来。真正能秒切换的是标“✓ 已验证可切换”的节点（后台已在空闲隧道上真实建隧道验过出口，轮探通过的节点都会排队验，只验选定国家，选定国空了才回落他国），以及实测成功率高的节点。标“隧道验证失败”的是最近真实建隧道没通的（后跟失败原因），别切。没有历史记录的节点，实测列直接显示轮探结果。</div></div>""" % (
+            esc(cc or "全部"), len(ranked), res_ranked, "（显示前 60）" if len(ranked) > 60 else "", auto_btn, "".join(rows))
         ev = "\n".join("%s  %s" % (e["t"], e["msg"]) for e in st.get("events", [])[-15:][::-1])
         log = "<div class=card><h2>事件</h2><pre id=ev-log>%s</pre></div>" % esc(ev)
         # 切换状态横幅：放最上面，点“切换”后一眼就能看到进行中 / 成功 / 失败。
@@ -1905,7 +1924,7 @@ class Panel(BaseHTTPRequestHandler):
         <div class=frow><a href='%s/?cc=%s&meas=0'>全部节点</a> · <a href='%s/?cc=%s&ver=1&meas=0'>可切换</a></div></div></details>""" % (
             esc(_sel_cc or "未选"), "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
-        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.56</div>"
+        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.57</div>"
         self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + emergency_html + ipqc_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
 
     def do_POST(self):

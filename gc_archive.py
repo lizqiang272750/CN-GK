@@ -783,9 +783,8 @@ def archive_panel_stats():
         since_s = None
     # 分区存量与可立即重测：档案文件缓存现算（与 archive_pick 同口径）。
     try:
-        _pool_ps = load_json(p("nodes.json"), [])
         _emerg = bool(gc_common.emergency_live(
-            st, _pool_ps if isinstance(_pool_ps, list) else []))
+            st, gc_common.pool_ipcc_cached()))  # v5.57 精简缓存，不全量读池
     except Exception:
         _em = st.get("emergency") or {}
         _emerg = bool(_em.get("active")) and (_em.get("cc") or "").upper() == sel_cc
@@ -838,10 +837,10 @@ def archive_summary_text(s=None):
     src = "源头中断" if s.get("source_down") else "源头正常"
     _cc = (s.get("sel_cc") or "").upper()
     if not _cc:
-        return "档案 未选国家（暂停收录/复活）· 其他国家 %d · 今日复活 — · 可立即重测 0 · %s" % (
+        return "档案 未选国家（暂停收录/复活）· 其他国家 %d · 今日复活/重测 — · 档案中可立即重测 0 · %s" % (
             s.get("other_n") or s.get("count") or 0, src)
     _probed_txt = "—" if not s.get("probed_today") else str(s.get("probed_today"))
-    return "档案 %s %d · 其他国家 %d · 今日复活(%s) %d/%s · 可立即重测 %d · %s" % (
+    return "档案 %s %d · 其他国家 %d · 今日复活/重测(%s) %d/%s · 档案中可立即重测 %d · %s" % (
         _cc, s.get("sel_n") or 0, s.get("other_n") or 0, _cc,
         s.get("revived_today") or 0, _probed_txt,
         s.get("ready") or 0, src)

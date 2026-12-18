@@ -113,7 +113,16 @@ def enriched_pool(force=False):
                     and _enriched_cache["key"] == _key
                     and time.time() - _enriched_cache["at"] < ENRICHED_POOL_TTL_SEC):
                 return _enriched_cache["nodes"]
-    with _enriched_build_lock:
+    # v5.57 stale-while-revalidate：已有旧缓存且别人正在重建时直接
+    # 返回旧池，不让面板/切换在抓取+ISP 网络上排队等锁。
+    if not force and not _enriched_build_lock.acquire(blocking=False):
+        with _enriched_lock:
+            if _enriched_cache["nodes"] is not None:
+                return _enriched_cache["nodes"]
+        _enriched_build_lock.acquire()
+    elif force:
+        _enriched_build_lock.acquire()
+    try:
         # 等锁期间别人可能已建好（force 除外，force 必须真刷新）。
         if not force:
             _key = _enriched_key()
@@ -130,6 +139,8 @@ def enriched_pool(force=False):
                 _enriched_cache["at"] = time.time()
                 _enriched_cache["nodes"] = _nodes
         return _nodes
+    finally:
+        _enriched_build_lock.release()
 
 # ---------------------------------------------------------------- node list
 def _fetch_one(url):
@@ -748,20 +759,18 @@ PREFER_RES = os.environ.get("GATECORE_PREFER_RES", "1") != "0"
 
 
 def _isp_lookup(ips):
-    """ip-api 批量查归属（isp/org/as），缓存 24h。H13 文件锁串行
-    （enrich 并发不再互相覆盖 isp.json）；H12 每批总 deadline。"""
-    with file_lock(p("isp.json")):
-        return _isp_lookup_locked(ips)
-
-
-def _isp_lookup_locked(ips):
-    cache = load_json(p("isp.json"), {})
-    if not isinstance(cache, dict): cache = {}
+    """ip-api 批量查归属（isp/org/as），缓存 24h。v5.57 网络请求
+    移出文件锁：读缓存（锁内）→ 查缺失（锁外，可达 25 秒）→
+    合并写回（锁内重读合并，不覆盖并发写入）。此前持锁查网络，
+    enrich/面板/抓取全被一把锁堵住。"""
     now = int(time.time())
-    # v5.37：毒缓存守卫 + 修剪 7 天前条目，isp.json 不再只增不减。
-    cache = {k: v for k, v in cache.items()
-             if isinstance(v, dict) and now - float(v.get("ts", 0) or 0) <= 7 * 86400}
+    with file_lock(p("isp.json")):
+        cache = load_json(p("isp.json"), {})
+        if not isinstance(cache, dict): cache = {}
+        cache = {k: v for k, v in cache.items()
+                 if isinstance(v, dict) and now - float(v.get("ts", 0) or 0) <= 7 * 86400}
     todo = [ip for ip in ips if ip not in cache or now - float(cache[ip].get("ts", 0) or 0) > 86400]
+    fresh = {}
     for i in range(0, len(todo), 100):
         chunk = todo[i:i + 100]
         try:
@@ -769,27 +778,34 @@ def _isp_lookup_locked(ips):
             req = urllib.request.Request("http://ip-api.com/batch", data=body,
                                          headers={"Content-Type": "application/json", "User-Agent": "gatecore/1.0"})
             _dl = time.time() + 25
-            _parts = []
-            _tot = 0
+            _parts = []; _tot = 0
             with urllib.request.urlopen(req, timeout=25) as _resp:
                 while True:
                     if time.time() > _dl:
                         raise RuntimeError("ip-api 查询超时")
                     _c = _resp.read(262144)
-                    if not _c:
-                        break
+                    if not _c: break
                     _tot += len(_c)
                     if _tot > 4 * 1024 * 1024:
                         raise RuntimeError("ip-api 返回过大")
                     _parts.append(_c)
-            _body_b = b"".join(_parts)
-            for item in json.loads(_body_b.decode()):
+            for item in json.loads(b"".join(_parts).decode()):
                 if item.get("status") == "success":
-                    cache[item["query"]] = {"isp": item.get("isp", ""), "org": item.get("org", ""),
+                    fresh[item["query"]] = {"isp": item.get("isp", ""), "org": item.get("org", ""),
                                             "as": item.get("as", ""), "ts": now}
         except Exception as ex:
             print("[classify] ip-api 查询失败:", ex, flush=True)
-    save_json(p("isp.json"), cache)
+    if fresh:
+        with file_lock(p("isp.json")):
+            cur = load_json(p("isp.json"), {})
+            if not isinstance(cur, dict): cur = {}
+            cur = {k: v for k, v in cur.items()
+                   if isinstance(v, dict) and now - float(v.get("ts", 0) or 0) <= 7 * 86400}
+            cur.update(fresh)
+            save_json(p("isp.json"), cur)
+            cache = cur
+    else:
+        cache.update(fresh)
     return cache
 
 

@@ -296,6 +296,28 @@ def emergency_live(st, nodes, now=None):
     return emergency_status(st, cc, counts["selected"], now)
 
 
+_POOL_IPCC_CACHE = {"key": None, "nodes": None}
+_POOL_IPCC_LOCK = threading.Lock()
+
+def pool_ipcc_cached():
+    """v5.57：面板 3 秒轮询不再全量解析 nodes.json（5MB+，堆保留
+    回潮点）。只缓存 ip/cc 精简列表，按 (mtime,size) 失效。"""
+    try:
+        _st = os.stat(p("nodes.json"))
+        _key = (_st.st_mtime, _st.st_size)
+    except Exception:
+        return []
+    with _POOL_IPCC_LOCK:
+        if _POOL_IPCC_CACHE["key"] == _key and _POOL_IPCC_CACHE["nodes"] is not None:
+            return _POOL_IPCC_CACHE["nodes"]
+    pool = load_json(p("nodes.json"), [])
+    nodes = [{"ip": n.get("ip"), "cc": n.get("cc")} for n in pool
+             if isinstance(n, dict) and n.get("ip")] if isinstance(pool, list) else []
+    with _POOL_IPCC_LOCK:
+        _POOL_IPCC_CACHE["key"] = _key
+        _POOL_IPCC_CACHE["nodes"] = nodes
+    return nodes
+
 def emergency_live_from_disk(st=None, now=None):
     """无现成节点列表时从 nodes.json 原始池现算补货（不 enrich、
     不触发抓取）。读不到池时回落 state 标记。"""
@@ -303,9 +325,7 @@ def emergency_live_from_disk(st=None, now=None):
         if st is None:
             get_state, = _bind("get_state")
             st = get_state()
-        pool = load_json(p("nodes.json"), [])
-        if isinstance(pool, list):
-            return emergency_live(st, pool, now)
+        return emergency_live(st, pool_ipcc_cached(), now)
     except Exception:
         pass
     em = (st or {}).get("emergency") if isinstance(st, dict) else None
@@ -1480,6 +1500,15 @@ def update_state(mutator):
         _set(st)
         return result
 
+
+def update_state_fields(**fields):
+    """v5.57：单/多字段事务写（update_state 覆盖面扩大）。长操作后
+    只写自己那几个字段，不再整表写回旧快照覆盖并发的 current/
+    manual_pick/register_mode。"""
+    def _mut(st):
+        st.update(fields)
+        return True
+    return update_state(_mut)
 
 def add_event(msg):
     def _mut(st):
