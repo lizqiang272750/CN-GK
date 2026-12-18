@@ -283,7 +283,9 @@ class FakeDualTunnel:
         self.log.append(("verify", slot.dev, slot.node["ip"] if slot.node else None))
         if slot.node and slot.node["ip"] in self.exit_ok_ips:
             return ({"status": "success", "query": slot.node["ip"],
-                    "countryCode": "JP", "country": "Japan", "isp": "Test ISP"}, None)
+                    "countryCode": slot.node.get("cc", "JP"),
+                    "country": slot.node.get("country", "Japan"),
+                    "isp": "Test ISP"}, None)
         _why = self.exit_why.get(slot.node["ip"], "exit_tcp") if slot.node else "exit_tcp"
         return (None, _why)
 
@@ -333,7 +335,9 @@ class Env:
             n["ip"], (True, 10, "tcp"))
         gc.exit_check = lambda cfg, timeout=12: self.exit_map.get(
             "default", {"status": "success", "query": self.tun.current_ip,
-                        "countryCode": "JP", "country": "Japan", "isp": "Test ISP"})
+                        "countryCode": next((n.get("cc", "JP") for n in (getattr(self, "pool", None) or POOL) if n["ip"] == self.tun.current_ip), "JP"),
+             "country": next((n.get("country", "Japan") for n in (getattr(self, "pool", None) or POOL) if n["ip"] == self.tun.current_ip), "Japan"),
+             "isp": "Test ISP"})
         gc.get_state = lambda: self.state
         gc.set_state = lambda st: self.state.update(st) or None
         gc.add_event = lambda msg: self.events.append(msg)
@@ -491,7 +495,7 @@ e.tun.ok_ips = {"138.64.209.183"}
 e.tun.exit_ok_ips = {"138.64.209.183"}
 e.probe_map = {"198.51.100.9": (True, 120, "udp")}
 r = gc.connect_node({}, TGT, track_switch=True)
-results.append(check("V7 no verified fallback returns False", r is False))
+results.append(check("V7 no verified fallback returns kept_current", r == "kept_current"))
 results.append(check("V7 current still JP", e.state["current"]["ip"] == "138.64.209.183"))
 results.append(check("V7 status failed, current kept",
                      e.state.get("switch", {}).get("status") == "failed"
@@ -526,7 +530,7 @@ results.append(check("V9 no 'only liked' filter checkbox",
 
 # ---------------- V10: switch budget ----------------
 import inspect as _inspect
-_src = _inspect.getsource(gc.connect_node)
+_src = _inspect.getsource(gc._connect_node_impl)
 results.append(check("V10 connect_node enforces SWITCH_BUDGET_SEC",
                      "SWITCH_BUDGET_SEC" in _src and "_over_budget" in _src))
 import sys as _sys
@@ -937,6 +941,7 @@ results.append(check("V60 switch-back event recorded for JP",
 # ---------------- V61: v5.23 — auto-switch still falls back to other verified countries (display only) ----------------
 # 队列显示不再回落他国，但自动切换内部仍先选定国、再他国已验证兜底：US 一个已验证都没有，
 # 主节点断开时也要能切到已验证的 JP 节点，不断网（挑验证延时最快的那个）。
+# v5.55 M6：补货时先试有限选定国未验证——本例 US 未验证节点试连失败后才回落 JP。
 e = Env(pool=[JP, JP2, US1], dual=True); e.install()
 e.set_current(JP, layer={"kind": "primary", "cc": "JP", "idx": 0})
 e.state["cc"] = "US"
@@ -946,8 +951,8 @@ _now61 = time.time()
 e.state["verify_status"] = {
     "138.64.209.183": {"verified": True, "vt": _now61, "vms": 200, "vexit": "138.64.209.183"},
     "203.0.113.10": {"verified": True, "vt": _now61, "vms": 150, "vexit": "203.0.113.10"}}
-e.tun.ok_ips = {"138.64.209.183", "203.0.113.10", "203.0.113.21"}
-e.tun.exit_ok_ips = {"138.64.209.183", "203.0.113.10", "203.0.113.21"}
+e.tun.ok_ips = {"138.64.209.183", "203.0.113.10"}
+e.tun.exit_ok_ips = {"138.64.209.183", "203.0.113.10"}
 r = gc.connect_node({}, None, "")
 results.append(check("V61 auto-select falls back to verified JP (fastest first) when no US node is verified",
                      r is True and e.state["current"]["ip"] == "203.0.113.10",
@@ -1033,7 +1038,7 @@ r = gc.connect_node({}, US_TGT, "", True)
 _sw64 = e.state.get("switch") or {}
 _vs64 = (e.state.get("verify_status") or {}).get("203.0.113.21") or {}
 results.append(check("V64 post-swap E2 exit rolls back, banner names the reason, badge kept",
-                     r is False
+                     r == "kept_current"
                      and e.state["current"]["ip"] == "138.64.209.183"
                      and "换路后出口不符" in _sw64.get("msg", "")
                      and "当前连接保持" in _sw64.get("msg", "")
@@ -1069,7 +1074,7 @@ r = gc.connect_node({}, US_TGT, "", True)
 _sw65 = e.state.get("switch") or {}
 _vs65 = (e.state.get("verify_status") or {}).get("203.0.113.21") or {}
 results.append(check("V65 post-swap exit still the old node rolls back and names the reason",
-                     r is False
+                     r == "kept_current"
                      and e.state["current"]["ip"] == "138.64.209.183"
                      and "换路后出口不符" in _sw65.get("msg", "")
                      and _vs65.get("verified") is True

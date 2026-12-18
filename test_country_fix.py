@@ -82,7 +82,9 @@ class Env:
         gc.probe_node = lambda n, timeout=3.0: (True, 10, "tcp")
         gc.exit_check = lambda cfg, timeout=12: (
             {"status": "success", "query": self.tun.current_ip,
-             "countryCode": "JP", "country": "Japan", "isp": "Test ISP"}
+             "countryCode": next((n.get("cc", "JP") for n in (getattr(self, "pool", None) or POOL) if n["ip"] == self.tun.current_ip), "JP"),
+             "country": next((n.get("country", "Japan") for n in (getattr(self, "pool", None) or POOL) if n["ip"] == self.tun.current_ip), "Japan"),
+             "isp": "Test ISP"}
             if self.tun.current_ip in self.tun.exit_ok_ips else None)
         gc.get_state = lambda: self.state
         gc.set_state = lambda st: self.state.update(st) or None

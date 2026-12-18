@@ -84,7 +84,9 @@ class Env:
             n["ip"], (True, 10, "tcp"))
         gc.exit_check = lambda cfg, timeout=12: (
             {"status": "success", "query": self.tun.current_ip,
-             "countryCode": "JP", "country": "Japan", "isp": "Test ISP"}
+             "countryCode": next((n.get("cc", "JP") for n in (getattr(self, "pool", None) or POOL) if n["ip"] == self.tun.current_ip), "JP"),
+             "country": next((n.get("country", "Japan") for n in (getattr(self, "pool", None) or POOL) if n["ip"] == self.tun.current_ip), "Japan"),
+             "isp": "Test ISP"}
             if self.tun.current_ip in self.tun.exit_ok_ips else None)
         gc.get_state = lambda: self.state
         gc.set_state = lambda st: self.state.update(st) or None
@@ -606,7 +608,9 @@ class FakeDualTunnel:
         self.log.append(("verify", slot.dev, slot.node["ip"] if slot.node else None))
         if slot.node and slot.node["ip"] in self.exit_ok_ips:
             return ({"status": "success", "query": slot.node["ip"],
-                    "countryCode": "JP", "country": "Japan", "isp": "Test ISP"}, None)
+                    "countryCode": slot.node.get("cc", "JP"),
+                    "country": slot.node.get("country", "Japan"),
+                    "isp": "Test ISP"}, None)
         _why = self.exit_why.get(slot.node["ip"], "exit_tcp") if slot.node else "exit_tcp"
         return (None, _why)
     def flip_to(self, slot, keep_old=False):
@@ -687,7 +691,7 @@ e.tun.ok_ips = {"138.64.209.183", "203.0.113.10"}   # 隧道能建起来
 e.tun.exit_ok_ips = {"138.64.209.183"}              # JP2 出口校验失败
 e.probe_map = {"203.0.113.10": (True, 120, "udp")}
 r = gc.connect_node({}, JP2, track_switch=True)
-results.append(check("T25 verify-fail returns False", r is False))
+results.append(check("T25 verify-fail returns kept_current", r == "kept_current"))
 results.append(check("T25 current still JP", e.state["current"]["ip"] == "138.64.209.183"))
 results.append(check("T25 no flip", not any(ev[0] == "flip" for ev in e.tun.log), str(e.tun.log)))
 results.append(check("T25 old slot never stopped", ("stop_slot", "geotun0") not in e.tun.log, str(e.tun.log)))
@@ -705,7 +709,7 @@ e.tun.ok_ips = {"138.64.209.183", "203.0.113.10"}
 e.tun.exit_ok_ips = {"138.64.209.183", "203.0.113.10"}
 e.probe_map = {"173.66.239.174": (False, None, "udp:TimeoutError")}
 r = gc.connect_node({}, US_DEAD, track_switch=True)
-results.append(check("T26 dead target tried and failed", r is False))
+results.append(check("T26 dead target tried and failed kept_current", r == "kept_current"))
 results.append(check("T26 tunnel really attempted on idle slot",
                      ("start_idle", "geotun1", "173.66.239.174") in e.tun.log, str(e.tun.log)))
 results.append(check("T26 current still JP", e.state["current"]["ip"] == "138.64.209.183"))

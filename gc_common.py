@@ -6,8 +6,9 @@
 自身的 globals() 挂到 gc_common._G 上，测试打补丁改入口命名空间后，
 各模块函数在入口用 _bind 重绑定一次，即可看到补丁后的版本
 （生产环境 _G 里的就是本模块的原函数，重绑定是空操作）。"""
-import base64, csv, hashlib, io, ipaddress, json, math, os, random, re
+import base64, csv, hashlib, io, ipaddress, json, math, os, random, re, shutil
 import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 _G = {}
@@ -65,6 +66,163 @@ EMERGENCY_PROBE_CC_INTERVAL_SEC = 120  # 补货期间选定国重探间隔（2 �
 EMERGENCY_TRANSIENT_TTL_SEC = 300      # 选定国暂时/被拒失败重验冷却（5 分钟）
 EMERGENCY_DEAD_TTL_SEC = 21600         # 选定国淘汰名单时长（6 小时，非 48 小时）
 
+# 第一批止血（H7/H8/H9）：失败后多久才准重验的统一口径（验证候选、
+# 补货构成“冷却中/下次重试”、档案冷却共用同一份，不再各算各的）。
+# ipqc/拉黑是出口身份问题，短时间内重验只会占槽：长冷却 6 小时
+# （出口 IP 换了/解除拉黑后靠候选过滤与到期自然恢复）。
+IPQC_COOLDOWN_SEC = 21600              # ipqc 不合格重验冷却（6 小时）
+BLACKLIST_COOLDOWN_SEC = 21600         # 拉黑出口重验冷却（6 小时）
+SLOW_COOLDOWN_BASE_SEC = 1800          # 出口太慢首次冷却 30 分钟，逐次翻倍
+SLOW_COOLDOWN_MAX_SEC = 7200           # 出口太慢冷却封顶 2 小时
+LOCAL_COOLDOWN_BASE_SEC = 60           # 本机类首次冷却 1 分钟，逐次翻倍
+LOCAL_COOLDOWN_MAX_SEC = 900           # 本机类单节点冷却封顶 15 分钟
+LOCAL_GLOBAL_COOLDOWN_BASE_SEC = 60    # 本机类全局退避首次 1 分钟
+LOCAL_GLOBAL_COOLDOWN_MAX_SEC = 600    # 本机类全局退避封顶 10 分钟
+# 选定国暂时/被拒失败冷却退避：5 → 15 → 30 分钟（H9，不再 5 分钟连撞）。
+EMERGENCY_TRANSIENT_BACKOFF_SEC = (300, 900, 1800)
+TRANSIENT_COOLDOWN_SEC = 1800          # 他国暂时/被拒失败冷却（30 分钟）
+
+_LOCAL_WHY_SET = {"local_dev", "local_resource", "exit_service", "route_flip", "exit_direct",
+                  "local_dns", "local_perm", "local_net"}
+_IPQC_WHY_SET = {"ipqc_dc", "ipqc_broadcast", "ipqc_lowscore", "ipqc_country"}
+_TRANSIENT_WHY_SET = {"node_noresponse", "exit_dns", "exit_tcp", "node_refused", "node_tls"}
+# H6：出口国家与节点国家不一致——隧道通、身份不对，与 ipqc 同档长冷却，
+# 不淘汰、不记节点连败（连通证据保留，见 gc_probe._fail_counters）。
+EXIT_COUNTRY_COOLDOWN_SEC = 21600
+# H6：ipqc unknown 连续给徽标上限。验证复查约 10 分钟一轮，3 次约
+# 覆盖选定国徽标 30 分钟 TTL；ipqc 长期挂时徽标不再无限续期，
+# 到期后按 ipqc_unknown 冷却 30 分钟再验（ipqc 失败缓存 1 小时）。
+IPQC_UNKNOWN_MAX_RENEW = 3
+
+
+def _backoff(base, cap, n):
+    try:
+        n = int(n or 0)
+    except Exception:
+        n = 0
+    return min(cap, base * (2 ** max(0, n - 1)))
+
+
+def cooldown_sec_for_why(why, fails=0, local_fails=0, in_cc=False):
+    """失败原因 → 重验冷却秒数（纯函数，统一口径）。
+    fails=该节点连续失败次数（本次失败后），local_fails=本机类独立计数。
+    未知原因默认 30 分钟后重验、永不据此淘汰（H3）。"""
+    why = why or ""
+    if why in _IPQC_WHY_SET:
+        return IPQC_COOLDOWN_SEC
+    if why == "exit_country":
+        return EXIT_COUNTRY_COOLDOWN_SEC
+    if why == "ipqc_unknown":
+        return 1800
+    if why == "blacklisted":
+        return BLACKLIST_COOLDOWN_SEC
+    if why == "exit_timeout":
+        return _backoff(SLOW_COOLDOWN_BASE_SEC, SLOW_COOLDOWN_MAX_SEC, fails)
+    if why in _LOCAL_WHY_SET:
+        return _backoff(LOCAL_COOLDOWN_BASE_SEC, LOCAL_COOLDOWN_MAX_SEC, local_fails)
+    if why in _TRANSIENT_WHY_SET:
+        if in_cc:
+            try:
+                idx = min(max(int(fails or 1), 1), len(EMERGENCY_TRANSIENT_BACKOFF_SEC)) - 1
+            except Exception:
+                idx = 0
+            return EMERGENCY_TRANSIENT_BACKOFF_SEC[idx]
+        return TRANSIENT_COOLDOWN_SEC
+    if why in ("node_auth", "node_config"):
+        return 1800 if in_cc else 7200
+    return 1800  # 未知原因：冷却后重验，不淘汰
+
+
+def local_global_cooldown_sec(streak):
+    """本机类全局退避秒数：连续本机类失败 streak 次 → 1/2/4/8/10 分钟封顶。"""
+    return _backoff(LOCAL_GLOBAL_COOLDOWN_BASE_SEC, LOCAL_GLOBAL_COOLDOWN_MAX_SEC, streak)
+
+
+def next_probe_text(st, now=None, emergency=None):
+    """ticker“下次轻探”真实值：按上次轮探时刻（probe_last_sweep，
+    probe_sweep 每轮写入）+ 当前间隔（补货 2 分钟/平时 5 分钟）算；
+    没有记录时只报间隔，不编造倒计时（指标名与数据源一致）。
+    emergency 可由面板按统一计数现算传入（state 里的补货标记可能滞后）。"""
+    now = time.time() if now is None else now
+    if emergency is None:
+        _em = (st or {}).get("emergency") if isinstance(st, dict) else None
+        emergency = isinstance(_em, dict) and bool(_em.get("active"))
+    interval = EMERGENCY_PROBE_CC_INTERVAL_SEC if emergency else PROBE_INTERVAL_SEC
+    try:
+        last = float((st or {}).get("probe_last_sweep") or 0)
+    except Exception:
+        last = 0
+    if not last:
+        return "轻探每 %d 分钟一轮" % max(1, interval // 60)
+    remain = last + interval - now
+    if remain <= 0:
+        return "下次轻探即将开始"
+    return "下次轻探约 %d 分钟后" % max(1, int((remain + 59) // 60))
+
+
+def verified_counts(nodes, records, cc_cfg, cur=None, now=None):
+    """已验证统一计数（面板顶部/冷备摘要/ticker/补货判定共用一份）。
+    records: {ip: 已合并的验证记录}。口径：新鲜徽标（选定国 30 分钟、
+    他国 2 小时）且节点/出口均未拉黑。返回 selected（选定国已验证；
+    无选定国=全池）、total（全池已验证）、cc_total（选定国池内总数）、
+    cur_in_queue（当前在选定国队列里）、cur_verified（当前本身已验证）、
+    cold（冷备已验证数=selected 减去当前已验证那 1 个；当前是他国兜底
+    时 selected 全部是冷备，不少算）、queue_rows（队列行数=冷备+当前行）。"""
+    now = time.time() if now is None else now
+    cc_cfg = (cc_cfg or "").upper()
+    records = records or {}
+    selected = 0
+    total = 0
+    cc_total = 0
+    cur_ip = (cur or {}).get("ip") if isinstance(cur, dict) else None
+    cur_verified = False
+    for n in nodes or []:
+        if not isinstance(n, dict) or not n.get("ip"):
+            continue
+        _cc = (n.get("cc") or "").upper()
+        _in_cc = bool(cc_cfg and _cc == cc_cfg)
+        if not cc_cfg or _in_cc:
+            cc_total += 1
+        rec = records.get(n["ip"]) or {}
+        if rec.get("verified") is not True:
+            continue
+        _ttl = FAV_VERIFY_TTL_SEC if _in_cc else VERIFY_TTL_SEC
+        try:
+            if now - float(rec.get("vt") or 0) >= _ttl:
+                continue
+        except Exception:
+            continue
+        if is_blacklisted(n["ip"], rec.get("vexit")):
+            continue
+        total += 1
+        if not cc_cfg or _in_cc:
+            selected += 1
+            if cur_ip and n["ip"] == cur_ip:
+                cur_verified = True
+    cur_cc = ((cur or {}).get("cc") or "").upper() if isinstance(cur, dict) else ""
+    cur_in_queue = bool(cur_ip) and (not cc_cfg or cur_cc == cc_cfg)
+    if cur_in_queue and cur_ip not in {n.get("ip") for n in nodes or [] if isinstance(n, dict)}:
+        cc_total += 1  # 池外当前也在队列里，分母算上它（不出现 1/0）
+    if cur_in_queue and cur_ip and not cur_verified:
+        # 当前节点可能不在池里（队列强制置顶行），已验证判定看它自己的记录。
+        rec = records.get(cur_ip) or {}
+        try:
+            cur_verified = (rec.get("verified") is True
+                            and now - float(rec.get("vt") or 0) < FAV_VERIFY_TTL_SEC
+                            and not is_blacklisted(cur_ip, rec.get("vexit")))
+        except Exception:
+            cur_verified = False
+        if cur_verified:
+            # 池外当前已验证也算进 selected（队列里看得见的那一个）。
+            selected += 1
+            total += 1
+    cold = selected - (1 if (cur_in_queue and cur_verified) else 0)
+    return {"selected": selected, "total": total, "cc_total": cc_total,
+            "cur_exists": bool(cur_ip), "cur_cc": cur_cc,
+            "cur_in_queue": cur_in_queue, "cur_verified": bool(cur_verified),
+            "cold": max(0, cold),
+            "queue_rows": max(0, cold) + (1 if cur_in_queue else 0)}
+
 
 def emergency_status(st, cc, verified_n, now=None):
     """v5.54：补货模式判定（纯函数，面板/验证/轮探共用同一口径）。
@@ -91,6 +249,65 @@ def emergency_status(st, cc, verified_n, now=None):
     return {"active": True, "cc": cc, "verified_n": verified_n,
             "since": since, "elapsed_sec": max(0, int(now - since)),
             "level": "bad" if verified_n == 0 else "warn"}
+
+def merged_verify_records(st, nodes=None, cur=None):
+    """verify_status/fav_status 两处取较新一条（补货现算/面板共用）。"""
+    st = st if isinstance(st, dict) else {}
+    vstat = st.get("verify_status") or {}
+    fstat = st.get("fav_status") or {}
+    if nodes:
+        ips = [n["ip"] for n in nodes if isinstance(n, dict) and n.get("ip")]
+    else:
+        ips = list(set(vstat) | set(fstat))
+    if cur and cur.get("ip") and cur["ip"] not in ips:
+        ips.append(cur["ip"])
+    out = {}
+    for ip in ips:
+        best, best_vt = {}, -1.0
+        for store in (vstat, fstat):
+            v = store.get(ip) or {}
+            try:
+                vt = float(v.get("vt", 0) or 0)
+            except Exception:
+                vt = 0.0
+            if vt > best_vt:
+                best_vt, best = vt, v
+        out[ip] = best
+    return out
+
+
+def emergency_live(st, nodes, now=None):
+    """H2 补货状态统一现算：面板与后台（验证/档案/轮探/抓取/预热）
+    共用同一函数，不再只靠 verify_round 维护 state['emergency']——
+    守卫提前返回（无活动隧道/切换中/退避）时补货状态不冻结。
+    nodes 只需 ip/cc；state 里的 emergency 只提供 since。"""
+    if not isinstance(st, dict):
+        return None
+    cc = (st.get("cc") or "").upper()
+    if not cc:
+        return None
+    now = time.time() if now is None else now
+    cur = st.get("current") if isinstance(st.get("current"), dict) else None
+    records = merged_verify_records(st, nodes, cur)
+    counts = verified_counts(nodes or [], records, cc, cur, now)
+    return emergency_status(st, cc, counts["selected"], now)
+
+
+def emergency_live_from_disk(st=None, now=None):
+    """无现成节点列表时从 nodes.json 原始池现算补货（不 enrich、
+    不触发抓取）。读不到池时回落 state 标记。"""
+    try:
+        if st is None:
+            get_state, = _bind("get_state")
+            st = get_state()
+        pool = load_json(p("nodes.json"), [])
+        if isinstance(pool, list):
+            return emergency_live(st, pool, now)
+    except Exception:
+        pass
+    em = (st or {}).get("emergency") if isinstance(st, dict) else None
+    return em if isinstance(em, dict) and em.get("active") else None
+
 
 # v5.30（2026-12-08）：轮探稳定分与验证后测速。
 # 稳定分：probe.json 里每个节点多记两个滑动平均——up（通的比例，0~1，
@@ -157,6 +374,15 @@ VERIFY_INTERVAL_SEC = 180  # v5.21：不再用作轮次间隔（验证改为 ver
 VERIFY_GAP_SEC = 10  # v5.21：验证常驻循环两轮之间的短歇（秒）。有过期候选时，上一轮验完歇 10 秒就排下一轮。
 VERIFY_EMPTY_GAP_SEC = 30  # v5.21：无过期候选时的等待（秒）。等轮探出新候选 / 记录过期再看，不空转。
 VERIFY_ROUND_BUDGET_SEC = 150  # 单轮验证总用时兜底（秒）：超时即停，绝不拖住健康检查。v5.11：120→150。
+# v5.55 第二批 M2/M3：轮探 ok 新鲜度（旧 ok 不再放行验证，死节点
+# 不能靠几小时前的轮探占槽）；tls 节点裸探不了（probe 返回 None），
+# 每轮给少量真实验证配额；新候选保底名额防复验/点赞/历史层长期
+# 压住新节点；测速新鲜度节流（速度 6 小时内测过不再下载 2MB）。
+PROBE_OK_FRESH_SEC = 7200       # 轮探 ok 有效期 2 小时（与他国验证 TTL 对齐）
+VERIFY_TLS_PER_ROUND = 2        # 每轮 tls 节点真实验证上限（少量配额）
+VERIFY_TLS_MIN = 1              # 有 tls 候选时每轮至少验 1 个（不饿死）
+VERIFY_NEW_MIN = 3              # 每轮新候选保底名额（有新候选时）
+SPEED_RETEST_SEC = 21600        # 测速节流：6 小时内测过速度不再重测
 
 # v5.6（2026-11-30）：智能自动的默认国家链（同语种/同区域优先）。
 # 第一位是主国家；主国家无可用节点时按顺序兜底；全都没有才回落全局最好节点。
@@ -229,13 +455,132 @@ def register_mode_failed(st=None, now=None):
     return bool(reg and reg.get("status") == "failed")
 
 
+# H5：注册模式独立持久标记（register_mode.json，与 state.json 分开）。
+# 此前注册记录只存 state.json：文件损坏/无权限时 get_state 自愈成默认
+# 状态，注册模式静默消失、网关 fail-open 放行——钉死语义被文件故障绕过。
+# 开启/延长/失效/恢复时同步写标记，退出/过期时清标记；网关判定见
+# register_fail_closed。标记只存注册记录本身，不存任何凭据。
+def register_marker_path():
+    return p("register_mode.json")
+
+
+def register_marker_write(reg):
+    """把注册记录同步写进独立标记文件（原子写同 save_json）。失败抛异常
+    给调用方记事件——标记写不进去时注册模式仍靠 state 生效，但要留痕。"""
+    if not isinstance(reg, dict) or not reg.get("exit_ip"):
+        return False
+    save_json(register_marker_path(), dict(reg))
+    return True
+
+
+def register_marker_clear():
+    """清独立标记（退出/过期/状态可读且确认未开启时）。文件不存在也算成功。"""
+    try:
+        os.remove(register_marker_path())
+    except FileNotFoundError:
+        pass
+    except Exception:
+        return False
+    return True
+
+
+def register_marker_read(now=None):
+    """读独立标记。返回 (status, reg)：status=missing（无标记，正常未开启）
+    / ok（标记可读，reg 为记录；已过期时 reg=None）/ unreadable（文件在
+    但读不到/损坏/结构不对）。区分三者是 fail-closed 不误杀正常状态的关键：
+    无标记+无 state 是全新安装，绝不能全断网。"""
+    path = register_marker_path()
+    if not os.path.exists(path):
+        return ("missing", None)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            reg = json.load(f)
+    except Exception:
+        return ("unreadable", None)
+    if not isinstance(reg, dict) or not reg.get("exit_ip"):
+        return ("unreadable", None)
+    try:
+        if float(reg.get("expires_at") or 0) <= (time.time() if now is None else now):
+            return ("ok", None)  # 已过期标记不算开启（健康检查负责清文件）
+    except Exception:
+        return ("unreadable", None)
+    return ("ok", reg)
+
+
+def state_file_status():
+    """state.json 文件本身的状态：ok / missing（不存在，全新安装）
+    / corrupt（存在但 JSON 损坏或根不是 dict）/ unreadable（无权限等
+    OSError）。get_state 会把后三者都自愈成默认状态，注册 fail-closed
+    判定必须先分清是哪一种，不能把正常缺失误判成故障全断网。"""
+    path = p("state.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return "missing"
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return "corrupt"
+    except OSError:
+        return "unreadable"
+    except Exception:
+        return "corrupt"
+    return "ok" if isinstance(raw, dict) else "corrupt"
+
+
+def register_fail_closed(st=None, now=None):
+    """H5 网关 fail-closed 总判定：
+    - state 可读且注册已失效 → True（原语义）；
+    - 独立标记显示注册开启中、但 state 文件损坏/无权限/被删（missing
+      且有标记=状态被删，不是全新安装）→ True，绝不因读不到状态放行；
+    - 标记文件在但损坏、且 state 也读不到 → True（无法证明未开启）；
+    - state 可读时以 state 为准：注册未开启/开启且正常 → False，
+      残留/损坏标记由健康检查清理，不误杀正常流量；
+    - 无标记 + state 缺失/损坏 → False（无证据曾开启注册，不全断网）。"""
+    reg = register_mode(st, now)
+    if reg and reg.get("status") == "failed":
+        return True
+    m_status, m_reg = register_marker_read(now)
+    if m_status == "missing":
+        return False
+    s_status = state_file_status()
+    if s_status == "ok":
+        return False  # state 可读且上面已判未失效，以 state 为准
+    if m_status == "ok" and m_reg:
+        return True
+    if m_status == "unreadable":
+        return True
+    return False
+
+
+def register_marker_sync(st=None, now=None):
+    """把独立标记与 state 对齐（健康检查/启动对账调用）：注册开启中
+    写/更新标记（内容没变不重写）；state 可读且未开启清残留标记；
+    state 读不到时什么都不动（标记是唯一证据，绝不能清）。返回动作词。"""
+    reg = register_mode(st, now)
+    if reg:
+        m_status, m_reg = register_marker_read(now)
+        if m_status == "ok" and m_reg == reg:
+            return "kept"
+        try:
+            register_marker_write(reg)
+            return "written"
+        except Exception:
+            return "write_failed"
+    if state_file_status() == "ok":
+        m_status, _m = register_marker_read(now)
+        if m_status != "missing":
+            register_marker_clear()
+            return "cleared"
+    return "kept"
+
+
 # v5.42：拉黑出口——某个出口 IP 本身有问题（ipqc 100 分、所有门槛都过，
 # 但实际用起来断连）时，用户在面板一键拉黑。记录出口 IP + 节点标识到
 # blacklist.json（重启不丢，上限 200 条 FIFO）；验证/冷备/自动切换/预热/
 # 注册模式/档案复活全部跳过。名单小、内存缓存 + mtime 检查，不每请求读盘。
 BLACKLIST_MAX = 200
 _BLACKLIST_LOCK = threading.RLock()
-_BLACKLIST_CACHE = {"mtime": None, "entries": []}
+_BLACKLIST_CACHE = {"mtime": None, "entries": [], "node_set": set(), "exit_set": set()}
 
 def _blacklist_sanitize(raw):
     out = []
@@ -261,13 +606,22 @@ def blacklist_entries():
         if mt != _BLACKLIST_CACHE["mtime"]:
             _BLACKLIST_CACHE["entries"] = _blacklist_sanitize(load_json(path, []))
             _BLACKLIST_CACHE["mtime"] = mt
+            _blacklist_refresh_sets()
         return [dict(e) for e in _BLACKLIST_CACHE["entries"]]
+
+def _blacklist_refresh_sets():
+    # M12：集合缓存，is_blacklisted O(1)（此前每次复制全名单逐个比，
+    # 档案 5000 条逐个查时是 5000×200 次比较）。
+    _BLACKLIST_CACHE["node_set"] = {e["node_ip"] for e in _BLACKLIST_CACHE["entries"] if e.get("node_ip")}
+    _BLACKLIST_CACHE["exit_set"] = {e["exit_ip"] for e in _BLACKLIST_CACHE["entries"] if e.get("exit_ip")}
+
 
 def _blacklist_save(entries):
     entries = _blacklist_sanitize(entries)
     save_json(p("blacklist.json"), entries)
     with _BLACKLIST_LOCK:
         _BLACKLIST_CACHE["entries"] = entries
+        _blacklist_refresh_sets()
         try:
             _BLACKLIST_CACHE["mtime"] = os.path.getmtime(p("blacklist.json"))
         except Exception:
@@ -279,12 +633,10 @@ def is_blacklisted(node_ip=None, exit_ip=None):
     node_ip = str(node_ip or ""); exit_ip = str(exit_ip or "")
     if not node_ip and not exit_ip:
         return False
-    for e in blacklist_entries():
-        if exit_ip and e.get("exit_ip") == exit_ip:
-            return True
-        if node_ip and e.get("node_ip") == node_ip:
-            return True
-    return False
+    blacklist_entries()  # 触发 mtime 检查/集合刷新（不复制名单给调用方）
+    with _BLACKLIST_LOCK:
+        return bool((exit_ip and exit_ip in _BLACKLIST_CACHE["exit_set"])
+                    or (node_ip and node_ip in _BLACKLIST_CACHE["node_set"]))
 
 def blacklist_add(exit_ip, node_ip, cc="", hostname=""):
     """加一条拉黑记录（同出口+同节点去重刷新时间）。返回该条目。"""
@@ -295,7 +647,13 @@ def blacklist_add(exit_ip, node_ip, cc="", hostname=""):
         ent = {"exit_ip": exit_ip, "node_ip": node_ip, "cc": str(cc or ""),
                "hostname": str(hostname or ""), "ts": time.time()}
         entries.append(ent)
+        # M14：FIFO 淘汰不再静默——返回条目带 _evicted 数，面板记事件；
+        # 名单满时 api 也暴露 blacklist_full（见 gatecore）。
+        _evicted = max(0, len(entries) - BLACKLIST_MAX)
         _blacklist_save(entries)
+        ent = dict(ent)
+        ent["_evicted"] = _evicted
+        ent["_total"] = min(len(entries), BLACKLIST_MAX)
         return ent
 
 def blacklist_remove(exit_ip, node_ip):
@@ -447,6 +805,8 @@ def session_elapsed_sec(cur, now=None):
             end = None
     if end is None:
         end = time.time() if now is None else now
+    if end < start:
+        return 0  # 时钟回拨：不显示负数/天文数字
     return max(0, int(min(end - start, SESSION_MAX_SEC)))
 
 
@@ -463,6 +823,10 @@ def _conn_stats_prune(stats, now):
         except Exception:
             last_end = 0
         if last_end and now - last_end > CONN_STATS_TTL_SEC:
+            continue
+        if last_end > now + 3600:
+            # M14 时钟跳变污染：结束时刻在未来 1 小时以上不可信，删掉
+            # （排序分宁可回中性，不让未来时间戳长期霸榜/永不修剪）。
             continue
         out[str(ip)] = e
     if len(out) > CONN_STATS_MAX:
@@ -501,7 +865,9 @@ def close_session_in_state(st, reason, now=None, end_ts=None):
                 end_ts = start
         else:
             end_ts = now
-    end_ts = max(start, min(float(end_ts), start + SESSION_MAX_SEC))
+    # M14：时钟回拨/快重启——结束时刻不得晚于现在（停机与未来都不算
+    # 连接时长），不得早于开始；单次封顶防跳变记出天文数字。
+    end_ts = max(start, min(float(end_ts), start + SESSION_MAX_SEC, max(now, start)))
     dur = int(end_ts - start)
     cur["session_end_ts"] = end_ts
     st["current"] = cur
@@ -651,27 +1017,334 @@ def p(*names): return os.path.join(DATA, *names)
 
 
 # ---------------------------------------------------------------- config/state
+# H11/M14 持久化策略（E2 1/8 核 1GB，IO 要省）：
+# - 关键小文件（state/config/blacklist/register_mode，<2MB）：每次写
+#   fsync 文件 + 目录，写前把上一份可解析版本留 .bak（60 秒内只留一次，
+#   防健康检查 30 秒一写把 .bak 也刷成同频 IO）。
+# - 大文件（nodes/archive/probe/history/ipqc 等）：不 fsync（断电丢最近
+#   一轮可接受，靠原子 replace 不撕裂），.bak 每小时至多留一次。
+# - 损坏文件：load_json 隔离改名保留（.corrupt.<ts>）+ 待记事件，
+#   绝不让下一次 save 直接覆盖原文件；隔离失败（无权限）时该路径
+#   进拒写名单，save_json 抛错而不是覆盖读不到的原文件。
+_CRITICAL_JSON = {"state.json", "config.json", "blacklist.json",
+                  "register_mode.json"}
+_BAK_MIN_GAP_CRITICAL_SEC = 60
+_BAK_MIN_GAP_LARGE_SEC = 3600
+_FSYNC_MAX_BYTES = 2 * 1024 * 1024
+_FILE_EVENTS = []
+_FILE_EVENTS_LOCK = threading.Lock()
+_BLOCKED_PATHS = set()
+_BAK_LAST = {}
+_BAK_LOCK = threading.Lock()
+
+
+def _queue_file_event(msg):
+    with _FILE_EVENTS_LOCK:
+        _FILE_EVENTS.append(msg)
+        del _FILE_EVENTS[:-20]
+    print("[persist]", msg, flush=True)
+
+
+def drain_file_events():
+    with _FILE_EVENTS_LOCK:
+        out = list(_FILE_EVENTS)
+        _FILE_EVENTS.clear()
+        return out
+
+
+def _quarantine_corrupt(path, exc):
+    """损坏/读不到的 JSON 隔离改名保留。成功返回新路径，失败返回 None
+    并把原路径记入拒写名单（绝不覆盖）。"""
+    try:
+        if not os.path.exists(path):
+            return None
+    except Exception:
+        return None
+    dest = "%s.corrupt.%d.%d" % (path, int(time.time()), os.getpid())
+    try:
+        os.replace(path, dest)
+    except Exception:
+        with _FILE_EVENTS_LOCK:
+            _BLOCKED_PATHS.add(os.path.abspath(path))
+        _queue_file_event("文件 %s 损坏/读不到且隔离失败（%s），已拒写保护原文件"
+                          % (os.path.basename(path), type(exc).__name__))
+        return None
+    _queue_file_event("文件 %s 损坏已隔离保留为 %s（%s），将以默认/备份重建"
+                      % (os.path.basename(path), os.path.basename(dest),
+                         type(exc).__name__))
+    return dest
+
+
 def load_json(path, default):
     try:
-        with open(path, "r", encoding="utf-8") as f: return json.load(f)
-    except Exception: return default
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        with _FILE_EVENTS_LOCK:
+            _BLOCKED_PATHS.discard(os.path.abspath(path))
+        return data
+    except FileNotFoundError:
+        return default
+    except Exception as ex:
+        # H11：损坏/无权限不再静默返回默认后被下一次写覆盖——先隔离。
+        _quarantine_corrupt(path, ex)
+        return default
 
 
-def save_json(path, obj):
-    # 临时名带 pid+线程号：面板/健康/轮探等多个线程（及 CLI 进程）会并发存同一文件，
-    # 共用同一个 .tmp 时 os.replace 会互相抢文件（ENOENT），甚至覆盖彼此内容。
+def _maybe_bak(path):
+    """写前留 .bak（节流见策略注释）。只备份可解析的上一版。"""
+    try:
+        if not os.path.exists(path):
+            return
+        name = os.path.basename(path)
+        gap = (_BAK_MIN_GAP_CRITICAL_SEC if name in _CRITICAL_JSON
+               else _BAK_MIN_GAP_LARGE_SEC)
+        now = time.time()
+        with _BAK_LOCK:
+            if now - _BAK_LAST.get(path, 0) < gap and os.path.exists(path + ".bak"):
+                return
+            _BAK_LAST[path] = now
+        with open(path, "r", encoding="utf-8") as f:
+            json.load(f)  # 只备份好版本，坏版本不覆盖好 .bak
+        shutil.copyfile(path, path + ".bak")
+    except Exception:
+        pass
+
+
+def _fsync_file_and_dir(path, tmp):
+    try:
+        fd = os.open(tmp, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+    try:
+        dfd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except Exception:
+        pass
+
+
+def _write_tmp_json(path, obj):
     tmp = "%s.tmp.%d.%d" % (path, os.getpid(), threading.get_ident())
-    with open(tmp, "w", encoding="utf-8") as f: json.dump(obj, f, ensure_ascii=False, indent=1)
-    # 保留属主与权限: 原文件在则跟随原文件, 否则跟随所在目录。
-    # 否则 root 保存会把属主翻转, 低权限进程 (如守候巡查) 读不到文件时
-    # 可能误判"配置不存在"而重建凭据 (2026-11-22 实际发生过)。
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+        f.flush()
+        name = os.path.basename(path)
+        if name in _CRITICAL_JSON:
+            try:
+                if f.tell() <= _FSYNC_MAX_BYTES:
+                    os.fsync(f.fileno())
+            except Exception:
+                pass
     try:
         ref = path if os.path.exists(path) else os.path.dirname(path)
         st = os.stat(ref)
         os.chown(tmp, st.st_uid, st.st_gid)
-        if os.path.exists(path): os.chmod(tmp, st.st_mode & 0o7777)
-    except Exception: pass
+        if os.path.exists(path):
+            os.chmod(tmp, st.st_mode & 0o7777)
+    except Exception:
+        pass
+    return tmp
+
+
+def save_json(path, obj):
+    # 临时名带 pid+线程号：多线程/CLI 并发存同一文件不抢 .tmp。
+    if os.path.abspath(path) in _BLOCKED_PATHS:
+        raise OSError("refusing to overwrite unreadable file: %s" % path)
+    _maybe_bak(path)
+    tmp = _write_tmp_json(path, obj)
     os.replace(tmp, path)
+    if os.path.basename(path) in _CRITICAL_JSON:
+        _fsync_file_and_dir(path, path)
+
+
+def atomic_multi_write(mapping):
+    """M14 多文件事务：先把全部 tmp 写好，再写事务日志（txn.json），
+    然后逐个 replace，最后删日志。崩溃在 replace 中途时，启动/下次
+    get_state 调 recover_pending_txn 按日志补完剩余 replace，
+    不留一半新一半旧。mapping={path: obj}。"""
+    items = list(mapping.items())
+    tmps = []
+    for path, obj in items:
+        if os.path.abspath(path) in _BLOCKED_PATHS:
+            raise OSError("refusing to overwrite unreadable file: %s" % path)
+        _maybe_bak(path)
+        tmps.append((_write_tmp_json(path, obj), path))
+    journal = p("txn.json")
+    save_json(journal, {"items": [{"tmp": t, "dest": d} for t, d in tmps],
+                        "ts": time.time()})
+    for tmp, dest in tmps:
+        os.replace(tmp, dest)
+        if os.path.basename(dest) in _CRITICAL_JSON:
+            _fsync_file_and_dir(dest, dest)
+    try:
+        os.remove(journal)
+    except Exception:
+        pass
+    return True
+
+
+def recover_pending_txn():
+    """补完崩溃中断的多文件事务。无日志时零成本（一次 stat）。"""
+    journal = p("txn.json")
+    if not os.path.exists(journal):
+        return False
+    try:
+        data = load_json(journal, {})
+        done = 0
+        for it in (data or {}).get("items") or []:
+            tmp, dest = it.get("tmp"), it.get("dest")
+            if tmp and dest and os.path.exists(tmp):
+                os.replace(tmp, dest)
+                done += 1
+        os.remove(journal)
+        if done:
+            _queue_file_event("多文件事务崩溃恢复：补完 %d 个文件替换" % done)
+        return True
+    except Exception:
+        return False
+
+
+_FILE_LOCKS = {}
+_FILE_LOCKS_GUARD = threading.Lock()
+_FILE_LOCK_DEPTH = {}
+
+
+@contextmanager
+def file_lock(path):
+    """H13 文件级串行：进程内 RLock + 跨进程 flock（CLI 与守护进程
+    同时改 nodes.json/dead.json 不互相覆盖）。flock 不可用时只靠
+    进程内锁。锁文件 path.lock 常驻不删（删了会竞态）。"""
+    key = os.path.abspath(path)
+    with _FILE_LOCKS_GUARD:
+        lock = _FILE_LOCKS.setdefault(key, threading.RLock())
+    # 同线程重入只走 RLock，不重复 flock（flock 按 fd 计，同进程
+    # 第二个 fd 的 LOCK_EX 会把自己锁死）。
+    _tid = threading.get_ident()
+    with _FILE_LOCKS_GUARD:
+        _depth = _FILE_LOCK_DEPTH.get((key, _tid), 0)
+        _FILE_LOCK_DEPTH[(key, _tid)] = _depth + 1
+    if _depth > 0:
+        try:
+            yield
+        finally:
+            with _FILE_LOCKS_GUARD:
+                _FILE_LOCK_DEPTH[(key, _tid)] -= 1
+        return
+    with lock:
+        fd = None
+        try:
+            import fcntl
+            fd = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except Exception:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+            fd = None
+        try:
+            yield
+        finally:
+            with _FILE_LOCKS_GUARD:
+                _FILE_LOCK_DEPTH[(key, _tid)] = 0
+            if fd is not None:
+                try:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                except Exception:
+                    pass
+
+
+# H12 切换优先 + 面板动作单飞/generation。
+# 普通 Lock 不公平：验证线程持 TUNNEL.lock 逐个候选连验，切换只能
+# 等。切换优先标志让验证/预热/档案在候选之间主动让路（当前候选
+# 验完即停，不再开下一个）；面板动作 generation 让排队中的陈旧
+# 手动目标作废（用户又点了新目标，旧目标不再执行）。
+_SWITCH_WANTED = threading.Event()
+_SWITCH_ACTIVE = {"n": 0}
+_SWITCH_ACTIVE_LOCK = threading.Lock()
+_PANEL_GEN = {"latest": 0, "active": 0}
+_PANEL_GEN_LOCK = threading.Lock()
+
+
+def switch_priority_begin():
+    with _SWITCH_ACTIVE_LOCK:
+        _SWITCH_ACTIVE["n"] += 1
+        _SWITCH_WANTED.set()
+
+
+def switch_priority_end():
+    with _SWITCH_ACTIVE_LOCK:
+        _SWITCH_ACTIVE["n"] = max(0, _SWITCH_ACTIVE["n"] - 1)
+        if _SWITCH_ACTIVE["n"] == 0:
+            _SWITCH_WANTED.clear()
+
+
+def switch_wanted():
+    """有切换正在等锁/执行，验证类工作应在候选之间让路。"""
+    return _SWITCH_WANTED.is_set()
+
+
+def switch_inflight():
+    with _SWITCH_ACTIVE_LOCK:
+        return _SWITCH_ACTIVE["n"] > 0
+
+
+def panel_action_begin():
+    """面板连接类动作登记，返回 generation（递增）。"""
+    with _PANEL_GEN_LOCK:
+        _PANEL_GEN["latest"] += 1
+        _PANEL_GEN["active"] += 1
+        return _PANEL_GEN["latest"]
+
+
+def panel_action_end(gen=None):
+    with _PANEL_GEN_LOCK:
+        _PANEL_GEN["active"] = max(0, _PANEL_GEN["active"] - 1)
+
+
+def panel_action_stale(gen):
+    """排队中的动作是否已被更新的面板动作取代（陈旧目标作废）。"""
+    if gen is None:
+        return False
+    with _PANEL_GEN_LOCK:
+        return gen < _PANEL_GEN["latest"]
+
+
+def panel_action_active():
+    with _PANEL_GEN_LOCK:
+        return _PANEL_GEN["active"] > 0
+
+
+# M12 supervisor 心跳：各后台循环定期打点，watchdog 查 stale。
+_HEARTBEATS = {}
+_HEARTBEAT_LOCK = threading.Lock()
+
+
+def heartbeat(name):
+    with _HEARTBEAT_LOCK:
+        _HEARTBEATS[name] = time.time()
+
+
+def heartbeat_stale(thresholds, now=None):
+    """thresholds={name: 最大沉默秒}。返回 {name: 已沉默秒}（只含超限）。"""
+    now = time.time() if now is None else now
+    out = {}
+    with _HEARTBEAT_LOCK:
+        beats = dict(_HEARTBEATS)
+    for name, limit in (thresholds or {}).items():
+        last = beats.get(name)
+        if last is not None and now - last > limit:
+            out[name] = int(now - last)
+    return out
 
 
 def get_config():
@@ -758,6 +1431,7 @@ def _heal_state(st):
 
 def get_state():
     with _STATE_LOCK:
+        recover_pending_txn()  # M14：崩溃中断的多文件事务先补完
         raw = load_json(p("state.json"), json.loads(json.dumps(_STATE_DEFAULT)))
         # v5.12：收藏改点赞——旧 state.json 里的 favorites 迁移成 likes（只迁一次）。
         # 必须在 _heal_state 补 likes 默认值之前判断，否则永远迁不了。
@@ -774,30 +1448,62 @@ def set_state(st):
         save_json(p("state.json"), _heal_state(st) if isinstance(st, dict) else st)
 
 
-def add_event(msg):
-    get_state, set_state = _bind("get_state", "set_state")
+def update_state(mutator):
+    """H11 state 事务：读-改-写在同一把 _STATE_LOCK 内完成。
+    此前长操作（验出口/切换/抓取）先 get_state 拿快照、几十秒后
+    set_state 写回旧快照，覆盖期间面板操作/current/manual_pick。
+    mutator(st) 原地改 st；返回 False 表示放弃本次写（条件不满足），
+    其余返回值透传给调用方。mutator 内不要再调 add_event/set_switch
+    （嵌套写会被外层覆盖）；要记事件在事务外调。
+    经 _bind 取 get/set，测试桩（内存 state）同样走事务锁。"""
+    try:
+        _get, _set = _bind("get_state", "set_state")
+    except Exception:
+        _get, _set = get_state, set_state
     with _STATE_LOCK:
-        st = get_state()
+        st = _get()
+        if not isinstance(st, dict):
+            st = _heal_state(st)
+        # 损坏隔离等文件事件搭本次事务便车进事件日志（H11 事件要求）。
+        for _msg in drain_file_events():
+            if not isinstance(st.get("events"), list):
+                st["events"] = []
+            st["events"].append({"t": time.strftime("%H:%M:%S"), "msg": _msg})
+        result = mutator(st)
+        if result is False:
+            return False
+        if isinstance(st.get("events"), list):
+            st["events"] = st["events"][-50:]
+        _set(st)
+        return result
+
+
+def add_event(msg):
+    def _mut(st):
         if not isinstance(st.get("events"), list): st["events"] = []
         st["events"].append({"t": time.strftime("%H:%M:%S"), "msg": msg})
-        st["events"] = st["events"][-50:]
-        set_state(st)
+        return True
+    update_state(_mut)
     print("[event]", msg, flush=True)
 
 
 def set_switch(node, status, msg):
     """写切换状态（面板顶部横幅用）：status=connecting/success/failed/refused。"""
-    get_state, set_state = _bind("get_state", "set_state")
-    with _STATE_LOCK:
-        st = get_state()
+    def _mut(st):
         st["switch"] = {"target": node.get("ip", ""), "cc": node.get("cc", ""),
                         "status": status, "msg": msg, "t": time.strftime("%H:%M:%S"),
                         "ts": time.time()}
-        set_state(st)
+        return True
+    update_state(_mut)
 
 
 def switch_busy():
-    """是否有切换正在进行（15 秒内）——防重复点切换，与横幅 15 秒超时一致。"""
+    """横幅口径：connecting 且 15 秒内（面板防重复点的旧口径保留，
+    T21 断言）。H12 真正在飞的切换看 switch_inflight()/panel_action_active()
+    ——切换预算 60 秒，15 秒后横幅不 busy 不等于没在切，面板单飞与
+    验证让路都认实际在飞标志，不再靠这个 15 秒窗口。"""
+    if switch_inflight() or panel_action_active():
+        return True
     get_state, = _bind("get_state")
     sw = get_state().get("switch") or {}
     try:
@@ -816,3 +1522,18 @@ def is_oracle_exit(info):
         return False
     hay = ("%s %s" % (info.get("isp") or "", info.get("org") or "")).lower()
     return "oracle" in hay
+
+
+def exit_country_mismatch(node_cc, info):
+    """H6：实测出口国家与节点国家是否不一致。两边都有二字码且不同才算
+    不一致；任一缺失（验出口服务没给国家）不判——不确定的不误杀，
+    交给第二源交叉验证/健康检查连续样本判定。纯函数。"""
+    ncc = (node_cc or "").strip().upper()
+    ecc = ""
+    if isinstance(info, dict):
+        ecc = (info.get("countryCode") or info.get("country_code")
+               or info.get("country") or "")
+        ecc = str(ecc).strip().upper()
+    if len(ncc) != 2 or len(ecc) != 2:
+        return False
+    return ncc != ecc

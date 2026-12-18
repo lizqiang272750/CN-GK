@@ -23,13 +23,13 @@ import gc_probe
 import gc_tunnel
 import gc_panel
 import gc_archive
-from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, IPQC_MIN_SCORE, blacklist_entries, blacklist_add, blacklist_remove, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, node_priority_key, upgrade_priority_key, single_conn_sec, ipqc_sort_score, speed_sort_mbps, conn_stats_text, fmt_duration, session_elapsed_sec, is_manual_pick, clear_manual_pick, emergency_status
+from gc_common import update_state, emergency_live, emergency_live_from_disk, merged_verify_records, panel_action_begin, panel_action_end, panel_action_stale, panel_action_active, switch_wanted, heartbeat, heartbeat_stale, file_lock, atomic_multi_write, recover_pending_txn, BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, register_marker_write, register_marker_clear, register_marker_sync, register_fail_closed, exit_country_mismatch, IPQC_MIN_SCORE, blacklist_entries, blacklist_add, blacklist_remove, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, node_priority_key, upgrade_priority_key, single_conn_sec, ipqc_sort_score, speed_sort_mbps, conn_stats_text, fmt_duration, session_elapsed_sec, is_manual_pick, clear_manual_pick, emergency_status, cooldown_sec_for_why, verified_counts, next_probe_text, PROBE_OK_FRESH_SEC
 from gc_nodes import _fetch_one, fetch_nodes, evict_node, get_dead, pool_add, parse_remote, node_key, hist_get, enrich, enriched_pool, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
-from gc_probe import probe_node, _dev_table, _dev_mark, fav_verify, verify_round, verify_loop, wake_verify, _prewarm_top, get_probe, probe_sweep, probe_loop, _ipqc_fetch, _ipqc_parse, ipqc_check
-from gc_tunnel import Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, slot_exit_check, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, _upgrade_check, auto_chain, inbound_probe
+from gc_probe import ipqc_breaker_status, probe_node, _dev_table, _dev_mark, fav_verify, verify_round, verify_loop, wake_verify, _prewarm_top, get_probe, probe_sweep, probe_loop, _ipqc_fetch, _ipqc_parse, ipqc_check
+from gc_tunnel import _connect_node_impl, recover_no_active, reconcile_startup, _find_node_anywhere, Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, exit_check_second, slot_exit_check, slot_second_exit_check, close_all_gateway_conns, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, _upgrade_check, auto_chain, inbound_probe
 from gc_panel import esc, flag
 # v5.33：节点档案（进入口名空间，供 gc_nodes/gc_probe 经 gc_common._bind 取用）。
-from gc_archive import ARCHIVE_ENABLED, archive_enabled, source_down, archive_add, archive_add_many, archive_pick, load_archive, save_archive, archive_prune, archive_note_step, archive_panel_stats, archive_summary_text
+from gc_archive import ARCHIVE_ENABLED, archive_enabled, source_down, archive_add, archive_add_many, archive_pick, load_archive, save_archive, archive_prune, archive_note_step, archive_panel_stats, archive_summary_text, archive_counts, archive_ready_count
 
 # 共享补丁表指向本入口的命名空间：测试在 gc 上打的补丁，
 # 各模块函数通过 gc_common._bind 重绑定后即可看到。
@@ -376,7 +376,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
       setText("st-res",s.res.toLocaleString());
       setText("st-cc",s.countries.toLocaleString());
       setText("st-ver",s.verified_n+" / "+s.cc_n);
-      setText("st-cause","池子验证：已验证 "+s.cause[0]+" · 节点无响应 "+s.cause[1]+" · 出口不通 "+s.cause[2]+" · 连接被拒/认证 "+s.cause[3]+" · 本机问题 "+s.cause[4]+" · ipqc 不合格 "+(s.cause[6]||0)+" · 待验证 "+s.cause[5]+(s.harvest?" · "+s.harvest:"")+(s.archive?" · "+s.archive:""));
+      setText("st-cause","池子验证：全池已验证 "+s.cause[0]+" · 节点无响应 "+s.cause[1]+" · 出口不通 "+s.cause[2]+" · 连接被拒/认证 "+s.cause[3]+" · 本机问题 "+s.cause[4]+" · ipqc 不合格 "+(s.cause[6]||0)+" · 已拉黑 "+(s.cause[7]||0)+" · 待验证 "+s.cause[5]+(s.harvest?" · "+s.harvest:"")+(s.archive?" · "+s.archive:""));
     }
     var tk=document.getElementById("ticker-track");
     if(tk&&d.ticker)tk.innerHTML=d.ticker;
@@ -483,7 +483,7 @@ def _inbound_text(inb):
     _d = inb.get("detail") or "ok"
     if inb.get("ok"):
         if _d == "not_configured":
-            return "入站入口：正常（组件）· 未配置端到端探测地址"
+            return "入站入口：组件正常 · 端到端未配置/未确认（不代表全程通）"
         _last = inb.get("last_ok") or ""
         return "入站入口：正常" + (" · 上次成功 %s" % _last if _last else "")
     return "入站入口：不通（%s）· 失败 %d 次" % (
@@ -517,6 +517,26 @@ def _register_banner_text(r):
                -(-int(r.get("remain_sec", 0)) // 60)))
 
 
+def _standby_live(sb):
+    """M4：已预热 standby 以空闲槽实际状态为准——槽还连着该节点
+    就显示（不再 10 分钟假过期，槽其实还连着）；槽已停/换了节点
+    就当空闲（不再显示假预热）。查不到槽时回落旧 10 分钟口径。"""
+    if not isinstance(sb, dict) or sb.get("status") != "已预热":
+        return sb
+    try:
+        _idle = TUNNEL.idle_slot()
+        _node = getattr(_idle, "node", None) if _idle is not None else None
+        if _node is not None and _node.get("ip") == sb.get("ip") and _idle.is_up():
+            return sb
+        return None
+    except Exception:
+        try:
+            _since = float(sb.get("since") or 0)
+        except Exception:
+            _since = 0
+        return None if (_since and time.time() - _since > 600) else sb
+
+
 _ARCHIVE_CC_CACHE = {"key": None, "counts": {}}
 
 def _archive_cc_count(cc):
@@ -542,25 +562,35 @@ def _archive_cc_count(cc):
 
 def _emergency_panel(st, nodes, cc_cfg, verified_n, vrec, probe):
     """v5.54：补货模式面板数据（_api_state 与服务端渲染共用）。
-    构成口径：已验证=新鲜徽标；轮探通=选定国池内轮探 ok；冷却中=选定国
-    失败记录未过重验冷却（暂时/被拒 5 分钟、其余 30 分钟，本机问题不算）；
-    dead=淘汰名单里选定国条目；档案=档案文件选定国条目。未触发返回 None。"""
-    _em = emergency_status(st, cc_cfg, verified_n)
+    构成口径：已验证=新鲜徽标（统一计数）；轮探通=选定国池内轮探 ok；
+    冷却中=选定国失败记录未过重验冷却（与验证候选同一口径
+    cooldown_sec_for_why，含本机/ipqc/太慢/拉黑长冷却）；
+    dead=淘汰名单里选定国条目；档案=档案文件选定国条目。未触发返回 None。
+    构成只在补货横幅出现一遍（冷备摘要不再重复，见 _queue_sum_text）。"""
+    _em = emergency_live(st, nodes)  # H2 与后台同一现算函数
     if not _em:
         return None
+    verified_n = _em["verified_n"]
     _now = time.time()
     _cc_nodes = [n for n in nodes if (n.get("cc") or "").upper() == cc_cfg]
-    _probe_ok = sum(1 for n in _cc_nodes if ((probe or {}).get(n["ip"]) or {}).get("ok") is True)
+    _probe_ok = sum(1 for n in _cc_nodes
+                    if ((probe or {}).get(n["ip"]) or {}).get("ok") is True
+                    and _now - float(((probe or {}).get(n["ip"]) or {}).get("t") or 0) <= PROBE_OK_FRESH_SEC)
     _cooling = 0
     _next = None
     for n in _cc_nodes:
         _v = vrec(n["ip"]) or {}
         if _v.get("verified") is not False:
             continue
+        if is_blacklisted(n["ip"], _v.get("vexit")):
+            continue  # 拉黑候选已被过滤，不算“冷却中等待重试”
         _why = _v.get("why") or ""
-        if _why in ("local_dev", "local_resource", "exit_service", "route_flip"):
+        if not _why:
             continue
-        _gap = 300 if _why in ("node_noresponse", "exit_dns", "exit_tcp", "node_refused") else FAV_VERIFY_TTL_SEC
+        _fails = _v.get("slow_fails") if _why == "exit_timeout" else _v.get("fails")
+        _gap = cooldown_sec_for_why(_why, fails=_fails or 0,
+                                    local_fails=_v.get("local_fails") or 0,
+                                    in_cc=True)
         try:
             _until = float(_v.get("vt") or 0) + _gap
         except Exception:
@@ -586,6 +616,111 @@ def _emergency_panel(st, nodes, cc_cfg, verified_n, vrec, probe):
             "next_retry": _next_txt, "composition": _comp, "text": _text,
             "probe_ok": _probe_ok, "cooling": _cooling, "dead": _dead_n,
             "archive_cc": _arc_n}
+
+
+def _merged_records(st, nodes, cur=None):
+    """verify_status/fav_status 两处取较新一条，合并成 {ip: 记录}
+    （面板计数/原因统计共用，服务端与轮询同口径）。"""
+    _vstat = (st or {}).get("verify_status", {}) or {}
+    _fstat = (st or {}).get("fav_status", {}) or {}
+    out = {}
+    _ips = [n["ip"] for n in nodes or [] if isinstance(n, dict) and n.get("ip")]
+    if cur and cur.get("ip") and cur["ip"] not in _ips:
+        _ips.append(cur["ip"])
+    for ip in _ips:
+        best = None; best_vt = -1
+        for _store in (_vstat, _fstat):
+            v = _store.get(ip) or {}
+            try:
+                _vt = float(v.get("vt", 0) or 0)
+            except Exception:
+                _vt = 0
+            if _vt > best_vt:
+                best_vt = _vt; best = v
+        out[ip] = best or {}
+    return out
+
+
+def _queue_sum_text(counts, cc_cfg, vprog=""):
+    """冷备摘要（服务端/轮询共用，算术与统一计数对得上）：
+    已验证=选定国新鲜徽标；当前已验证时 当前1+冷备=已验证；
+    当前未验证/他国兜底时明说，不把当前算进已验证。补货构成
+    只在横幅出现，这里不重复。"""
+    _sel = counts["selected"]; _cold = counts["cold"]
+    if _sel:
+        if counts["cur_in_queue"] and counts["cur_verified"]:
+            return "已验证 %d 个 · 当前 1 + 冷备 %d（点切换基本秒连）" % (_sel, _cold)
+        if counts["cur_in_queue"]:
+            return "已验证 %d 个 · 当前未验证 + 冷备 %d（点切换基本秒连）" % (_sel, _cold)
+        if counts.get("cur_exists"):
+            return ("已验证 %d 个 · 当前为他国兜底（不在%s队列）+ 冷备 %d（点切换基本秒连）"
+                    % (_sel, cc_cfg or "选定国", _cold))
+        return "已验证 %d 个 · 冷备 %d（点切换基本秒连）" % (_sel, _cold)
+    return "%s暂无已验证可切换节点%s；主节点断开时仍会自动切到其他国家已验证节点兜底，不断网" % (
+        cc_cfg or "全局", vprog)
+
+
+def _cause_counts(nodes, records, cc_cfg, now=None):
+    """池子验证原因统计（全池口径，服务端/轮询共用）：
+    verified=全池已验证（统一计数 total，含拉黑过滤）；
+    失败按原因分组，记录在冷却期内才算（ipqc 6 小时冷却内仍是
+    ipqc 不合格，不掉进待验证）；已拉黑单独一格。"""
+    now = time.time() if now is None else now
+    cc_cfg = (cc_cfg or "").upper()
+    _vc = verified_counts(nodes, records, cc_cfg, None, now)
+    out = {"verified": _vc["total"], "noresponse": 0, "exit": 0,
+           "refused": 0, "local": 0, "pending": 0, "ipqc": 0, "blacklisted": 0}
+    for _n in nodes or []:
+        _ip = _n["ip"]
+        _v = records.get(_ip) or {}
+        if is_blacklisted(_ip, _v.get("vexit")):
+            out["blacklisted"] += 1
+            continue
+        _in_cc = bool(cc_cfg and (_n.get("cc") or "").upper() == cc_cfg)
+        _ttl = FAV_VERIFY_TTL_SEC if _in_cc else VERIFY_TTL_SEC
+        try:
+            _age = now - float(_v.get("vt", 0) or 0)
+        except Exception:
+            _age = None
+        if _v.get("verified") is True and _age is not None and _age < _ttl:
+            continue  # 已计入 verified
+        if _v.get("verified") is False and _v.get("why") and _age is not None:
+            _why = _v.get("why")
+            _fails = _v.get("slow_fails") if _why == "exit_timeout" else _v.get("fails")
+            _gap = max(_ttl, cooldown_sec_for_why(
+                _why, fails=_fails or 0, local_fails=_v.get("local_fails") or 0,
+                in_cc=_in_cc))
+            if _age < _gap:
+                if _why == "node_noresponse":
+                    out["noresponse"] += 1
+                elif _why in ("exit_dns", "exit_tcp", "exit_timeout"):
+                    out["exit"] += 1
+                elif _why in ("node_refused", "node_auth", "node_config"):
+                    out["refused"] += 1
+                elif _why in ("local_dev", "local_resource", "exit_service",
+                              "route_flip", "exit_direct"):
+                    out["local"] += 1
+                elif _why.startswith("ipqc_"):
+                    out["ipqc"] += 1
+                elif _why == "blacklisted":
+                    out["blacklisted"] += 1
+                else:
+                    out["pending"] += 1
+                continue
+        out["pending"] += 1
+    return out
+
+
+def _ticker_text(st, tun_s, tick_cur, counts, cc_cfg, pool_n, cc_all):
+    """滚动条（服务端/轮询共用）：选定国已验证与冷备分开报
+    （冷备不含当前），下次轻探用真实值（next_probe_text）。"""
+    _label = ("%s已验证" % cc_cfg) if cc_cfg else "全池已验证"
+    return ("● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; %s %d 个（冷备 %d 个可切换）"
+            " &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; %s"
+            " &nbsp;·&nbsp; <b>CN-GK v5.55</b>") % (
+        esc(tun_s), tick_cur, _label, counts["selected"], counts["cold"],
+        pool_n, cc_all, esc(next_probe_text(
+            st, emergency=bool(cc_cfg and emergency_status(st, cc_cfg, counts["selected"])))))
 
 
 def _ipqc_text(rec):
@@ -727,12 +862,8 @@ def _api_state():
         if not _since or time.time() - _since <= 120:
             _verifying = _sb
     _verifying_ip = _verifying.get("ip") if _verifying else None
-    # v5.25：预热过期——“已预热”超过 10 分钟未用，按过期算（空闲），不显示旧节点。
-    if isinstance(_sb, dict) and _sb.get("status") == "已预热":
-        try: _psince = float(_sb.get("since") or 0)
-        except Exception: _psince = 0
-        if _psince and time.time() - _psince > 600:
-            _sb = None
+    # M4：已预热以空闲槽实际状态为准（见 _standby_live）。
+    _sb = _standby_live(_sb)
     if _dual.get("available"):
         _act = (cur or {}).get("dev") or _dual.get("active_dev") or TUN_DEV_A
         _sbd = _dual.get("standby_dev") or (TUN_DEV_B if _act == TUN_DEV_A else TUN_DEV_A)
@@ -824,50 +955,21 @@ def _api_state():
                        "conn_score": round(_qdur(ip), 1),
                        "stability": _pe.get("up") if _pe else None})
     _cc_nodes = [n for n in nodes if (not _cc_cfg or (n.get("cc") or "").upper() == _cc_cfg)]
-    _verified_n = sum(1 for n in _cc_nodes if _verified(n["ip"]))
-    if _verified_n:
-        qsum = "已验证 %d 个 · 当前 %d + 冷备 %d（点切换基本秒连）" % (
-            _verified_n, 1 if cur else 0, max(0, len(queue_nodes) - (1 if cur else 0)))
-    else:
-        # v5.23：选定国暂无已验证——说清正在验证（第几个），并说明断开仍会兜底。
-        _vprog = ""
-        if _verifying_ip:
-            _done = (_verifying or {}).get("done") or ""
-            _total = (_verifying or {}).get("total") or ""
-            _vprog = "，正在验证 %s（第 %s/%s 个）" % (_verifying_ip, _done, _total) if _done and _total else "，正在验证 %s" % _verifying_ip
-        qsum = "%s 暂无已验证节点%s；主节点断开时仍会自动切到其他国家已验证节点兜底，不断网" % (_cc_cfg or "全局", _vprog)
+    _records = _merged_records(st, nodes, cur)
+    _counts = verified_counts(nodes, _records, _cc_cfg, cur)
+    _verified_n = _counts["selected"]
+    _vprog = ""
+    if _verifying_ip:
+        _done = (_verifying or {}).get("done") or ""
+        _total = (_verifying or {}).get("total") or ""
+        _vprog = "，正在验证 %s（第 %s/%s 个）" % (_verifying_ip, _done, _total) if _done and _total else "，正在验证 %s" % _verifying_ip
+    # 冷备摘要算术与统一计数对得上；补货构成只在横幅出现一遍。
+    qsum = _queue_sum_text(_counts, _cc_cfg, _vprog if not _verified_n else "")
     _emerg = _emergency_panel(st, nodes, _cc_cfg, _verified_n, _vrec, prb_q)
-    if _emerg:
-        qsum += "；补货中：" + _emerg["composition"]
     # 统计 + 原因统计（与 do_GET 同口径）。
     res_all = sum(1 for n in nodes if n.get("residential") is True)
     cc_all = len(set(n["cc"] for n in nodes))
-    _cause_n = {"verified": 0, "noresponse": 0, "exit": 0, "refused": 0, "local": 0, "pending": 0, "ipqc": 0}
-    for _n in nodes:
-        _v = _vrec(_n["ip"])
-        _fresh = False
-        try:
-            _fresh = bool(_v) and (time.time() - float(_v.get("vt", 0) or 0)) < _vttl(_n["ip"])
-        except Exception:
-            _fresh = False
-        if not _fresh:
-            _cause_n["pending"] += 1
-        elif _v.get("verified") is True:
-            _cause_n["verified"] += 1
-        else:
-            _w = _v.get("why") or ""
-            if _w == "node_noresponse":
-                _cause_n["noresponse"] += 1
-            elif _w in ("exit_dns", "exit_tcp", "exit_timeout"):
-                _cause_n["exit"] += 1
-            elif _w in ("node_refused", "node_auth", "node_config"):
-                _cause_n["refused"] += 1
-            elif _w in ("local_dev", "local_resource", "exit_service"):
-                _cause_n["local"] += 1
-            elif _w.startswith("ipqc_"):
-                _cause_n["ipqc"] += 1  # v5.41：隧道通但 ipqc 身份不合格，单独计数不混进待验证
-            else:
-                _cause_n["pending"] += 1
+    _cause_n = _cause_counts(nodes, _records, _cc_cfg)
     # 切换横幅（与 do_GET 同样的状态判定：已是目标即成功，超 15 秒即超时）。
     sw = st.get("switch") or {}
     _sw_out = None
@@ -902,8 +1004,7 @@ def _api_state():
             esc(("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"))
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.54</b>" % (
-        esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
+    _tick = _ticker_text(st, tun_s, _tick_cur, _counts, _cc_cfg, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
     for _n in nodes:
@@ -948,7 +1049,7 @@ def _api_state():
         _arc_txt = archive_summary_text(_arc)
     except Exception:
         _arc = {"count": 0, "revived_today": 0, "rate": None, "source_down": False, "source_since": None}
-        _arc_txt = "档案 0 个 · 今日复活 0 · 复活率 — · 源头正常"
+        _arc_txt = "档案 %s 0 · 其他国家 0 · 今日复活(%s) 0/0 · 可立即重测 0 · 源头正常" % (_cc_cfg or "—", _cc_cfg or "—")
     # v5.34：出站稳定率 + 入站状态 + 连接失效标记（与 do_GET 同口径，供 3 秒轮询）。
     _es = st.get("exit_stability") or {}
     _inb = st.get("inbound") or {}
@@ -960,8 +1061,24 @@ def _api_state():
                 "last_ok": _inb.get("last_ok") or "",
                 "fail_count": int(_inb.get("fail_count", 0) or 0),
                 "checked": _inb.get("checked") or ""}
+    _tun_active = True
+    try:
+        if getattr(TUNNEL, "is_dual", False):
+            _tun_active = TUNNEL.active_slot() is not None
+        elif cur:
+            _tun_active = os.path.exists("/sys/class/net/" + str(cur.get("dev") or TUN_DEV_A))
+    except Exception:
+        _tun_active = bool(cur)
+    _bl_entries = blacklist_entries()
     return {
         "connected": bool(cur),
+        "tunnel_active": _tun_active,
+        "tunnel_warn": ("有当前记录但无活动隧道，正在恢复" if cur and not _tun_active else ""),
+        "ipqc_breaker": (st.get("ipqc_breaker") or ipqc_breaker_status()),
+        "blacklist_meta": {"count": len(_bl_entries), "max": 200,
+                           "full": len(_bl_entries) >= 200},
+        "supervisor_stale": heartbeat_stale(
+            {"gateway": 30, "health": 180, "verify": 900, "speed": 900, "probe": 900}),
         "mode": _mode_label, "cc": _cc_cfg, "mode_chip": mode_chip,
         "exit_stability": {"rate": _es.get("rate", 1.0), "samples": int(_es.get("samples", 0) or 0),
                            "avg_latency_ms": _es.get("avg_latency_ms"),
@@ -998,15 +1115,17 @@ def _api_state():
                           else "当前为 E2 直连（机房 IP），住宅节点未生效") if _exit_direct else "",
         } if cur else None),
         "queue": {"verified_n": _verified_n, "total_n": len(_cc_nodes),
+                  "cold_n": _counts["cold"], "total_verified_n": _counts["total"],
                   "fallback_cc": _q_fallback, "sum": qsum, "rows": _qrows,
                   "label": ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"},
         "stats": {"pool": len(nodes), "res": res_all, "countries": cc_all,
-                  "verified_n": _verified_n, "cc_n": len(_cc_nodes),
+                  "verified_n": _verified_n, "cc_n": _counts["cc_total"],
+                  "total_verified_n": _counts["total"], "cold_n": _counts["cold"],
                   "harvest": _harvest_txt,
                   "archive": _arc_txt,
                   "cause": [_cause_n["verified"], _cause_n["noresponse"], _cause_n["exit"],
                             _cause_n["refused"], _cause_n["local"], _cause_n["pending"],
-                            _cause_n["ipqc"]]},
+                            _cause_n["ipqc"], _cause_n["blacklisted"]]},
         "source_down": {"down": bool(_arc.get("source_down")),
                         "since": _arc.get("source_since")},
         "blacklist": [{"exit_ip": e.get("exit_ip", ""), "node_ip": e.get("node_ip", ""),
@@ -1018,6 +1137,37 @@ def _api_state():
         "ticker": _tick,
         "vmap": vmap,
     }
+
+
+class PanelServer(ThreadingHTTPServer):
+    """M12 面板并发上限：最多 16 个并发请求，超限直接 503，
+    不让轮询/扫描把 E2 线程打爆。"""
+    daemon_threads = True
+    _sem = threading.Semaphore(16)
+
+    def process_request(self, request, client_address):
+        if not self._sem.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                request.close()
+            except Exception:
+                pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            request.settimeout(30)
+        except Exception:
+            pass
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._sem.release()
 
 
 class Panel(BaseHTTPRequestHandler):
@@ -1112,6 +1262,8 @@ class Panel(BaseHTTPRequestHandler):
             return best or {}
         def _verified(ip):
             v = _vrec(ip)
+            if is_blacklisted(ip, v.get("vexit")):
+                return False  # 与轮询 _api_state 同口径：拉黑不算已验证
             try:
                 return v.get("verified") is True and (time.time() - float(v.get("vt", 0) or 0)) < _vttl(ip)
             except Exception:
@@ -1200,7 +1352,7 @@ class Panel(BaseHTTPRequestHandler):
                     or register_mode_failed(st)
                     or bool((st.get("conn_failed") or {}).get("t")))
         _sys_txt = "异常" if _sys_bad else "在线"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.54</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.55</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1232,12 +1384,8 @@ class Panel(BaseHTTPRequestHandler):
             else:
                 _sb = None  # 过期的验证状态当作不存在，按空闲显示（否则 elif _sb 会原样渲染旧状态）
         _verifying_ip = _verifying.get("ip") if _verifying else None
-        # v5.25：预热过期——“已预热”超过 10 分钟未用，按过期算（空闲），不显示旧节点。
-        if isinstance(_sb, dict) and _sb.get("status") == "已预热":
-            try: _psince = float(_sb.get("since") or 0)
-            except Exception: _psince = 0
-            if _psince and time.time() - _psince > 600:
-                _sb = None
+        # M4：已预热以空闲槽实际状态为准（见 _standby_live）。
+        _sb = _standby_live(_sb)
         if _dual.get("available"):
             _act = (cur or {}).get("dev") or _dual.get("active_dev") or TUN_DEV_A
             _sbd = _dual.get("standby_dev") or (TUN_DEV_B if _act == TUN_DEV_A else TUN_DEV_A)
@@ -1371,10 +1519,13 @@ class Panel(BaseHTTPRequestHandler):
             <div class=cur-status><div class=statusline>%s</div></div>
             <div class=mut>从下方节点列表选一个连接，或按国家自动选最优。%s</div>
             </div></div>""" % (esc(_live_txt), esc(_exit_txt), esc(_chip_txt), _inb_line, esc(tun_s))
-        # v5.12：已验证可切换 = 本国已验证的节点数 / 本国节点总数（无设定国家时为全局）。
+        # 已验证统一计数（与轮询同口径）：顶部=选定国已验证/选定国总数，
+        # 原因行=全池已验证，ticker=选定国已验证（冷备另报），不再混用。
         _cc_nodes = [n for n in nodes if (not _cc_cfg or (n.get("cc") or "").upper() == _cc_cfg)]
-        _verified_n = sum(1 for n in _cc_nodes if _verified(n["ip"]))
-        _cc_n = len(_cc_nodes)
+        _records = _merged_records(st, nodes, cur)
+        _counts = verified_counts(nodes, _records, _cc_cfg, cur)
+        _verified_n = _counts["selected"]
+        _cc_n = _counts["cc_total"]
         # v5.14：各国两数（国家选择器用）：该国一共收集多少个、实时可切换多少个。
         _cc_stats = {}
         for _n in nodes:
@@ -1383,35 +1534,11 @@ class Panel(BaseHTTPRequestHandler):
             _e["total"] += 1
             if _verified(_n["ip"]):
                 _e["verified"] += 1
-        stats = """<div class=stats><div class=stat><b id=st-pool>%d</b><span>节点池</span></div><div class=stat><b class=g id=st-res>%d</b><span>家宽节点</span></div><div class=stat><b class=c id=st-cc>%d</b><span>覆盖国家</span></div><div class=stat><b class=g id=st-ver>%d / %d</b><span>已验证可切换</span></div></div>""" % (
-            len(nodes), res_all, cc_all, _verified_n, _cc_n)
+        _ver_label = ("%s已验证可切换" % _cc_cfg) if _cc_cfg else "全池已验证可切换"
+        stats = """<div class=stats><div class=stat><b id=st-pool>%d</b><span>节点池</span></div><div class=stat><b class=g id=st-res>%d</b><span>家宽节点</span></div><div class=stat><b class=c id=st-cc>%d</b><span>覆盖国家</span></div><div class=stat><b class=g id=st-ver>%d / %d</b><span>%s</span></div></div>""" % (
+            len(nodes), res_all, cc_all, _verified_n, _cc_n, esc(_ver_label))
         # v5.10：池子按原因统计（已验证 / 节点无响应 / 出口不通 / 连接被拒·认证 / 本机问题 / 待验证）。
-        _cause_n = {"verified": 0, "noresponse": 0, "exit": 0, "refused": 0, "local": 0, "pending": 0, "ipqc": 0}
-        for _n in nodes:
-            _v = _vrec(_n["ip"])
-            _fresh = False
-            try:
-                _fresh = bool(_v) and (time.time() - float(_v.get("vt", 0) or 0)) < _vttl(_n["ip"])
-            except Exception:
-                _fresh = False
-            if not _fresh:
-                _cause_n["pending"] += 1
-            elif _v.get("verified") is True:
-                _cause_n["verified"] += 1
-            else:
-                _w = _v.get("why") or ""
-                if _w == "node_noresponse":
-                    _cause_n["noresponse"] += 1
-                elif _w in ("exit_dns", "exit_tcp", "exit_timeout"):
-                    _cause_n["exit"] += 1
-                elif _w in ("node_refused", "node_auth", "node_config"):
-                    _cause_n["refused"] += 1
-                elif _w in ("local_dev", "local_resource", "exit_service"):
-                    _cause_n["local"] += 1
-                elif _w.startswith("ipqc_"):
-                    _cause_n["ipqc"] += 1  # v5.41：隧道通但 ipqc 身份不合格，单独计数不混进待验证
-                else:
-                    _cause_n["pending"] += 1
+        _cause_n = _cause_counts(nodes, _records, _cc_cfg)
         # v5.17：池子动态——上次抓取的新增/移出 + 最近一次淘汰，数字动没动一眼可见。
         _hv = st.get("last_harvest") or {}
         _ev = st.get("last_evict") or {}
@@ -1420,9 +1547,10 @@ class Panel(BaseHTTPRequestHandler):
             _harvest_txt = "抓取 %s 新增 %d 移出 %d" % (_hv.get("t", ""), _hv.get("added", 0) or 0, _hv.get("removed", 0) or 0)
         if _ev.get("t"):
             _harvest_txt += (" · " if _harvest_txt else "") + "淘汰 %d（%s）" % (_ev.get("n", 0) or 0, _ev.get("t", ""))
-        _cause_txt = "池子验证：已验证 %d · 节点无响应 %d · 出口不通 %d · 连接被拒/认证 %d · 本机问题 %d · ipqc 不合格 %d · 待验证 %d" % (
+        _cause_txt = "池子验证：全池已验证 %d · 节点无响应 %d · 出口不通 %d · 连接被拒/认证 %d · 本机问题 %d · ipqc 不合格 %d · 已拉黑 %d · 待验证 %d" % (
             _cause_n["verified"], _cause_n["noresponse"], _cause_n["exit"],
-            _cause_n["refused"], _cause_n["local"], _cause_n["ipqc"], _cause_n["pending"])
+            _cause_n["refused"], _cause_n["local"], _cause_n["ipqc"],
+            _cause_n["blacklisted"], _cause_n["pending"])
         if _harvest_txt:
             _cause_txt += " · " + _harvest_txt
         # v5.33：档案摘要（与 _api_state 同口径，只读内存计数器，不读档案文件）。
@@ -1438,8 +1566,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.54</b>" % (
-            esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
+        _tick = _ticker_text(st, tun_s, _tick_cur, _counts, _cc_cfg, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s</div></div>" % _tick
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
                         for v, label in [("manual", "手动（不自动切换）"), ("auto", "智能自动"), ("fixed-country", "固定国家"), ("fixed-ip", "固定 IP")])
@@ -1550,30 +1677,24 @@ class Panel(BaseHTTPRequestHandler):
                 meta += "<span class='qtag dur'>%s</span>" % esc(_conn_row_text(st, ip, cur))
                 qrows.append("<div class='qrow%s'><div class=qhead>%s<span class=qip>%s</span>%s<span class=qbtns>%s</span></div><div class=qsub>%s</div><div class=qmeta>%s</div></div>" % (
                     " cur" if is_cur else "", dot_html, esc(ip), live, btns, sub, meta))
-            if _verified_n:
-                qsum = "已验证 %d 个 · 当前 %d + 冷备 %d（点切换基本秒连）" % (
-                    _verified_n, 1 if cur else 0, max(0, len(queue_nodes) - (1 if cur else 0)))
-            else:
-                qsum = "%s 暂无已验证节点；主节点断开时仍会自动切到其他国家已验证节点兜底，不断网" % (_cc_cfg or "全局")
+            qsum = _queue_sum_text(_counts, _cc_cfg)
             _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
             <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
             <div class=mut style='margin-bottom:10px' id=q-sum>%s</div>
             <div id=q-rows>%s</div>
-            <details class=qnote><summary>队列说明（点开看）</summary><div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（排序顺序：点赞优先，其次速度快者优先，再单次连接时长最长者优先，再 ipqc 评分高者优先，再稳定分高者优先，最后验证延时低者优先；没测过速度的按 5 Mbps 中性算，排在已知快节点后面、已知慢节点前面，不会被永久压底；没实际连过的单次按 30 分钟中性算；ipqc 未核验按合格线 90 分中性算，不压已知高分；每行“上次连接/最长/累计/次数”是这个节点真正当过当前节点的实测时长，只验证没用过的标“未实际连接过”；速度是验证通过后在隧道上下载测出来的，10 分钟复验时刷新；稳定是轮探历史通的比例，越高越不容易掉线，没探过的按中间值算不吃亏）；切国家后队列立刻清空、只显示新国家，验出一个进一个。智能自动 / 固定国家模式下，主节点断开时先按此队列顺延，队列为空或都不可用时回落他国已验证节点、再回落全局排行，不断网优先。健康时也会择优切换，但择优是另一套顺序：择优按点赞优先，其次单次连接时长最长者优先，再速度快者优先，再 ipqc 评分高者优先，再稳定分高者优先选目标——所以择优切过去的可能不是上面冷备显示的第 1 位（显示按速度排），这是预期行为，事件和横幅会写明。智能自动 / 固定国家模式下，每 5 分钟评估一次，择优目标单次最长至少 2 小时、达到当前有效单次（历史最长与本次已连取大）3 倍以上并至少长 1 小时才主动切过去（当前至少连满 3 分钟、两次择优间隔至少 30 分钟，切不过去保持当前不断网）；手动 / 固定 IP / 注册模式不择优。用户手动切到某个节点后是“手动选择”，择优永久暂停、没有保护期到期，状态胶囊旁会标“手动选择 · 择优暂停”；只有该节点断开/不稳/ipqc 不合格后走正常自动切换、再次手动切换、改模式或主动断开，手动选择才解除。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。选定国节点还要过 ipqc 第二关（住宅家宽+原生 IP+纯净度≥90+国家一致）才给徽标，卡片上标纯净度分；ipqc 网站不可用时降级标“ipqc 未核验”，徽标照常。</div></details></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
+            <details class=qnote><summary>队列说明（点开看）</summary><div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（排序顺序：点赞优先，其次速度快者优先，再单次连接时长最长者优先，再 ipqc 评分高者优先，再稳定分高者优先，最后验证延时低者优先；没测过速度的按 5 Mbps 中性算，排在已知快节点后面、已知慢节点前面，不会被永久压底；没实际连过的单次按 30 分钟中性算；ipqc 未核验按合格线 90 分中性算，不压已知高分；每行“上次连接/最长/累计/次数”是这个节点真正当过当前节点的实测时长，只验证没用过的标“未实际连接过”；速度是验证通过后在隧道上下载测出来的，10 分钟复验时刷新；稳定是轮探历史通的比例，越高越不容易掉线，没探过的按中间值算不吃亏）；切国家后队列立刻清空、只显示新国家，验出一个进一个。智能自动 / 固定国家模式下，主节点断开时先按此队列顺延，队列为空或都不可用时回落他国已验证节点、再回落全局排行，不断网优先。健康时也会择优切换，但择优是另一套顺序：择优按点赞优先，其次单次连接时长最长者优先，再速度快者优先，再 ipqc 评分高者优先，再稳定分高者优先选目标——所以择优切过去的可能不是上面冷备显示的第 1 位（显示按速度排），这是预期行为，事件和横幅会写明。智能自动 / 固定国家模式下，每 5 分钟评估一次，择优目标单次最长至少 2 小时、达到当前有效单次（历史最长与本次已连取大）3 倍以上并至少长 1 小时才主动切过去（当前至少连满 3 分钟、两次择优间隔至少 30 分钟，切不过去保持当前不断网）；手动 / 固定 IP / 注册模式不择优。用户手动切到某个节点后是“手动选择”，择优永久暂停、没有保护期到期，状态胶囊旁会标“手动选择 · 择优暂停”；只有该节点断开/不稳/ipqc 不合格后走正常自动切换、再次手动切换、改模式、改国家/国家链或主动断开，手动选择才解除。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。选定国节点还要过 ipqc 第二关（住宅家宽+原生 IP+纯净度≥90+国家一致）才给徽标，卡片上标纯净度分；ipqc 网站不可用时降级标“ipqc 未核验”，徽标照常。</div></details></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
         else:
             _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
             <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
-            <div class=mut id=q-sum>暂无已验证可切换节点 — 后台正在验证选定国家，验证通过一个这里就进一个；主节点断开时仍会自动切到其他国家已验证节点兜底，不断网。点赞只是偏好，不决定谁进队列。</div><div id=q-rows></div></div>""" % _cc_label
+            <div class=mut id=q-sum>%s</div><div id=q-rows></div></div>""" % (_cc_label, esc(_queue_sum_text(_counts, _cc_cfg)))
         _emerg = _emergency_panel(st, nodes, _cc_cfg, _verified_n, _vrec, prb_q)
         if _emerg:
             _em_cls = "sw-bad" if _emerg["level"] == "bad" else "sw-ing"
+            # 补货构成只在横幅出现一遍（此前横幅+q-sum+冷备静态行重复三遍，
+            # 静态行无 id 轮询不更新）。横幅有 id，轮询实时更新。
             emergency_html = "<div class='alert sw %s' id=m-emergency>%s</div>" % (_em_cls, esc(_emerg["text"]))
-            queue_card = queue_card.replace('id=q-sum>', 'id=q-sum>', 1)
-            # 冷备区构成行：插在 q-sum 之后（两分支同口径）。
-            queue_card = queue_card.replace('<div id=q-rows>',
-                "<div class=mut style='margin-bottom:10px'>补货中：%s</div><div id=q-rows>" % esc(_emerg["composition"]), 1)
         else:
             emergency_html = "<div id=m-emergency style='display:none'></div>"
         hist = get_history()
@@ -1743,7 +1864,7 @@ class Panel(BaseHTTPRequestHandler):
         <div class=frow><a href='%s/?cc=%s&meas=0'>全部节点</a> · <a href='%s/?cc=%s&ver=1&meas=0'>可切换</a></div></div></details>""" % (
             esc(_sel_cc or "未选"), "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
-        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.54</div>"
+        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.55</div>"
         self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + emergency_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
 
     def do_POST(self):
@@ -1772,6 +1893,19 @@ class Panel(BaseHTTPRequestHandler):
         def bg(fn, *a):
             threading.Thread(target=fn, args=a, daemon=True).start()
             self.send_response(303); self.send_header("Location", base + "/"); self.end_headers()
+        def bg_panel(fn):
+            # H12 面板动作单飞+generation：新动作使排队中的旧目标作废，
+            # 已在执行的完成，最新目标随后执行（不再 15 秒 switch_busy 拒点）。
+            _gen = panel_action_begin()
+            def _run():
+                try:
+                    fn(_gen)
+                finally:
+                    panel_action_end(_gen)
+            threading.Thread(target=_run, daemon=True).start()
+            self.send_response(303); self.send_header("Location", base + "/"); self.end_headers()
+        def _invalidate_queued():
+            _g = panel_action_begin(); panel_action_end(_g)
         def _redir():
             self.send_response(303); self.send_header("Location", base + "/"); self.end_headers()
         # v5.38：注册模式期间手动切换/改模式/改国家/断开一律拒绝并提示先退出
@@ -1810,6 +1944,9 @@ class Panel(BaseHTTPRequestHandler):
                     "prev_mode": st.get("mode", "manual"),
                     "status": "ok", "fail_reason": "", "fail_t": ""}
                 set_state(st)
+                # H5：独立标记同步写（state 损坏时仍 fail-closed）。
+                try: register_marker_write(st["register_mode"])
+                except Exception as _ex_m: add_event("注册标记写入失败：%s" % _ex_m)
                 add_event("注册模式已开启：钉死出口 %s（%s），%d 小时后过期；期间不自动切换，失效则 fail-closed"
                           % (_ex.get("ip"), _ex.get("cc") or cur.get("cc", ""),
                              REGISTER_MODE_TTL_SEC // 3600))
@@ -1825,6 +1962,7 @@ class Panel(BaseHTTPRequestHandler):
             if _prev_mode in ("manual", "auto", "fixed-country", "fixed-ip"):
                 st["mode"] = _prev_mode
             set_state(st)
+            register_marker_clear()  # H5：退出同步清独立标记
             add_event("注册模式已退出，恢复%s" % st.get("mode", "manual"))
             if _was_failed or _no_cur:
                 # 钉死节点已死：退出后按正常逻辑自动切已验证节点恢复上网。
@@ -1840,6 +1978,8 @@ class Panel(BaseHTTPRequestHandler):
                 _reg["expires_at"] = max(time.time(), float(_reg.get("expires_at") or 0)) \
                     + REGISTER_MODE_TTL_SEC
                 st["register_mode"] = _reg; set_state(st)
+                try: register_marker_write(_reg)
+                except Exception: pass
                 add_event("注册模式已延长 %d 小时（钉死 %s）"
                           % (REGISTER_MODE_TTL_SEC // 3600, _reg.get("exit_ip", "")))
             _redir()
@@ -1853,20 +1993,25 @@ class Panel(BaseHTTPRequestHandler):
                 add_event("拉黑失败：当前无已验证出口")
                 _redir()
             else:
-                blacklist_add(_ex.get("ip"), cur.get("ip"), _ex.get("cc") or cur.get("cc", ""),
+                _bl_ent = blacklist_add(_ex.get("ip"), cur.get("ip"), _ex.get("cc") or cur.get("cc", ""),
                               cur.get("hostname", ""))
-                # 立刻摘徽标（验证/队列/自动切换随后都跳过它）。
-                for _store in ("verify_status", "fav_status"):
-                    _vs = st.get(_store) or {}
-                    if isinstance(_vs.get(cur.get("ip")), dict):
-                        _vs[cur.get("ip")]["verified"] = False
-                        _vs[cur.get("ip")]["why"] = "blacklisted"
-                        _vs[cur.get("ip")]["why_text"] = "已拉黑出口"
-                    st[_store] = _vs
-                clear_manual_pick(st)  # 拉黑当前出口即放弃手动选择
-                set_state(st)
+                def _mut_bl(_st):
+                    for _store in ("verify_status", "fav_status"):
+                        _vs = _st.get(_store) or {}
+                        if isinstance(_vs.get(cur.get("ip")), dict):
+                            _vs[cur.get("ip")]["verified"] = False
+                            _vs[cur.get("ip")]["why"] = "blacklisted"
+                            _vs[cur.get("ip")]["why_text"] = "已拉黑出口"
+                        _st[_store] = _vs
+                    clear_manual_pick(_st)
+                    return True
+                update_state(_mut_bl)
                 add_event("已拉黑出口 %s（节点 %s），正在自动切到冷备合格节点"
                           % (_ex.get("ip"), cur.get("ip")))
+                if isinstance(_bl_ent, dict) and _bl_ent.get("_evicted"):
+                    add_event("⚠ 黑名单已满（200 条），最早一条已被挤出失效；请清理黑名单")
+                elif isinstance(_bl_ent, dict) and _bl_ent.get("_total", 0) >= 200:
+                    add_event("⚠ 黑名单已满（200 条），再拉黑将挤出最早一条")
                 bg(lambda: connect_node(cfg, None,
                    (st.get("cc") or "") if st.get("mode") == "fixed-country" else "",
                    exclude_ip=cur.get("ip"), end_reason="blacklist"))
@@ -1874,7 +2019,7 @@ class Panel(BaseHTTPRequestHandler):
             if blacklist_remove(val("exit_ip"), val("node_ip")):
                 add_event("已解除拉黑：出口 %s（节点 %s）" % (val("exit_ip"), val("node_ip")))
             _redir()
-        elif action == "/disconnect": bg(disconnect)
+        elif action == "/disconnect": bg_panel(lambda _gen: disconnect(panel_gen=_gen))
         elif action == "/refresh": bg(lambda: fetch_nodes(force=True));
         elif action == "/speed":
             # 手动测速：后台经隧道实测一次速度/网页延时，写进 state.current.exit（同 speed_loop）
@@ -1892,45 +2037,50 @@ class Panel(BaseHTTPRequestHandler):
             bg(_spd)
         elif action == "/auto":
             _acc = val("cc").upper()
-            bg(connect_node, cfg, None, _acc if re.fullmatch(r"[A-Z]{2}", _acc) else "")
+            _cc_a = _acc if re.fullmatch(r"[A-Z]{2}", _acc) else ""
+            bg_panel(lambda _gen: connect_node(cfg, None, _cc_a, panel_gen=_gen,
+                                               include_archive=True))
         elif action == "/switch":
             ip = val("ip")
-            nodes = enriched_pool()
-            tgt = next((n for n in nodes if n["ip"] == ip), None)
-            if tgt and not switch_busy():
+            tgt = next((n for n in enriched_pool() if n["ip"] == ip), None) \
+                or _find_node_anywhere(ip)  # H2 档案节点也能点名切换
+            if tgt:
                 set_switch(tgt, "connecting", "正在切换到 %s（%s）…" % (tgt["ip"], tgt["cc"]))
-                bg(lambda: connect_node(cfg, tgt, track_switch=True))
-            elif tgt:
-                # v5.47：以前这里静默重定向，用户点完毫无反应。必须可见。
-                add_event("手动切换 %s 被拒：已有切换进行中，稍后再点" % ip)
-                set_switch(tgt, "refused", "已有切换进行中，未切换到 %s，稍后再点" % ip)
-                _redir()
+                bg_panel(lambda _gen: connect_node(cfg, tgt, track_switch=True,
+                                                   panel_gen=_gen))
             else:
-                add_event("手动切换被拒：节点 %s 已不在池中（可能刚被淘汰），刷新页面再选" % ip)
+                add_event("手动切换被拒：节点 %s 已不在池/档案中，刷新页面再选" % ip)
                 set_switch({"ip": ip, "cc": ""}, "refused",
-                           "节点 %s 已不在池中，未切换，刷新页面再选" % ip)
+                           "节点 %s 已不在池/档案中，未切换，刷新页面再选" % ip)
                 _redir()
         elif action == "/mode":
+            _invalidate_queued()
             # v5.37：mode/cc 白名单校验，非法值不落盘。
             _mode = val("mode")
             _mcc = val("cc").upper()
-            st = get_state()
-            _old_mode_cc = (st.get("mode", "manual"), (st.get("cc") or "").upper())
-            st["mode"] = _mode if _mode in ("manual", "auto", "fixed-country", "fixed-ip") else "manual"
-            st["cc"] = _mcc if re.fullmatch(r"[A-Z]{2}", _mcc) else ""
-            # v5.47：改模式（模式或模式表单国家变化）解除手动选择，
-            # 择优恢复；原样保存不误解除。注册模式期间 /mode 已被拒绝。
             _manual_cleared = False
-            if (st["mode"], st["cc"]) != _old_mode_cc:
-                _manual_cleared = clear_manual_pick(st)
-            # v5.22：模式表单改国家时，链首同步为新国家（与 /country、/chain 一致）——
-            # 链首就是主国家。之前只改 cc 不动 chain，自动回切还按旧链首（US）找节点，
-            # 新国家明明已验证一堆也不切，只能等主节点死透才靠重连过去（2026-12-02 16 分钟教训）。
-            _cc2 = st["cc"]
-            if _cc2:
-                _ch2 = [c for c in (st.get("chain") or []) if c and str(c).upper() != _cc2]
-                st["chain"] = [_cc2] + [str(c).upper() for c in _ch2]
-            set_state(st)
+            def _mut_panel(st):
+                nonlocal _manual_cleared
+                _old_mode_cc = (st.get("mode", "manual"), (st.get("cc") or "").upper())
+                st["mode"] = _mode if _mode in ("manual", "auto", "fixed-country", "fixed-ip") else "manual"
+                st["cc"] = _mcc if re.fullmatch(r"[A-Z]{2}", _mcc) else ""
+                # v5.47：改模式（模式或模式表单国家变化）解除手动选择，
+                # 择优恢复；原样保存不误解除。注册模式期间 /mode 已被拒绝。
+                _manual_cleared = False
+                if (st["mode"], st["cc"]) != _old_mode_cc:
+                    _manual_cleared = clear_manual_pick(st)
+                if st["cc"] and st["cc"] != _old_mode_cc[1]:
+                    # v5.55：回选宽限从切回该国那刻算（档案分区修剪用）。
+                    st["archive_cc_since"] = {"cc": st["cc"], "since": time.time()}
+                # v5.22：模式表单改国家时，链首同步为新国家（与 /country、/chain 一致）——
+                # 链首就是主国家。之前只改 cc 不动 chain，自动回切还按旧链首（US）找节点，
+                # 新国家明明已验证一堆也不切，只能等主节点死透才靠重连过去（2026-12-02 16 分钟教训）。
+                _cc2 = st["cc"]
+                if _cc2:
+                    _ch2 = [c for c in (st.get("chain") or []) if c and str(c).upper() != _cc2]
+                    st["chain"] = [_cc2] + [str(c).upper() for c in _ch2]
+                return st
+            st = update_state(_mut_panel)
             add_event("模式设为 %s（国家 %s）%s" % (
                 st["mode"], st["cc"] or "-",
                 "，手动选择已解除，择优恢复" if _manual_cleared else ""))
@@ -1940,44 +2090,81 @@ class Panel(BaseHTTPRequestHandler):
             self.send_response(303); self.send_header("Location", base + "/"); self.end_headers()
         elif action == "/watch":
             codes = [c for c in re.split(r"[,，\s]+", val("watch").upper()) if re.fullmatch(r"[A-Z]{2}", c)]
-            st = get_state(); st["watch"] = codes
-            try: st["watch_interval"] = int(val("winterval") or 900)
-            except Exception: st["watch_interval"] = 900
-            set_state(st)
+            try: _wi = int(val("winterval") or 900)
+            except Exception: _wi = 900
+            st = update_state(lambda _st: (_st.update(
+                {"watch": codes, "watch_interval": _wi}), _st)[1])
             add_event("守候名单更新：%s（间隔 %d 分钟，仅通知不连接）" % (",".join(codes) or "空", st["watch_interval"] // 60))
             self.send_response(303); self.send_header("Location", base + "/"); self.end_headers()
         elif action == "/chain":
+            _invalidate_queued()
             codes = [c for c in re.split(r"[,，\s]+", val("chain").upper()) if re.fullmatch(r"[A-Z]{2}", c)]
             seen = set(); chain = []
             for c in codes:
                 if c not in seen: seen.add(c); chain.append(c)
-            st = get_state(); st["chain"] = chain
-            if chain:
-                st["cc"] = chain[0]  # 链首就是主国家，保持与选择器一致
-            set_state(st)
-            add_event("智能自动国家链更新：%s（第一位是主国家）" % ("→".join(chain) if chain else "已清空（纯全局自动）"))
+            _manual_cleared = False
+            def _mut_panel(st):
+                nonlocal _manual_cleared
+                _old_chain = [str(c).upper() for c in (st.get("chain") or []) if c]
+                _old_cc = (st.get("cc") or "").upper()
+                st["chain"] = chain
+                if chain:
+                    st["cc"] = chain[0]  # 链首就是主国家，保持与选择器一致
+                # M7：改国家链（或链首国家变化）解除手动选择，择优恢复；
+                # 原样保存不误解除（与改模式同口径）。
+                _manual_cleared = False
+                if chain != _old_chain or (st.get("cc") or "").upper() != _old_cc:
+                    _manual_cleared = clear_manual_pick(st)
+                if (st.get("cc") or "").upper() and (st.get("cc") or "").upper() != _old_cc:
+                    st["archive_cc_since"] = {"cc": (st.get("cc") or "").upper(),
+                                              "since": time.time()}
+                return st
+            st = update_state(_mut_panel)
+            add_event("智能自动国家链更新：%s（第一位是主国家）%s" % (
+                "→".join(chain) if chain else "已清空（纯全局自动）",
+                "，手动选择已解除，择优恢复" if _manual_cleared else ""))
+            try: wake_verify()
+            except Exception: pass
             self.send_response(303); self.send_header("Location", base + "/"); self.end_headers()
         elif action == "/country":
+            _invalidate_queued()
             # v5.14：国家选择器——点选即切换主国家（验证、队列、自动切换只认它），
             # 链首同步为主国家（其余顺序不变）。
             _cc = val("cc").upper()
             if re.fullmatch(r"[A-Z]{2}", _cc):
-                st = get_state()
-                st["cc"] = _cc
-                _ch = [c for c in (st.get("chain") or []) if c and str(c).upper() != _cc]
-                st["chain"] = [_cc] + [str(c).upper() for c in _ch]
-                set_state(st)
-                add_event("主国家切换为 %s（验证、队列、自动切换只认它）" % _cc)
+                _manual_cleared = False
+                def _mut_panel(st):
+                    nonlocal _manual_cleared
+                    _old_cc = (st.get("cc") or "").upper()
+                    st["cc"] = _cc
+                    _ch = [c for c in (st.get("chain") or []) if c and str(c).upper() != _cc]
+                    st["chain"] = [_cc] + [str(c).upper() for c in _ch]
+                    # M7：改国家解除手动选择（旧手动节点不再永久阻止择优回切）；
+                    # 点选同一国家不误解除。
+                    _manual_cleared = clear_manual_pick(st) if _cc != _old_cc else False
+                    if _cc != _old_cc:
+                        st["archive_cc_since"] = {"cc": _cc, "since": time.time()}
+                    return st
+                st = update_state(_mut_panel)
+                add_event("主国家切换为 %s（验证、队列、自动切换只认它）%s" % (
+                    _cc, "，手动选择已解除，择优恢复" if _manual_cleared else ""))
+                try: wake_verify()
+                except Exception: pass
                 self.send_response(303); self.send_header("Location", base + "/?cc=" + _cc); self.end_headers()
             else:
                 self.send_response(303); self.send_header("Location", base + "/"); self.end_headers()
         elif action == "/like":
             ip = val("ip")
-            st = get_state(); likes = [x for x in st.get("likes", []) if x]
-            removed = ip in likes
-            if removed: likes.remove(ip)
-            elif ip: likes.append(ip)
-            st["likes"] = likes; set_state(st)
+            _removed = [False]
+            def _mut_like(st):
+                likes = [x for x in st.get("likes", []) if x]
+                _removed[0] = ip in likes
+                if _removed[0]: likes.remove(ip)
+                elif ip: likes.append(ip)
+                st["likes"] = likes
+                return True
+            update_state(_mut_like)
+            removed = _removed[0]
             if removed: add_event("取消点赞 %s" % ip)
             elif ip: add_event("点赞节点 %s" % ip)
             self.send_response(303); self.send_header("Location", base + "/"); self.end_headers()
@@ -2163,7 +2350,8 @@ def main():
     elif cmd == "connect":
         cc = (sys.argv[2] if len(sys.argv) > 2 else "JP").upper()
         ok = connect_node(cfg, None, cc)
-        print("CONNECT", "OK" if ok else "FAIL")
+        print("CONNECT", "OK" if ok is True else
+              ("KEPT_CURRENT" if ok == "kept_current" else "FAIL"))
         st = get_state(); print(json.dumps(st.get("current"), ensure_ascii=False))
     elif cmd == "disconnect": disconnect()
     elif cmd == "check":
@@ -2214,43 +2402,27 @@ def main():
                     and st0.get("mode") == _prev0:
                 st0["mode"] = _prev0
             set_state(st0)
+            register_marker_clear()
             add_event("启动对账：注册模式已过期，已退出并恢复%s" % st0.get("mode", "manual"))
             st0 = get_state()
-        if st0.get("current") and not (os.path.exists("/sys/class/net/" + TUN_DEV_A)
-                                       or os.path.exists("/sys/class/net/" + TUN_DEV_B)):
-            # v5.43：残影会话按最后一次健康确认时刻封顶记账，停机不算时长。
-            close_session_in_state(st0, "restart")
-            clear_manual_pick(st0)  # 残影连接已清，手动选择随之解除
-            st0["current"] = None; st0["standby"] = None; st0["fail_count"] = 0
-            st0["conn_failed"] = None  # v5.34：残留连接清掉时失效标记与稳定窗口一起清
-            st0["exit_stability"] = {"ip": "", "window": [], "lat_window": [], "rate": 1.0, "samples": 0, "avg_latency_ms": None, "latency_samples": 0, "unstable": False, "unstable_reason": None}
-            _reg1 = register_mode(st0)
-            if _reg1:
-                _reg1["status"] = "failed"; _reg1["fail_reason"] = "服务重启后钉死隧道已死"
-                _reg1["fail_t"] = time.strftime("%H:%M:%S")
-                st0["register_mode"] = _reg1
-            set_state(st0)
-            add_event("启动对账：无隧道设备，已清除残留的连接状态"
-                      + ("；注册模式保留并 fail-closed，未自动切换" if _reg1 else ""))
-        elif st0.get("current"):
-            # v5.43：隧道设备还在（服务重启隧道未死）但离最后一次健康确认
-            # 已隔很久——中间停机时间不能算连接时长：旧会话封顶记账，
-            # 同节点从现在开新会话。间隔小（快速重启）则会话照常延续。
+        # H2/M14：设备+进程+路由+出口四者对账恢复 active；不齐清残影
+        # （注册模式转 fail-closed），面板不再假已连接、验证不再停摆。
+        try:
+            _recon = reconcile_startup(cfg)
+        except Exception as _ex_r:
+            print("[serve] reconcile error:", _ex_r, flush=True)
+            _recon = "none"
+        if _recon == "restored":
+            st0 = get_state()
             _cur0 = st0.get("current") or {}
             try:
                 _gap0 = time.time() - float(_cur0.get("session_last_seen_ts") or 0)
             except Exception:
                 _gap0 = 0
-            if _cur0.get("session_last_seen_ts") and _gap0 > 600:
-                close_session_in_state(st0, "restart")
-                _cur0 = dict(st0.get("current") or {})
-                _cur0.pop("session_closed", None); _cur0.pop("session_end_ts", None)
-                _cur0["session_start_ts"] = time.time()
-                _cur0["session_last_seen_ts"] = time.time()
-                _cur0["since"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                st0["current"] = _cur0
-                set_state(st0)
-                add_event("启动对账：服务重启间隔较长，旧会话已封顶记账，同节点开新会话")
+            # reconcile 已刷新 last_seen；停机时长由 close 封顶逻辑在
+            # 下次会话结束时按 last_seen 封顶，这里不重复记账。
+        try: register_marker_sync(get_state())
+        except Exception: pass
         # v5.36：启动日志不打印面板路径（路径本身是凭据的一部分）。
         print("[gatecore] 面板 http://%s:%d/ （路径与账号见 config.json）" % (
             cfg["panel_bind"], cfg["panel_port"]), flush=True)
@@ -2270,8 +2442,31 @@ def main():
         threading.Thread(target=_supervised, args=("speed", speed_loop, (cfg,)), daemon=True).start()
         threading.Thread(target=_supervised, args=("probe", probe_loop, ()), daemon=True).start()
         threading.Thread(target=lambda: enriched_pool(), daemon=True).start()
+        # M12 supervisor 心跳看门狗：循环挂死（不退出）也能发现——
+        # 记事件+state，面板可见；config watchdog_exit=true 时进程
+        # 退出交给 systemd 拉起（默认不退出，避免误杀）。
+        def _watchdog():
+            _thresholds = {"gateway": 30, "health": 180, "verify": 900,
+                           "speed": 900, "probe": 900}
+            _noted = set()
+            while True:
+                time.sleep(30)
+                try:
+                    _stale = heartbeat_stale(_thresholds)
+                    for _name in _stale:
+                        if _name not in _noted:
+                            _noted.add(_name)
+                            add_event("⚠ 后台循环 %s 心跳超时（疑似挂死），请查看日志" % _name)
+                            print("[watchdog] %s heartbeat stale" % _name, flush=True)
+                    _noted &= set(_stale)
+                    if _stale and cfg.get("watchdog_exit"):
+                        print("[watchdog] exiting for systemd restart", flush=True)
+                        os._exit(3)
+                except Exception:
+                    pass
+        threading.Thread(target=_watchdog, daemon=True).start()
         Panel.cfg = cfg
-        ThreadingHTTPServer((cfg["panel_bind"], cfg["panel_port"]), Panel).serve_forever()
+        PanelServer((cfg["panel_bind"], cfg["panel_port"]), Panel).serve_forever()
     else:
         print(__doc__)
 

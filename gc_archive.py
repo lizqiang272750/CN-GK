@@ -17,6 +17,13 @@
   只刷新“最后一次活着”的时间。
 - 上限 5000 个（约 20MB），硬上限 10000；满了先淘汰质量最差的
   （连续失败最多、死得最久、稳定分最低先删），美国节点最后删。
+- v5.55 第二批（用户拍板）：档案按国家逻辑分区（同一文件、条目 cc）——
+  只收选定国（验证成功时打归属戳，切国后离池仍进原归属国分区）；
+  非当前国分区冻结（不修剪、不复活、不清理，切回还在）；未选国家/
+  全球模式暂停收录与复活；源头中断也只复活选定国。每国配额 2000、
+  全局上限 5000、硬上限 10000（配额淘汰只动选定国分区，冻结分区
+  不动）；连败删除门槛统一 6；回选宽限 30 天（宽限内年龄不修剪，
+  未在本轮选择期重测过的连败也不修剪）。
 - 档案只由验证循环每 5 分钟读一次（懒加载、mtime+size 缓存）；
   面板不直接读档案文件，只读内存里的计数器（v5.32 的教训：
   面板每 3 秒重解析大 JSON 会堆内存）。
@@ -44,10 +51,11 @@
 import base64
 import json
 import os
+import threading
 import time
 
 import gc_common
-from gc_common import load_json, p, save_json, is_blacklisted
+from gc_common import load_json, p, save_json, is_blacklisted, cooldown_sec_for_why
 
 # --- 档案常量（v5.33 已确认方案，不要自行改数字）---
 ARCHIVE_ENABLED = True          # 总开关（关掉回到老行为：到期直接删）
@@ -65,12 +73,20 @@ ARCHIVE_STEP_GAP_EMERGENCY_SEC = 60  # 补货时档案重测节流（1 分钟）
 ARCHIVE_RETRY_GAP_EMERGENCY_SEC = 3600  # 补货时选定国档案失败冷却（1 小时）
 ARCHIVE_MAX_FAILS_SELECTED = 6      # v5.54：选定国档案连败删除门槛（稀缺资产）
 ARCHIVE_DEAD_TTL_SELECTED_SEC = 7776000  # v5.54：选定国档案保留 90 天
-ARCHIVE_MAX_FAILS = 3           # 连续 3 次重测失败 → 永久删除
-ARCHIVE_DEAD_TTL_SEC = 2592000  # 死超过 30 天没活过 → 永久删除
+# v5.55 第二批：连败门槛统一 6（非当前国冻结不修剪，门槛只在该国
+# 被选定时生效）；保留期统一 90 天（冻结期不计修剪，切回靠宽限衔接）。
+ARCHIVE_MAX_FAILS = 6           # 连续 6 次重测失败 → 永久删除（统一口径）
+ARCHIVE_DEAD_TTL_SEC = 7776000  # 死超过 90 天没活过 → 永久删除（统一口径）
+ARCHIVE_PER_CC_MAX = 2000       # 每国分区配额（现 US 61/他国 113，2000 足够多年累计）
+ARCHIVE_RESELECT_GRACE_SEC = 2592000  # 回选宽限 30 天：切回某国后年龄不修剪
 ARCHIVE_24H_SEC = 86400         # 复活率的滑动窗口（最近 24 小时）
 SOURCE_DOWN_STREAK = 3          # 抓取源连续 3 轮全失败 → 源头中断
 
 _ARCHIVE_CACHE = {"data": None, "mtime": None, "size": None, "warned": None}
+# M14：档案缓存共享可变 dict 加锁——面板计数/收录/保存串行，
+# 不再迭代中被改（RuntimeError）或互相覆盖。重测步改 entry 时
+# 只在短临界区持锁（见 gc_probe），不持锁建隧道。
+_ARCHIVE_LOCK = threading.RLock()
 
 
 def archive_key(ip, port):
@@ -97,6 +113,58 @@ def source_down():
         return False
 
 
+def selected_cc():
+    """当前选定国（state['cc'] 大写）；未选/全球模式返回 ''。"""
+    try:
+        get_state, = gc_common._bind("get_state")
+        return (((get_state() or {}).get("cc") or "").strip().upper())
+    except Exception:
+        return ""
+
+
+def _selected_since(now=None, persist=True):
+    """(选定国, 本轮选择起始时刻)。state['archive_cc_since'] 记
+    {cc, since}：选定国一变就重置 since（回选宽限从切回那刻算）；
+    未选国家返回 ('', now)。persist=False 时只读不写（面板/纯函数用，
+    此时 cc 与记录不符视为刚切回，since=now 即宽限刚开始）。"""
+    now = time.time() if now is None else now
+    cc = selected_cc()
+    if not cc:
+        return ("", now)
+    try:
+        get_state, set_state = gc_common._bind("get_state", "set_state")
+        st = get_state()
+        rec = st.get("archive_cc_since") if isinstance(st, dict) else None
+        if isinstance(rec, dict) and (rec.get("cc") or "").upper() == cc:
+            try:
+                return (cc, float(rec.get("since") or now))
+            except Exception:
+                return (cc, now)
+        if persist and isinstance(st, dict):
+            def _mut(_st):
+                _st["archive_cc_since"] = {"cc": cc, "since": now}
+                return True
+            gc_common.update_state(_mut)
+        return (cc, now)
+    except Exception:
+        return (cc, now)
+
+
+def archive_eligible_cc(node, vrec, sel_cc):
+    """节点可进哪个国家分区（None=不收）。
+    归属戳优先：验证成功时若当时是选定国，vrec['archive_cc'] 记下
+    归属；之后切了国家、节点离池，仍进原归属国分区，不损失。
+    无戳（旧记录）只认当前选定国；未选国家一律不收。"""
+    node_cc = ((node or {}).get("cc") or "").upper()
+    if not node_cc:
+        return None
+    stamp = ((vrec or {}).get("archive_cc") or "").upper()
+    if stamp and stamp == node_cc:
+        return stamp
+    sel_cc = (sel_cc or "").upper()
+    return sel_cc if sel_cc and node_cc == sel_cc else None
+
+
 # ---------------------------------------------------------------- 档案文件读写
 def _archive_path():
     return p(ARCHIVE_FILE)
@@ -104,13 +172,19 @@ def _archive_path():
 
 def _archive_invalidate():
     """清掉档案缓存（测试用；生产里 save_archive 自己刷新缓存）。"""
-    _ARCHIVE_CACHE["data"] = None
-    _ARCHIVE_CACHE["mtime"] = None
-    _ARCHIVE_CACHE["size"] = None
-    _ARCHIVE_CACHE["warned"] = None
+    with _ARCHIVE_LOCK:
+        _ARCHIVE_CACHE["data"] = None
+        _ARCHIVE_CACHE["mtime"] = None
+        _ARCHIVE_CACHE["size"] = None
+        _ARCHIVE_CACHE["warned"] = None
 
 
 def load_archive():
+    with _ARCHIVE_LOCK:
+        return _load_archive_locked()
+
+
+def _load_archive_locked():
     """懒加载档案（mtime+size 缓存，v5.32 富化池缓存同一模式）。
     文件不存在 → 空档案（首次启动正常）；文件损坏或根不是 dict →
     记一条警告、返回空档案，启动不崩溃（同一文件只警告一次）。
@@ -141,7 +215,12 @@ def load_archive():
 
 
 def save_archive(data):
-    """原子写档案（gc_common.save_json），并刷新缓存。返回 True。"""
+    """原子写档案并刷新缓存（锁内）。返回 True。"""
+    with _ARCHIVE_LOCK:
+        return _save_archive_locked(data)
+
+
+def _save_archive_locked(data):
     save_json(_archive_path(), data)
     try:
         _st = os.stat(_archive_path())
@@ -187,8 +266,8 @@ def archive_add_entry(data, node, vrec, stability, now):
     国家代码存 "cc"（US 优先与淘汰保护都按 cc 认），长名存 "country"（展示用）。"""
     if not isinstance(node, dict) or not node.get("ip"):
         return False
-    if is_blacklisted(node.get("ip")):
-        return False  # v5.42：拉黑节点不进档案
+    if is_blacklisted(node.get("ip"), (vrec or {}).get("vexit")):
+        return False  # v5.42/H7：拉黑节点/出口不进档案
     vrec = vrec or {}
     try:
         ok = int(vrec.get("ok_count") or 0)
@@ -226,14 +305,33 @@ def archive_add_entry(data, node, vrec, stability, now):
             "last_alive": last_ok,
             "ok_count": max(ok, 1),
             "fails": 0,
+            # H7：失败原因/独立计数/已知出口随节点进档案，冷却与拉黑
+            # 过滤从第一轮就按原因走，不再 fails=0 永不冷却。
+            "why": vrec.get("why"),
+            "local_fails": int(vrec.get("local_fails") or 0),
+            "slow_fails": int(vrec.get("slow_fails") or 0),
+            "ipqc_fails": int(vrec.get("ipqc_fails") or 0),
+            "last_exit": vrec.get("vexit"),
             "last_mbps": vrec.get("mbps"),
             "stability": _stab,
             "last_probe": 0,
+            # v5.55：归属国戳（验证成功时打的 archive_cc；无戳时以节点
+            # 国家为分区归属——能进到这里说明收录口径已认它）。
+            "archive_cc": ((vrec.get("archive_cc") or node.get("cc") or "").upper()),
         }
     else:
         entry["last_alive"] = max(entry.get("last_alive") or 0, last_ok)
         entry["ok_count"] = max(int(entry.get("ok_count") or 0), ok, 1)
         entry["fails"] = 0
+        if vrec.get("why"):
+            entry["why"] = vrec.get("why")
+        for _k in ("local_fails", "slow_fails", "ipqc_fails"):
+            try:
+                entry[_k] = max(int(entry.get(_k) or 0), int(vrec.get(_k) or 0))
+            except Exception:
+                pass
+        if vrec.get("vexit"):
+            entry["last_exit"] = vrec.get("vexit")
         if vrec.get("mbps") is not None:
             entry["last_mbps"] = vrec.get("mbps")
         if stability is not None:
@@ -243,18 +341,21 @@ def archive_add_entry(data, node, vrec, stability, now):
                 pass
         entry["cfg"] = cfg or entry.get("cfg")
         entry["cc"] = (node.get("cc") or entry.get("cc") or "").upper()
+        entry["archive_cc"] = ((vrec.get("archive_cc") or entry.get("archive_cc")
+                                or entry["cc"]).upper())
         entry["country"] = node.get("country") or entry.get("country")
         entry["isp"] = node.get("isp") or entry.get("isp")
     return True
 
 
-def _archive_worst_key(entry, now):
+def _archive_worst_key(entry, now, sel_cc=None):
     """淘汰排序键（升序，最差的排前面先删）：
-    美国节点最后删（非美国先）；同组内连续失败最多先、死得最久先、
-    稳定分最低先。美国节点是一道硬分区：只要还有非美国节点可删，
-    美国节点就不动。"""
+    选定国节点最后删（v5.55：上限保护认选定国，不再写死 US；
+    未选国家时回落 US 旧口径）；同组内连续失败最多先、死得最久先、
+    稳定分最低先。"""
     country = (entry.get("cc") or "").upper()
-    us = 1 if country == "US" else 0
+    _sel = (sel_cc or selected_cc() or "US").upper()
+    us = 1 if country == _sel else 0
     try:
         fails = int(entry.get("fails") or 0)
     except Exception:
@@ -270,61 +371,108 @@ def _archive_worst_key(entry, now):
     return (us, -fails, -dead_for, stab)
 
 
-def _archive_evict_worst(data, target, now):
-    """把档案缩到 target 个以内（删最差的，美国节点最后删）。返回删掉的个数。"""
+def _archive_evict_worst(data, target, now, sel_cc=None, only_cc=None):
+    """把档案缩到 target 个以内（删最差的，选定国节点最后删）。
+    only_cc 给定时只删该国分区内的条目（配额淘汰不碰冻结分区），
+    删不够也不跨区。返回删掉的个数。"""
     if len(data) <= target:
         return 0
-    keys = sorted(data.keys(), key=lambda k: _archive_worst_key(data[k], now))
-    n_del = len(data) - target
+    _keys = [k for k in data
+             if not only_cc or (data[k].get("cc") or "").upper() == only_cc.upper()]
+    keys = sorted(_keys, key=lambda k: _archive_worst_key(data[k], now, sel_cc))
+    n_del = min(len(data) - target, len(keys))
     for k in keys[:n_del]:
         del data[k]
     return n_del
 
 
-def archive_prune(data, now):
-    """淘汰档案里的死节点（原地修改 data，返回删掉的个数）：
-    - 连续 3 次重测失败 → 永久删除；
-    - 死超过 30 天没活过 → 永久删除；
-    - 超过硬上限 10000 → 删最差的（安全网；正常上限 5000 由新增时保证）。"""
-    try:
-        _gs, = gc_common._bind("get_state")
-        _sel = (((_gs() or {}).get("cc") or "").strip().upper())
-    except Exception:
-        _sel = ""
+def _archive_enforce_quotas(data, sel_cc, now):
+    """配额淘汰（只动选定国分区，冻结分区永不动）：
+    选定国分区超每国配额 2000 → 删该区最差的；全局超 5000 →
+    同样只删选定国分区最差的（冻结分区靠每国配额在各自被选时
+    收口，不因全局上限被清）。返回删掉的个数。"""
+    sel_cc = (sel_cc or "").upper()
+    if not sel_cc:
+        return 0
     n = 0
-    for k in list(data.keys()):
-        e = data[k]
-        try:
-            fails = int(e.get("fails") or 0)
-        except Exception:
-            fails = 0
-        last_alive = e.get("last_alive") or e.get("first_seen") or 0
-        try:
-            last_alive = float(last_alive)
-        except Exception:
-            last_alive = 0.0
-        _is_sel = bool(_sel) and (e.get("cc") or "").upper() == _sel
-        _mf = ARCHIVE_MAX_FAILS_SELECTED if _is_sel else ARCHIVE_MAX_FAILS
-        _dt = ARCHIVE_DEAD_TTL_SELECTED_SEC if _is_sel else ARCHIVE_DEAD_TTL_SEC
-        if fails >= _mf or (now - last_alive > _dt):
-            del data[k]
-            n += 1
-    if len(data) > ARCHIVE_HARD_MAX:
-        n += _archive_evict_worst(data, ARCHIVE_HARD_MAX, now)
+    _cc_n = sum(1 for e in data.values() if (e.get("cc") or "").upper() == sel_cc)
+    if _cc_n > ARCHIVE_PER_CC_MAX:
+        n += _archive_evict_worst(data, len(data) - (_cc_n - ARCHIVE_PER_CC_MAX),
+                                  now, sel_cc=sel_cc, only_cc=sel_cc)
+    if len(data) > ARCHIVE_MAX:
+        n += _archive_evict_worst(data, ARCHIVE_MAX, now,
+                                  sel_cc=sel_cc, only_cc=sel_cc)
+    return n
+
+
+def archive_prune(data, now, sel_cc=None, sel_since=None):
+    """淘汰档案里的死节点（原地修改 data，返回删掉的个数）。
+    v5.55 分区口径：
+    - 非当前国分区冻结：不修剪（连败/年龄都不看），切回还在；
+      未选国家时全部冻结。
+    - 选定国：连败 >=6 或死超 90 天 → 永久删除（统一门槛）。
+    - 回选宽限 30 天：切回某国后，年龄修剪推迟到宽限结束
+      （deadline=max(last_alive+90天, 切回+30天)）；连败修剪只对
+      本轮选择期内重测过（last_probe>切回时刻）的条目生效，
+      冻结前攒的连败不一刀切，先给重测机会。
+    - 硬上限 10000：只删选定国分区最差的（冻结分区不动；
+      删不够就留着，靠每国配额在各国被选时收口）。"""
+    if sel_cc is None:
+        sel_cc, _since = _selected_since(now)
+        if sel_since is None:
+            sel_since = _since
+    sel_cc = (sel_cc or "").upper()
+    if sel_since is None:
+        sel_since = now
+    n = 0
+    if sel_cc:
+        _age_deadline_floor = sel_since + ARCHIVE_RESELECT_GRACE_SEC
+        for k in list(data.keys()):
+            e = data[k]
+            if (e.get("cc") or "").upper() != sel_cc:
+                continue  # 冻结分区：不修剪
+            try:
+                fails = int(e.get("fails") or 0)
+            except Exception:
+                fails = 0
+            last_alive = e.get("last_alive") or e.get("first_seen") or 0
+            try:
+                last_alive = float(last_alive)
+            except Exception:
+                last_alive = 0.0
+            try:
+                last_probe = float(e.get("last_probe") or 0)
+            except Exception:
+                last_probe = 0.0
+            _fails_dead = fails >= ARCHIVE_MAX_FAILS and last_probe > sel_since
+            _age_dead = now > max(last_alive + ARCHIVE_DEAD_TTL_SEC,
+                                  _age_deadline_floor)
+            if _fails_dead or _age_dead:
+                del data[k]
+                n += 1
+    if len(data) > ARCHIVE_HARD_MAX and sel_cc:
+        n += _archive_evict_worst(data, ARCHIVE_HARD_MAX, now,
+                                  sel_cc=sel_cc, only_cc=sel_cc)
     return n
 
 
 def archive_pick(data, batch, cc, now, emergency=False, only_cc=False):
     """挑本轮要重测的档案节点（纯函数，不读盘不写盘）。
-    优先：(1) 美国节点先测；(2) 以前稳定分高、活得久的（ok_count 多、
-    最后一次活着近）；(3) 好久没测过的轮着来（同等条件下 last_probe 越小越先）。
-    冷却：24 小时内刚失败过（fails>0 且 last_probe 在 24 小时内）的不重复测。
-    失败后 24 小时冷却到期会重新排进来，不会饿死；成功复活的直接出档案，
-    不再占名额。返回 [(key, entry), ...]，最多 batch 个。"""
+    v5.55：恒只测选定国分区（cc 为空=未选国家，暂停复活返回 []；
+    源头中断也不例外，他国分区冻结）。优先：稳定分高、活得久的
+    （ok_count 多）；好久没测过的轮着来（last_probe 越小越先）。
+    冷却（H7）：按上次失败原因看 last_probe——ipqc/拉黑 6 小时、太慢
+    退避、本机退避（这些 fails 可能为 0，此前永不进冷却、排序靠前
+    每轮先测占槽）；节点侧失败选定国补货 1 小时、其余 24 小时；
+    无原因旧记录沿用 fails>0 的旧口径。冷却到期重新排进来，不饿死；
+    成功复活的直接出档案，不再占名额。返回 [(key, entry), ...]。"""
+    if not (cc or "").strip():
+        return []  # 未选国家/全球模式：暂停复活
     cands = []
     for k, e in data.items():
-        if is_blacklisted(e.get("ip")):
-            continue  # v5.42：拉黑节点不重测
+        # H7：节点+已知出口双过滤（出口拉黑、节点 IP 未拉黑也不重测）。
+        if is_blacklisted(e.get("ip"), e.get("last_exit")):
+            continue  # v5.42：拉黑节点/出口不重测
         try:
             fails = int(e.get("fails") or 0)
         except Exception:
@@ -334,22 +482,32 @@ def archive_pick(data, batch, cc, now, emergency=False, only_cc=False):
             last_probe = float(last_probe)
         except Exception:
             last_probe = 0.0
-        _is_sel = bool(cc) and (e.get("cc") or "").upper() == (cc or "").upper()
-        if only_cc and not _is_sel:
-            continue  # v5.54：补货期间档案只测选定国
-        _gap = ARCHIVE_RETRY_GAP_EMERGENCY_SEC if (emergency and _is_sel) else ARCHIVE_RETRY_GAP_SEC
-        if fails > 0 and last_probe and now - last_probe < _gap:
+        _is_sel = (e.get("cc") or "").upper() == (cc or "").upper()
+        if not _is_sel:
+            continue  # v5.55：非当前国分区冻结，不复活（only_cc 参数保留兼容）
+        _why = e.get("why") or ""
+        if _why.startswith("ipqc_") or _why in ("blacklisted", "exit_timeout",
+                "local_dev", "local_resource", "exit_service", "route_flip", "exit_direct"):
+            try:
+                _slow = max(int(e.get("slow_fails") or 0), fails if _why == "exit_timeout" else 0)
+            except Exception:
+                _slow = 0
+            _gap = cooldown_sec_for_why(_why, fails=_slow,
+                                        local_fails=e.get("local_fails") or 0,
+                                        in_cc=_is_sel)
+        elif _why or fails > 0:
+            _gap = ARCHIVE_RETRY_GAP_EMERGENCY_SEC if (emergency and _is_sel) else ARCHIVE_RETRY_GAP_SEC
+        else:
+            _gap = 0
+        if _gap and last_probe and now - last_probe < _gap:
             continue
         cands.append((k, e))
 
     _sel = (cc or "").upper()
     def _key(item):
         k, e = item
-        country = (e.get("cc") or "").upper()
-        # v5.36：重测优先级跟选定国走（选 US 就 US 先，改选别国跟别国），
-        # 选定国之后仍 US 优先作兜底。
-        sel = 0 if _sel and country == _sel else 1
-        us = 0 if country == "US" else 1
+        sel = 0  # 候选恒为选定国分区
+        us = 0
         try:
             stab = float(e.get("stability")) if e.get("stability") is not None else 0.0
         except Exception:
@@ -371,26 +529,68 @@ def archive_pick(data, batch, cc, now, emergency=False, only_cc=False):
     return cands[:batch]
 
 
+def archive_counts(data, cc):
+    """分区计数：(选定国数, 其他国家数, 总数)。cc 为空时选定国数=0、
+    其他=总数。面板“档案 US 61 · 其他国家 113”的数据源。"""
+    cc = (cc or "").upper()
+    sel_n = 0
+    total = 0
+    for e in (data or {}).values():
+        if not isinstance(e, dict):
+            continue
+        total += 1
+        if cc and (e.get("cc") or "").upper() == cc:
+            sel_n += 1
+    return (sel_n, total - sel_n, total)
+
+
+def archive_ready_count(data, cc, now=None, emergency=False, exclude_ip=None):
+    """选定国分区里可立即重测的个数（与 archive_pick 同一冷却/拉黑
+    口径，不截断 batch）。面板“可立即重测 k”的数据源——k 就是
+    下一轮档案步能马上测的存量，不含冷却中/拉黑/当前节点。"""
+    now = time.time() if now is None else now
+    if not (cc or "").strip():
+        return 0
+    picked = archive_pick(data or {}, len(data or {}) or 1, cc, now,
+                          emergency=emergency, only_cc=True)
+    if exclude_ip:
+        picked = [(k, e) for k, e in picked if e.get("ip") != exclude_ip]
+    return len(picked)
+
+
 # ---------------------------------------------------------------- 档案入口（供 gc_nodes / gc_probe 经 _bind 调用）
-def _archive_set_count(n):
-    """更新内存计数器里的档案节点数（面板只读计数器，不读文件）。
-    失败不影响主流程。"""
+def _archive_set_count(n, data=None):
+    """更新档案计数器（事务写，不覆盖并发 state）。"""
     try:
-        get_state, set_state = gc_common._bind("get_state", "set_state")
-        st = get_state()
-        arc = st.get("archive") or {}
-        arc["count"] = int(n)
-        arc["updated"] = time.strftime("%H:%M:%S")
-        st["archive"] = arc
-        set_state(st)
+        def _mut(st):
+            arc = st.get("archive") or {}
+            arc["count"] = int(n)
+            if isinstance(data, dict):
+                _by = {}
+                for _e in data.values():
+                    if isinstance(_e, dict):
+                        _c = (_e.get("cc") or "").upper()
+                        _by[_c] = _by.get(_c, 0) + 1
+                arc["by_cc"] = _by
+            arc["updated"] = time.strftime("%H:%M:%S")
+            st["archive"] = arc
+            return True
+        gc_common.update_state(_mut)
     except Exception:
         pass
 
 
 def archive_add_many(nodes):
+    with _ARCHIVE_LOCK:
+        return _archive_add_many_locked(nodes)
+
+
+def _archive_add_many_locked(nodes):
     """批量收进档案（供 fetch_nodes 的到期/截断移除调用）。一次读盘、一次写盘。
     返回收进（新增或刷新）的个数；开关关了、没东西、或出错时返回 0。
-    没活过的节点不收，所以通常不写盘（只有真收进活节点时才写一次）。"""
+    没活过的节点不收，所以通常不写盘（只有真收进活节点时才写一次）。
+    v5.55 分区收录：只收选定国（归属戳认原归属国，切国后离池仍进
+    原分区）；未选国家/全球模式暂停收录（归属戳也不例外）。"""
     if not archive_enabled() or not nodes:
         return 0
     try:
@@ -405,11 +605,16 @@ def archive_add_many(nodes):
             hist = {}
         data = load_archive()
         now = time.time()
+        _sel_cc, _sel_since = _selected_since(now)
+        if not _sel_cc:
+            return 0  # 未选国家/全球模式：暂停收录
         n = 0
         for node in nodes:
             if not isinstance(node, dict) or not node.get("ip"):
                 continue
             vrec = vs.get(node.get("ip")) or {}
+            if not archive_eligible_cc(node, vrec, _sel_cc):
+                continue  # 非选定国且无归属戳：不收（他国分区不新增）
             # v5.36：probe.json 稳定分字段是 up（不是 stability），
             # 之前读错字段 + load_json 少默认参数，档案 stability 恒为 None。
             _pe = hist.get(node.get("ip")) or {}
@@ -417,12 +622,13 @@ def archive_add_many(nodes):
             if archive_add_entry(data, node, vrec, stability, now):
                 n += 1
         if n:
-            # 正常上限 5000：满了先淘汰最差的（美国节点最后删）。
-            if len(data) > ARCHIVE_MAX:
-                _archive_evict_worst(data, ARCHIVE_MAX, now)
-            archive_prune(data, now)
+            # 配额：每国 2000 + 全局 5000，只删选定国分区最差的，
+            # 冻结分区不动；修剪也只动选定国（宽限口径见 archive_prune）。
+            if _sel_cc:
+                _archive_enforce_quotas(data, _sel_cc, now)
+            archive_prune(data, now, sel_cc=_sel_cc, sel_since=_sel_since)
             save_archive(data)
-            _archive_set_count(len(data))
+            _archive_set_count(len(data), data)
         return n
     except Exception:
         return 0
@@ -440,42 +646,62 @@ def archive_add(node):
 
 
 # ---------------------------------------------------------------- 档案计数器（面板只读内存，不读档案文件）
-def archive_note_step(probed, revived, count, now):
-    """更新档案计数器（重测步结束时调一次）。probed=本轮重测数，
-    revived=本轮复活数，count=档案现存个数，now=时间戳。
-    今日复活按本地日期切分（跨天自动清零）；24 小时复活率用滑动窗口
-    （probed_24h / revived_24h 各记时间戳，超过 2000 条截断防膨胀）。
-    失败不影响主流程。"""
+def archive_note_step(probed, revived, count, now, cc=None, data=None):
+    """更新档案计数器（事务写）。probed=0 不刷节流 last_step。"""
     try:
-        get_state, set_state = gc_common._bind("get_state", "set_state")
-        st = get_state()
-        arc = st.get("archive") or {}
-        today = time.strftime("%Y-%m-%d", time.localtime(now))
-        if arc.get("revived_day") != today:
-            arc["revived_day"] = today
-            arc["revived_today"] = 0
-        arc["revived_today"] = int(arc.get("revived_today") or 0) + int(revived)
-        p24 = [t for t in (arc.get("probed_24h") or []) if now - t < ARCHIVE_24H_SEC]
-        r24 = [t for t in (arc.get("revived_24h") or []) if now - t < ARCHIVE_24H_SEC]
-        p24.extend([now] * int(probed))
-        r24.extend([now] * int(revived))
-        arc["probed_24h"] = p24[-2000:]
-        arc["revived_24h"] = r24[-2000:]
-        arc["count"] = int(count)
-        arc["last_step"] = now
-        arc["updated"] = time.strftime("%H:%M:%S", time.localtime(now))
-        st["archive"] = arc
-        set_state(st)
+        def _mut(st):
+            arc = st.get("archive") or {}
+            if isinstance(data, dict):
+                _by = {}
+                for _e in data.values():
+                    if isinstance(_e, dict):
+                        _c = (_e.get("cc") or "").upper()
+                        _by[_c] = _by.get(_c, 0) + 1
+                arc["by_cc"] = _by
+            if not probed:
+                arc["count"] = int(count)
+                st["archive"] = arc
+                return True
+            today = time.strftime("%Y-%m-%d", time.localtime(now))
+            if arc.get("revived_day") != today:
+                arc["revived_day"] = today
+                arc["revived_today"] = 0
+                arc["probed_today"] = 0
+                arc["today_by_cc"] = {}
+            arc["revived_today"] = int(arc.get("revived_today") or 0) + int(revived)
+            arc["probed_today"] = int(arc.get("probed_today") or 0) + int(probed)
+            _cc = (cc or "").upper()
+            if _cc:
+                _tbc = arc.get("today_by_cc") if isinstance(arc.get("today_by_cc"), dict) else {}
+                _ent = _tbc.get(_cc) if isinstance(_tbc.get(_cc), dict) else {}
+                _ent["probed"] = int(_ent.get("probed") or 0) + int(probed)
+                _ent["revived"] = int(_ent.get("revived") or 0) + int(revived)
+                _tbc[_cc] = _ent
+                arc["today_by_cc"] = _tbc
+            p24 = [t for t in (arc.get("probed_24h") or []) if now - t < ARCHIVE_24H_SEC]
+            r24 = [t for t in (arc.get("revived_24h") or []) if now - t < ARCHIVE_24H_SEC]
+            p24.extend([now] * int(probed))
+            r24.extend([now] * int(revived))
+            arc["probed_24h"] = p24[-2000:]
+            arc["revived_24h"] = r24[-2000:]
+            arc["count"] = int(count)
+            arc["last_step"] = now
+            arc["updated"] = time.strftime("%H:%M:%S", time.localtime(now))
+            st["archive"] = arc
+            return True
+        gc_common.update_state(_mut)
     except Exception:
         pass
 
 
 def archive_panel_stats():
-    """面板要的四个数（只读内存计数器，不读档案文件）。
-    返回 {"count": 档案节点数, "revived_today": 今日复活,
-    "rate": 最近 24 小时复活率（0~1，没测过为 None，面板显示 —）,
-    "source_down": 是否源头中断, "source_since": 中断开始时间 "HH:MM:SS" 或 None}。
-    今日复活跨天未更新时读侧也按 0 算（不写回，等下次重测步纠正）。"""
+    """面板档案数（分区口径）。分区数/可立即重测以档案文件缓存现算
+    （load_archive 有 mtime+size 缓存，面板 3 秒轮询只 stat 不重解析；
+    指标名与数据源一致，不用可能滞后的计数器冒充存量）；
+    今日复活 x/y 读计数器（按国记）。文件读不到时回落计数器存量。
+    返回 count/sel_cc/sel_n/other_n/ready/revived_today/probed_today
+    （选定国今日）/rate/probed_24h_n/revived_24h_n/source_down/
+    source_since。今日跨天未更新时读侧按 0 算。"""
     try:
         get_state, = gc_common._bind("get_state")
         st = get_state()
@@ -486,7 +712,20 @@ def archive_panel_stats():
     arc = st.get("archive") or {}
     now = time.time()
     today = time.strftime("%Y-%m-%d", time.localtime(now))
-    revived_today = int(arc.get("revived_today") or 0) if arc.get("revived_day") == today else 0
+    _same_day = arc.get("revived_day") == today
+    sel_cc = ((st.get("cc") or "").strip().upper())
+    _tbc = arc.get("today_by_cc") if isinstance(arc.get("today_by_cc"), dict) else {}
+    _ent = _tbc.get(sel_cc) if sel_cc and isinstance(_tbc.get(sel_cc), dict) else None
+    if _same_day and _ent is not None:
+        revived_today = int(_ent.get("revived") or 0)
+        probed_today = int(_ent.get("probed") or 0)
+    elif _same_day and not _tbc:
+        # 旧计数器（无按国记录）：今日数就是当时选定国的，照用。
+        revived_today = int(arc.get("revived_today") or 0)
+        probed_today = int(arc.get("probed_today") or 0)
+    else:
+        revived_today = 0
+        probed_today = 0
     p24 = [t for t in (arc.get("probed_24h") or []) if now - t < ARCHIVE_24H_SEC]
     r24 = [t for t in (arc.get("revived_24h") or []) if now - t < ARCHIVE_24H_SEC]
     rate = (len(r24) / len(p24)) if p24 else None
@@ -495,22 +734,66 @@ def archive_panel_stats():
         since_s = time.strftime("%H:%M:%S", time.localtime(since)) if since else None
     except Exception:
         since_s = None
+    # 分区存量与可立即重测：档案文件缓存现算（与 archive_pick 同口径）。
+    try:
+        _pool_ps = load_json(p("nodes.json"), [])
+        _emerg = bool(gc_common.emergency_live(
+            st, _pool_ps if isinstance(_pool_ps, list) else []))
+    except Exception:
+        _em = st.get("emergency") or {}
+        _emerg = bool(_em.get("active")) and (_em.get("cc") or "").upper() == sel_cc
+    _cur_ip = (st.get("current") or {}).get("ip") if isinstance(st.get("current"), dict) else None
+    try:
+        with _ARCHIVE_LOCK:
+            _data = load_archive()
+            sel_n, other_n, total_n = archive_counts(_data, sel_cc)
+            ready = archive_ready_count(_data, sel_cc, now, emergency=_emerg,
+                                        exclude_ip=_cur_ip)
+        if not _data and int(arc.get("count") or 0):
+            # 文件不存在/为空但计数器有存量（测试桩/文件被移走）：
+            # 按计数器 by_cc 兜底，不把存量报成 0。
+            _by = arc.get("by_cc") if isinstance(arc.get("by_cc"), dict) else {}
+            if _by:
+                sel_n = int(_by.get(sel_cc) or 0) if sel_cc else 0
+                total_n = sum(int(v or 0) for v in _by.values())
+                other_n = total_n - sel_n
+            else:
+                total_n = int(arc.get("count") or 0)
+                sel_n = total_n if sel_cc else 0
+                other_n = total_n - sel_n
+            ready = 0
+    except Exception:
+        total_n = int(arc.get("count") or 0)
+        sel_n, other_n, ready = (total_n if sel_cc else 0), (0 if sel_cc else total_n), 0
     return {
-        "count": int(arc.get("count") or 0),
+        "count": int(total_n),
+        "sel_cc": sel_cc,
+        "sel_n": int(sel_n),
+        "other_n": int(other_n),
+        "ready": int(ready),
         "revived_today": revived_today,
+        "probed_today": probed_today,
         "rate": rate,
+        "probed_24h_n": len(p24),
+        "revived_24h_n": len(r24),
         "source_down": bool(st.get("source_down")),
         "source_since": since_s,
     }
 
 
 def archive_summary_text(s=None):
-    """面板“池子验证”行末尾追加的档案摘要（纯文本，与 _api_state / do_GET 同口径）。
-    例：档案 1234 个 · 今日复活 2 · 复活率 25% · 源头正常。
-    复活率没数据时显示 —。s 可传预先算好的 archive_panel_stats() 结果，免得重复算。"""
+    """面板“池子验证”行末尾的档案摘要（分区口径，与 _api_state /
+    do_GET 同一份）：档案 US 61 · 其他国家 113 · 今日复活(US) 2/10
+    · 可立即重测 7 · 源头正常。今日复活 x/y=今日复活/今日重测
+    （选定国）；未选国家时明说暂停收录/复活。"""
     if s is None:
         s = archive_panel_stats()
-    rate = ("%.0f%%" % (s["rate"] * 100)) if s.get("rate") is not None else "—"
     src = "源头中断" if s.get("source_down") else "源头正常"
-    return "档案 %d 个 · 今日复活 %d · 复活率 %s · %s" % (
-        s.get("count") or 0, s.get("revived_today") or 0, rate, src)
+    _cc = (s.get("sel_cc") or "").upper()
+    if not _cc:
+        return "档案 未选国家（暂停收录/复活）· 其他国家 %d · 今日复活 — · 可立即重测 0 · %s" % (
+            s.get("other_n") or s.get("count") or 0, src)
+    return "档案 %s %d · 其他国家 %d · 今日复活(%s) %d/%d · 可立即重测 %d · %s" % (
+        _cc, s.get("sel_n") or 0, s.get("other_n") or 0, _cc,
+        s.get("revived_today") or 0, s.get("probed_today") or 0,
+        s.get("ready") or 0, src)

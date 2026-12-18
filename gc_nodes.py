@@ -5,7 +5,7 @@ import base64, csv, hashlib, io, ipaddress, json, math, os, random, re
 import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gc_common
-from gc_common import API_URLS, POOL_MAX, POOL_TTL, FETCH_CACHE_SEC, DEAD_TTL_SEC, VERIFY_TTL_SEC, load_json, p, save_json
+from gc_common import API_URLS, POOL_MAX, POOL_TTL, FETCH_CACHE_SEC, DEAD_TTL_SEC, VERIFY_TTL_SEC, load_json, p, save_json, file_lock, atomic_multi_write, emergency_live
 try:
     from gc_archive import SOURCE_DOWN_STREAK
 except Exception:
@@ -13,38 +13,41 @@ except Exception:
 
 
 def _note_fetch_outcome(success):
-    """v5.33：记一笔抓取成败（源头中断检测用）。成功 → 连续失败清零、中断解除；
-    全部源失败 → 连续失败 +1，满 3 轮（SOURCE_DOWN_STREAK）即判定源头中断，
-    进“档案维持”模式（面板挂横幅、档案重测每轮 4→12 个）。
-    缓存命中（没真正抓取）不调这里，不算一轮。只写 state，不影响抓取本身；
-    state 不可用时静默跳过。"""
-    try:
-        _get_state, _set_state = gc_common._bind("get_state", "set_state")
-        _st = _get_state()
+    """记抓取成败（源头中断检测 + M11 全失败退避）。
+    成功清零并解除中断；全部源失败 streak+1，满 3 轮判源头中断，
+    且写 fetch_backoff_until（30→60→120→240→300 秒封顶）——此前
+    全失败不更新 nodes.json mtime，enriched 每 30 秒重建就每 30 秒
+    五源重试一轮无退避。事务写（H11），不覆盖并发面板操作。"""
+    _event = [None]
+    def _mut(_st):
         if success:
             if _st.get("source_down"):
-                _st["source_down"] = False
-                _st["source_since"] = None
-                try:
-                    _add_event, = gc_common._bind("add_event")
-                    _add_event("源头恢复：VPN Gate 抓取成功，回到正常模式")
-                except Exception:
-                    pass
+                _event[0] = "源头恢复：VPN Gate 抓取成功，回到正常模式"
+            _st["source_down"] = False
+            _st["source_since"] = None
             _st["fetch_fail_streak"] = 0
+            _st["fetch_backoff_until"] = None
         else:
             _streak = int(_st.get("fetch_fail_streak") or 0) + 1
             _st["fetch_fail_streak"] = _streak
+            _gap = min(300, 30 * (2 ** min(_streak - 1, 4)))
+            _st["fetch_backoff_until"] = time.time() + _gap
+            _st["fetch_backoff_gap"] = _gap
             if _streak >= SOURCE_DOWN_STREAK and not _st.get("source_down"):
                 _st["source_down"] = True
                 _st["source_since"] = time.time()
-                try:
-                    _add_event, = gc_common._bind("add_event")
-                    _add_event("源头中断：VPN Gate 全部抓取源连续 3 轮失败，进入档案维持模式")
-                except Exception:
-                    pass
-        _set_state(_st)
+                _event[0] = "源头中断：VPN Gate 全部抓取源连续 3 轮失败，进入档案维持模式"
+        return True
+    try:
+        gc_common.update_state(_mut)
     except Exception:
         pass
+    if _event[0]:
+        try:
+            _add_event, = gc_common._bind("add_event")
+            _add_event(_event[0])
+        except Exception:
+            pass
 
 
 def _selected_cc():
@@ -73,6 +76,7 @@ ENRICHED_POOL_TTL_SEC = 30  # 富化池缓存有效期（秒）
 
 _enriched_cache = {"key": None, "at": 0.0, "nodes": None}
 _enriched_lock = threading.Lock()
+_enriched_build_lock = threading.Lock()  # H13 重建单飞
 
 
 def _enriched_invalidate():
@@ -93,50 +97,62 @@ def _enriched_key():
 
 
 def enriched_pool(force=False):
-    """返回富化好的全池（enrich(fetch_nodes()) 的结果），30 秒内共用一份。
-    缓存键 = nodes.json 的 (mtime, size)，文件一变或过期就重建；构建期间
-    文件变了就不缓存（下次重建），绝不拿旧数据配新键。force=True 时绕过
-    缓存、强制刷新（并更新缓存）。
-    测试里 gc.enrich/gc.fetch_nodes 被打补丁成 lambda 时，缓存自动绕过
-    （打补丁的函数每次返回的池子都可能不同，缓存会串场景）；生产环境
-    用的就是本模块的原函数，缓存正常生效。"""
+    """富化全池，30 秒共用一份。H13 重建单飞：多线程同时发现缓存
+    过期时只有一个真正重建（fetch+enrich+isp 批量），其余等它建完
+    共用结果，不再并发重建互相覆盖/重复抓取。"""
     try:
         _enrich, _fetch = gc_common._bind("enrich", "fetch_nodes")
     except Exception:
         _enrich, _fetch = enrich, fetch_nodes
     if _enrich is not enrich or _fetch is not fetch_nodes:
         return _enrich(_fetch(force=force))
-    if force:
-        _enriched_invalidate()
-        _nodes = _enrich(_fetch(force=True))
+    if not force:
+        _key = _enriched_key()
         with _enriched_lock:
-            _enriched_cache["key"] = _enriched_key()
-            _enriched_cache["at"] = time.time()
-            _enriched_cache["nodes"] = _nodes
+            if (_enriched_cache["nodes"] is not None
+                    and _enriched_cache["key"] == _key
+                    and time.time() - _enriched_cache["at"] < ENRICHED_POOL_TTL_SEC):
+                return _enriched_cache["nodes"]
+    with _enriched_build_lock:
+        # 等锁期间别人可能已建好（force 除外，force 必须真刷新）。
+        if not force:
+            _key = _enriched_key()
+            with _enriched_lock:
+                if (_enriched_cache["nodes"] is not None
+                        and _enriched_cache["key"] == _key
+                        and time.time() - _enriched_cache["at"] < ENRICHED_POOL_TTL_SEC):
+                    return _enriched_cache["nodes"]
+        _key = _enriched_key()
+        _nodes = _enrich(_fetch(force=force))
+        if force or _enriched_key() == _key:
+            with _enriched_lock:
+                _enriched_cache["key"] = _enriched_key()
+                _enriched_cache["at"] = time.time()
+                _enriched_cache["nodes"] = _nodes
         return _nodes
-    _key = _enriched_key()
-    _now = time.time()
-    with _enriched_lock:
-        if (_enriched_cache["nodes"] is not None
-                and _enriched_cache["key"] == _key
-                and _now - _enriched_cache["at"] < ENRICHED_POOL_TTL_SEC):
-            return _enriched_cache["nodes"]
-    _nodes = _enrich(_fetch())
-    # 构建期间文件没变才缓存；变了就不存，下次重建（绝不拿旧数据配新键）。
-    if _enriched_key() == _key:
-        with _enriched_lock:
-            _enriched_cache["key"] = _key
-            _enriched_cache["at"] = time.time()
-            _enriched_cache["nodes"] = _nodes
-    return _nodes
 
 # ---------------------------------------------------------------- node list
 def _fetch_one(url):
     """抓一个源的 CSV 并解析成节点行；失败抛异常，由调用方容忍。"""
     req = urllib.request.Request(url, headers={"User-Agent": "gatecore/1.0"})
-    # v5.37：响应封顶——镜像被攻破/返回超大内容时不把 1GB 的 E2 撑爆。
-    _raw_b = urllib.request.urlopen(req, timeout=20).read(32 * 1024 * 1024 + 1)
-    if len(_raw_b) > 32 * 1024 * 1024: raise RuntimeError("API 返回过大")
+    # M12/H12：响应封顶 16MB（5 源并行最坏 80MB，此前 32MB×5=160MB
+    # 对 1GB E2 太奢侈；官方 CSV 实际数 MB）+ 总 deadline 20 秒
+    # （分块读查时，慢滴响应拖不住抓取线程）。
+    _deadline = time.time() + 20
+    _chunks = []
+    _total = 0
+    with urllib.request.urlopen(req, timeout=20) as _resp:
+        while True:
+            if time.time() > _deadline:
+                raise RuntimeError("API 抓取超时")
+            _chunk = _resp.read(262144)
+            if not _chunk:
+                break
+            _total += len(_chunk)
+            if _total > 16 * 1024 * 1024:
+                raise RuntimeError("API 返回过大")
+            _chunks.append(_chunk)
+    _raw_b = b"".join(_chunks)
     raw = _raw_b.decode("utf-8", "replace")
     lines = [l for l in raw.splitlines() if l and not l.startswith("*")]
     if len(lines) < 2: raise RuntimeError("API 返回异常")
@@ -154,63 +170,79 @@ def _fetch_one(url):
                 "country": r["CountryLong"], "sessions": int(r["NumVpnSessions"]),
                 "uptime": int(r["Uptime"]), "cfg": cfg_b64,
             })
+            # M13：解析 endpoint（port/proto），同 IP 多端口时认端口。
+            try:
+                _txt = base64.b64decode(cfg_b64).decode("utf-8", "replace")
+                _host, _port, _proto, _tls = parse_remote(_txt)
+                rows[-1].update({"port": _port, "proto": _proto,
+                                 "remote_host": _host, "tls": _tls})
+            except Exception:
+                pass
         except Exception: continue
     return rows
 
 
 def get_dead():
-    """淘汰名单 dead.json：{ip: {t: 淘汰时间戳, reason}}。验证失败淘汰的节点
-    48 小时内不重新进池（DEAD_TTL_SEC），过期自动失效。"""
-    d = load_json(p("dead.json"), {})
-    if not isinstance(d, dict): return {}
-    now = time.time()
-    kept = {}
-    for ip, v in d.items():
-        try: t = float((v or {}).get("t", 0) or 0)
-        except Exception: t = 0
-        # v5.54：淘汰条目可带自己的 ttl（选定国 6 小时），旧条目回落 48 小时。
-        try: _ttl = float((v or {}).get("ttl") or DEAD_TTL_SEC)
-        except Exception: _ttl = DEAD_TTL_SEC
-        if now - t <= _ttl: kept[ip] = v
-    if len(kept) != len(d):
-        try: save_json(p("dead.json"), kept)
-        except Exception: pass
-    return kept
+    """淘汰名单 dead.json：{ip: {t, reason, cc, ttl}}。过期自动失效。
+    H13：修剪写回走文件锁串行，不与 evict/pool_add 并发覆盖。"""
+    with file_lock(p("dead.json")):
+        d = load_json(p("dead.json"), {})
+        if not isinstance(d, dict):
+            return {}
+        now = time.time()
+        kept = {}
+        for ip, v in d.items():
+            try:
+                t = float((v or {}).get("t", 0) or 0)
+            except Exception:
+                t = 0
+            try:
+                _ttl = float((v or {}).get("ttl") or DEAD_TTL_SEC)
+            except Exception:
+                _ttl = DEAD_TTL_SEC
+            if now - t <= _ttl:
+                kept[ip] = v
+        if len(kept) != len(d):
+            try:
+                save_json(p("dead.json"), kept)
+            except Exception:
+                pass
+        return kept
 
 
 def evict_node(ip, reason="verify_failed", dead_ttl=None):
-    """把节点从累积池 nodes.json 移除，并记入淘汰名单（48 小时内抓取不再加回）。
-    调用方保证不传当前节点；收藏只在池里消失，队列里显示“已下线（池中无）”。
-    返回 True 表示该节点当时在池中。
-    v5.33：被淘汰的节点如果曾经验证通过活过，进档案（不是直接删）——
-    VPN Gate 源头断了时还能靠档案重测复活；一次都没通的进不了档案。
-    最佳努力：档案写失败不影响淘汰本身。"""
-    pool = load_json(p("nodes.json"), [])
-    if not isinstance(pool, list): pool = []
+    """把节点从池移除并记入淘汰名单。H13/M14：nodes+dead 两文件
+    在文件锁内读-改-写 + atomic_multi_write 事务（崩溃可补完），
+    不再与 fetch/pool_add 并发互相覆盖。曾经活过的进档案。"""
     removed_node = None
-    new_pool = []
-    for n in pool:
-        if n.get("ip") == ip:
-            if removed_node is None:
-                removed_node = n
-            continue
-        new_pool.append(n)
-    removed = removed_node is not None
-    if removed:
-        save_json(p("nodes.json"), new_pool)
-        _enriched_invalidate()  # v5.32：池子文件重写了，富化池缓存作废，下次重建
-    dead = get_dead()
-    dead[ip] = {"t": time.time(), "reason": reason,
-                "cc": ((removed_node or {}).get("cc") or "").upper(),
-                "ttl": float(dead_ttl) if dead_ttl else DEAD_TTL_SEC}
-    save_json(p("dead.json"), dead)
+    with file_lock(p("nodes.json")):
+        with file_lock(p("dead.json")):
+            pool = load_json(p("nodes.json"), [])
+            if not isinstance(pool, list):
+                pool = []
+            new_pool = []
+            for n in pool:
+                if isinstance(n, dict) and n.get("ip") == ip:
+                    if removed_node is None:
+                        removed_node = n
+                    continue
+                new_pool.append(n)
+            dead = get_dead()
+            dead[ip] = {"t": time.time(), "reason": reason,
+                        "cc": ((removed_node or {}).get("cc") or "").upper(),
+                        "ttl": float(dead_ttl) if dead_ttl else DEAD_TTL_SEC}
+            _writes = {p("dead.json"): dead}
+            if removed_node is not None:
+                _writes[p("nodes.json")] = new_pool
+            atomic_multi_write(_writes)
     if removed_node is not None:
+        _enriched_invalidate()
         try:
             _archive_add, = gc_common._bind("archive_add")
             _archive_add(removed_node)
         except Exception:
             pass
-    return removed
+    return removed_node is not None
 
 
 # v5.34 热修复：缺失数值字段的中性默认值。档案复活回池的节点（v5.33
@@ -241,220 +273,381 @@ def _normalize_node(n):
 
 
 def pool_add(node):
-    """v5.33：把一个节点加回池子（档案复活用）。按 IP 去重（已在池里就刷新
-    last_seen/配置/复活标记，不重复存）。回池后重新算 48 小时（last_seen=现在）。
-    池子可能因此短暂超过 POOL_MAX（最多多 4 个），下次 fetch_nodes 截断时
-    按新鲜度挤掉最久未见的、复活节点（last_seen 最新）不会被挤掉。
-    失败返回 False，不抛异常。
-    v5.34 热修复：进池前补齐数值字段（见 _normalize_node）——之前缺 score 的
-    复活节点直接存进 nodes.json，后面 rank() 一碰就 KeyError 'score'。"""
+    """档案复活回池。H13/M14：nodes+dead 文件锁内读-改-写 +
+    多文件事务；复活即清 dead 记录（否则下次 fetch 踢出池）。"""
     if not isinstance(node, dict) or not node.get("ip"):
         return False
     try:
-        # v5.36：复活即已验证活着，dead 名单里同 IP 记录作废——否则下一次
-        # fetch_nodes 会按 dead 把刚复活的节点踢出池（复活成功 ≤5 分钟被丢）。
-        try:
-            _dead = load_json(p("dead.json"), {})
-            if isinstance(_dead, dict) and node["ip"] in _dead:
-                del _dead[node["ip"]]
-                save_json(p("dead.json"), _dead)
-        except Exception:
-            pass
         cache = p("nodes.json")
-        pool = load_json(cache, [])
-        if not isinstance(pool, list):
-            pool = []
-        ip = node["ip"]
-        now = time.time()
-        for n in pool:
-            if n.get("ip") == ip:
-                n["last_seen"] = now
-                n["cfg"] = node.get("cfg") or node.get("config") or n.get("cfg")
-                n["country"] = node.get("country") or n.get("country")
-                n["isp"] = node.get("isp") or n.get("isp")
-                n["revived"] = True
-                n["revived_at"] = now
-                _normalize_node(n)  # v5.34 热修复：池里已有的旧条目也可能缺字段
-                save_json(cache, pool)
-                _enriched_invalidate()
-                return True
-        ent = _normalize_node(dict(node))
-        ent["first_seen"] = node.get("first_seen") or now
-        ent["last_seen"] = now
-        ent["revived"] = True
-        ent["revived_at"] = now
-        pool.append(ent)
-        save_json(cache, pool)
+        with file_lock(cache):
+            with file_lock(p("dead.json")):
+                _dead = load_json(p("dead.json"), {})
+                _dead_changed = False
+                if isinstance(_dead, dict) and node["ip"] in _dead:
+                    del _dead[node["ip"]]
+                    _dead_changed = True
+                pool = load_json(cache, [])
+                if not isinstance(pool, list):
+                    pool = []
+                ip = node["ip"]
+                now = time.time()
+                found = None
+                for n in pool:
+                    if isinstance(n, dict) and n.get("ip") == ip:
+                        found = n
+                        break
+                if found is not None:
+                    found["last_seen"] = now
+                    found["cfg"] = node.get("cfg") or node.get("config") or found.get("cfg")
+                    if node.get("port"):
+                        found["port"] = node.get("port")
+                    found["country"] = node.get("country") or found.get("country")
+                    found["isp"] = node.get("isp") or found.get("isp")
+                    found["revived"] = True
+                    found["revived_at"] = now
+                    _normalize_node(found)
+                else:
+                    ent = _normalize_node(dict(node))
+                    ent["first_seen"] = node.get("first_seen") or now
+                    ent["last_seen"] = now
+                    ent["revived"] = True
+                    ent["revived_at"] = now
+                    pool.append(ent)
+                _writes = {cache: pool}
+                if _dead_changed:
+                    _writes[p("dead.json")] = _dead
+                atomic_multi_write(_writes)
         _enriched_invalidate()
         return True
     except Exception:
         return False
 
 
+def _migrate_identity_in_state(st, old_ip, new_ip):
+    """M13 节点换 IP 身份迁移（只改传入 st）：likes/favorites/
+    verify_status/fav_status/conn_stats/manual_pick/excluded/
+    fixed_fallback 全部跟到新 IP（此前只迁旧 favorites，点赞/徽标/
+    连接时长统计全丢）。两边都有记录时：验证取较新一条，连接统计
+    合并（次数/累计相加、最长取大、上次取较新结束）。"""
+    if not isinstance(st, dict) or not old_ip or not new_ip or old_ip == new_ip:
+        return False
+    changed = False
+    for key in ("likes", "favorites"):
+        lst = st.get(key)
+        if isinstance(lst, list) and old_ip in lst:
+            out = []
+            for x in lst:
+                y = new_ip if x == old_ip else x
+                if y not in out:
+                    out.append(y)
+            st[key] = out
+            changed = True
+    for key in ("verify_status", "fav_status"):
+        store = st.get(key)
+        if isinstance(store, dict) and old_ip in store:
+            old_rec = store.pop(old_ip)
+            cur_rec = store.get(new_ip)
+            if not isinstance(cur_rec, dict) or float(old_rec.get("vt", 0) or 0) > float(cur_rec.get("vt", 0) or 0):
+                store[new_ip] = old_rec
+            changed = True
+    stats = st.get("conn_stats")
+    if isinstance(stats, dict) and old_ip in stats:
+        old_ent = stats.pop(old_ip) or {}
+        cur_ent = stats.get(new_ip)
+        if isinstance(cur_ent, dict):
+            merged = dict(cur_ent)
+            merged["n"] = int(cur_ent.get("n") or 0) + int(old_ent.get("n") or 0)
+            merged["total_sec"] = int(cur_ent.get("total_sec") or 0) + int(old_ent.get("total_sec") or 0)
+            merged["max_sec"] = max(int(cur_ent.get("max_sec") or 0),
+                                    int(old_ent.get("max_sec") or 0))
+            if float(old_ent.get("last_end_ts") or 0) > float(cur_ent.get("last_end_ts") or 0):
+                merged["last_sec"] = old_ent.get("last_sec")
+                merged["last_end_ts"] = old_ent.get("last_end_ts")
+                merged["last_reason"] = old_ent.get("last_reason")
+                merged["last_reason_text"] = old_ent.get("last_reason_text")
+            stats[new_ip] = merged
+        else:
+            stats[new_ip] = old_ent
+        changed = True
+    pick = st.get("manual_pick")
+    if isinstance(pick, dict) and pick.get("ip") == old_ip:
+        pick["ip"] = new_ip
+        changed = True
+    if st.get("manual_switch_ip") == old_ip:
+        st["manual_switch_ip"] = new_ip
+        changed = True
+    excl = st.get("excluded")
+    if isinstance(excl, dict) and old_ip in excl:
+        excl[new_ip] = max(float(excl.get(new_ip) or 0), float(excl.pop(old_ip) or 0))
+        changed = True
+    fb = st.get("fixed_fallback")
+    if isinstance(fb, dict) and fb.get("fixed_ip") == old_ip:
+        fb["fixed_ip"] = new_ip
+        changed = True
+    if st.get("fixed_ip") == old_ip:
+        st["fixed_ip"] = new_ip
+        changed = True
+    return changed
+
+
+_FETCH_SINGLEFLIGHT = {"lock": threading.Lock(), "event": None, "result": None, "error": None}
+
+
 def fetch_nodes(force=False):
-    """多源抓取 + 累积池。官方每次只返回全部志愿者的一小部分子集，各源、各时刻的
-    快照差异很大，所以抓取结果按 IP 并入持久池（nodes.json）：见过的节点保留
-    first_seen/last_seen，只淘汰 48 小时未再出现的。返回整个池（新鲜的在前）。
-    全部源失败时沿用旧池；无池可用才抛异常。
-    v5.8：验证失败淘汰的节点记在 dead.json，48 小时内不重新进池。"""
+    """H13 抓取单飞：并发调用只有一个真抓（5 源并行），其余等它
+    完成共用结果，不再多线程各抓一遍、后写覆盖先写。"""
+    sf = _FETCH_SINGLEFLIGHT
+    with sf["lock"]:
+        if sf["event"] is not None:
+            event = sf["event"]
+            owner = False
+        else:
+            event = threading.Event()
+            sf["event"] = event
+            sf["result"] = None
+            sf["error"] = None
+            owner = True
+    if not owner:
+        event.wait(timeout=60)
+        with sf["lock"]:
+            if sf["error"] is not None:
+                raise sf["error"]
+            if sf["result"] is not None:
+                return list(sf["result"])
+        # 等超时/结果已被下一轮清掉：回落读池，不重复抓。
+        pool = load_json(p("nodes.json"), [])
+        return pool if isinstance(pool, list) else []
+    try:
+        result = _fetch_nodes_impl(force=force)
+        with sf["lock"]:
+            sf["result"] = result
+        return result
+    except Exception as ex:
+        with sf["lock"]:
+            sf["error"] = ex
+        raise
+    finally:
+        with sf["lock"]:
+            sf["event"] = None
+        event.set()
+
+
+def _source_rank(url):
+    """源优先级：官方 0，第三方镜像 1，本地镜像文件 2。"""
+    if "vpngate.net" in url:
+        return 0
+    if url.startswith("file://"):
+        return 2
+    return 1
+
+
+def _fetch_nodes_impl(force=False):
+    """多源抓取 + 累积池。H13 官方源优先：镜像只补缺——镜像行不
+    覆盖已有节点字段、不刷新 last_seen（旧镜像不能给死节点续命、
+    不能覆盖官方新数据）；同 IP 多端口保留最优 endpoint（M13：
+    官方优先，其次 score/speed 高、ping 低）。合并在文件锁内
+    重读最新池再写，不覆盖抓取期间 pool_add/evict 的结果。"""
     cache = p("nodes.json")
     pool = load_json(cache, [])
-    if not isinstance(pool, list): pool = []
-    # v5.54：补货期间抓取缓存 300→120 秒（5 源并行轻量 HTTP，E2 负担小；
-    # 官方快照每次只给子集，抓勤一点更早攒到选定国新节点）。
+    if not isinstance(pool, list):
+        pool = []
     _fetch_gap = FETCH_CACHE_SEC
     try:
         _gs, = gc_common._bind("get_state")
-        if (((_gs() or {}).get("emergency") or {}).get("active")):
+        _st0 = _gs() or {}
+        # H2：补货现算（与面板同一函数），不认冻结的 state 标记。
+        if emergency_live(_st0, pool):
             _fetch_gap = 120
+        # M11：全失败退避中（force 面板手动刷新可绕过）。
+        if not force and pool and time.time() < float(_st0.get("fetch_backoff_until") or 0):
+            return pool
     except Exception:
         pass
     if not force and pool and os.path.exists(cache) and time.time() - os.path.getmtime(cache) < _fetch_gap:
         return pool
-    _old_ips = {n.get("ip") for n in pool if n.get("ip")}
+    _old_ips = {n.get("ip") for n in pool if isinstance(n, dict) and n.get("ip")}
     now = int(time.time())
     results = {}
+
     def grab(url):
-        try: results[url] = _fetch_one(url)
-        except Exception as ex: results[url] = ex
-    threads = [threading.Thread(target=grab, args=(u,)) for u in API_URLS]
-    for t in threads: t.start()
-    for t in threads: t.join()
-    fresh = []
+        try:
+            results[url] = _fetch_one(url)
+        except Exception as ex:
+            results[url] = ex
+
+    threads = [threading.Thread(target=grab, args=(u,), daemon=True) for u in API_URLS]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    fresh = []  # (rank, row)
     _official_ok = False
     for u in API_URLS:
         r = results.get(u)
         if isinstance(r, list):
-            fresh.extend(r)
-            # v5.36：只有官方源成功才算源头活着——本地/第三方镜像是旧数据，
-            # 镜像成功不能掩盖 VPN Gate 源头中断（档案维持模式该进就进）。
+            for row in r:
+                if isinstance(row, dict):
+                    row = dict(row)
+                    row["_src_rank"] = _source_rank(u)
+                    fresh.append(row)
             if "vpngate.net" in u and r:
                 _official_ok = True
-        else: print("[fetch] 源失败 %s: %s" % (u, r), flush=True)
+        else:
+            print("[fetch] 源失败 %s: %s" % (u, r), flush=True)
     if not fresh:
-        _note_fetch_outcome(False)  # v5.33：全部源失败，记一笔（连续 3 轮即源头中断）
+        _note_fetch_outcome(False)
         if pool:
             print("[fetch] 全部源失败，沿用累积池（%d 个）" % len(pool), flush=True)
             return pool
         raise RuntimeError("API 返回异常（全部源失败）")
-    _note_fetch_outcome(_official_ok)  # v5.36：官方源成功才清零/解除中断
-    dead = get_dead()
-    by_ip = {}
-    by_host = {}  # v5.10：主机名 → 池内节点（同一志愿者的稳定身份）
-    for n in pool:
-        if not isinstance(n, dict) or not n.get("ip"): continue  # v5.36：毒节点剔除自愈
-        if n.get("ip") in dead and not n.get("revived"): continue  # v5.8 dead 不回池；v5.36 复活节点豁免
-        n.setdefault("first_seen", now); n.setdefault("last_seen", now)
-        by_ip[n["ip"]] = n
-        _hn = (n.get("hostname") or "").strip()
-        if _hn and _hn not in by_host:
-            by_host[_hn] = n
-    ip_changes = []  # (old_ip, new_ip, hostname)：本轮同一主机名换了 IP
+    _note_fetch_outcome(_official_ok)
+    # 同 IP 多行（多端口/多源）先选最优 endpoint 一行。
+    def _row_key(row):
+        return (row.get("_src_rank", 1), -float(row.get("score") or 0),
+                -float(row.get("speed") or 0), float(row.get("ping") or 9999))
+    best_by_ip = {}
     for row in fresh:
-        if not isinstance(row, dict) or not row.get("ip"): continue  # v5.36：坏行剔除
-        ip = row["ip"]
-        if ip in dead and ip not in by_ip: continue  # v5.8 dead 不回池；已在池（复活）保留
-        if ip in by_ip:
-            keep = by_ip[ip]; fs = keep.get("first_seen", now)
-            keep.update(row); keep["first_seen"] = fs; keep["last_seen"] = now
-        else:
-            _hn = (row.get("hostname") or "").strip()
-            _old = by_host.get(_hn) if _hn else None
-            if _old is not None and _old.get("ip") != ip:
-                # v5.10：同一主机名出现新 IP——志愿者换地址，不是死了+新节点。
-                # 原地更新 IP（保留 first_seen/历史/收藏），记一次 ip_changed。
-                _old_ip = _old.get("ip")
-                _fs = _old.get("first_seen", now)
-                _old.update(row); _old["first_seen"] = _fs; _old["last_seen"] = now
-                del by_ip[_old_ip]
-                by_ip[ip] = _old
-                by_host[_hn] = _old
-                ip_changes.append((_old_ip, ip, _hn))
+        if not row.get("ip"):
+            continue
+        cur = best_by_ip.get(row["ip"])
+        if cur is None or _row_key(row) < _row_key(cur):
+            best_by_ip[row["ip"]] = row
+    fresh = sorted(best_by_ip.values(), key=lambda r: r.get("_src_rank", 1))
+    ip_changes = []
+    merged = []
+    removed_nodes = []
+    with file_lock(cache):
+        # 锁内重读最新池：抓取的几十秒里 pool_add/evict 可能已改池。
+        pool = load_json(cache, [])
+        if not isinstance(pool, list):
+            pool = []
+        dead = get_dead()
+        by_ip = {}
+        by_host = {}
+        for n in pool:
+            if not isinstance(n, dict) or not n.get("ip"):
+                continue
+            if n.get("ip") in dead and not n.get("revived"):
+                continue
+            n.setdefault("first_seen", now)
+            n.setdefault("last_seen", now)
+            prev = by_ip.get(n["ip"])
+            if prev is None or float(n.get("score") or 0) > float(prev.get("score") or 0):
+                by_ip[n["ip"]] = n  # M13 池内同 IP 多条只留最优
+            _hn = (n.get("hostname") or "").strip()
+            if _hn and _hn not in by_host:
+                by_host[_hn] = by_ip[n["ip"]]
+        for row in fresh:
+            ip = row["ip"]
+            rank_src = row.pop("_src_rank", 1)
+            if ip in dead and ip not in by_ip:
+                continue
+            if ip in by_ip:
+                if rank_src > 0:
+                    continue  # 镜像只补缺：不覆盖、不刷新 last_seen
+                keep = by_ip[ip]
+                fs = keep.get("first_seen", now)
+                revived = keep.get("revived")
+                keep.update(row)
+                keep["first_seen"] = fs
+                keep["last_seen"] = now
+                if revived:
+                    keep["revived"] = revived
             else:
-                row["first_seen"] = now; row["last_seen"] = now
-                by_ip[ip] = row
-                if _hn and _hn not in by_host:
-                    by_host[_hn] = row
-    _cc0 = _selected_cc()
-    # v5.54：选定国节点保留期 48→96 小时（供给薄，别到期就扔；池满截断
-    # 本就选定国优先，见下）。他国仍 48 小时。
-    merged = [n for n in by_ip.values()
-              if now - n.get("last_seen", now) <= (POOL_TTL * 2 if _cc0 and (n.get("cc") or "").upper() == _cc0 else POOL_TTL)]
-    # v5.17：选定国优先收录——截断时该国节点排前面，池满时先挤掉他国最久未见的，
-    # 选定国节点永不因上限被挤掉；其余仍按新鲜度排。cc 为空（全局模式）时与原来一致。
-    _cc = _selected_cc()
-    merged.sort(key=lambda n: (0 if _cc and (n.get("cc") or "").upper() == _cc else 1,
-                               -n.get("last_seen", now)))
-    merged = merged[:POOL_MAX]
-    # v5.33：到期（48 小时未再出现）或被上限截断、移出池子的节点，如果曾经
-    # 验证通过活过，进档案（不直接删）；一次都没通的进不了档案。
-    # 批量一次读盘一次写盘；最佳努力，失败不影响抓取。
-    _removed_nodes = [n for n in by_ip.values()
-                      if n.get("ip") not in {m.get("ip") for m in merged}]
-    save_json(cache, merged)
-    if _removed_nodes:
+                _hn = (row.get("hostname") or "").strip()
+                _old = by_host.get(_hn) if _hn else None
+                if _old is not None and _old.get("ip") != ip and rank_src == 0:
+                    _old_ip = _old.get("ip")
+                    _fs = _old.get("first_seen", now)
+                    _old.update(row)
+                    _old["first_seen"] = _fs
+                    _old["last_seen"] = now
+                    by_ip.pop(_old_ip, None)
+                    by_ip[ip] = _old
+                    by_host[_hn] = _old
+                    ip_changes.append((_old_ip, ip, _hn))
+                elif _old is not None and _old.get("ip") != ip:
+                    continue  # 镜像的换 IP 不认（旧快照），等官方确认
+                else:
+                    row["first_seen"] = now
+                    row["last_seen"] = now
+                    by_ip[ip] = row
+                    if _hn and _hn not in by_host:
+                        by_host[_hn] = row
+        _cc0 = _selected_cc()
+        merged = [n for n in by_ip.values()
+                  if now - n.get("last_seen", now) <= (POOL_TTL * 2 if _cc0 and (n.get("cc") or "").upper() == _cc0 else POOL_TTL)]
+        merged.sort(key=lambda n: (0 if _cc0 and (n.get("cc") or "").upper() == _cc0 else 1,
+                                   -n.get("last_seen", now)))
+        merged = merged[:POOL_MAX]
+        _merged_ips = {m.get("ip") for m in merged}
+        removed_nodes = [n for n in by_ip.values() if n.get("ip") not in _merged_ips]
+        save_json(cache, merged)
+    if removed_nodes:
         try:
             _archive_add_many, = gc_common._bind("archive_add_many")
-            _archive_add_many(_removed_nodes)
+            _archive_add_many(removed_nodes)
         except Exception:
             pass
-    _enriched_invalidate()  # v5.32：池子文件重写了，富化池缓存作废，下次重建
-    # v5.17：记一笔抓取动态（面板“池子验证”行显示）：本轮新增 / 移出数。缓存命中
-    # （没抓取）时不记，面板显示的就是上次真实抓取的时间——数字动没动一眼可见。
+    _enriched_invalidate()
+    # 抓取动态 + 身份迁移 + IP 变更防抖，同一事务写（H11/M13）。
+    _msgs = []
     try:
         _new_ips = {n.get("ip") for n in merged if n.get("ip")}
-        _get_state, _set_state = gc_common._bind("get_state", "set_state")
-        _st = _get_state()
-        _st["last_harvest"] = {"t": time.strftime("%H:%M:%S"),
-                               "added": len(_new_ips - _old_ips),
-                               "removed": len(_old_ips - _new_ips),
-                               "total": len(merged)}
-        _set_state(_st)
+
+        def _mut(_st):
+            _st["last_harvest"] = {"t": time.strftime("%H:%M:%S"),
+                                   "added": len(_new_ips - _old_ips),
+                                   "removed": len(_old_ips - _new_ips),
+                                   "total": len(merged)}
+            for _old_ip, _new_ip, _hn in ip_changes:
+                _migrate_identity_in_state(_st, _old_ip, _new_ip)
+            if ip_changes:
+                _notify = _st.get("ip_change_notify")
+                if not isinstance(_notify, dict):
+                    _notify = {}
+                _now_ts = time.time()
+                _notify = {k: v for k, v in _notify.items()
+                           if isinstance(v, dict) and _now_ts - float(v.get("t", 0) or 0) <= 86400}
+                for _old_ip, _new_ip, _hn in ip_changes:
+                    _ent = _notify.get(_hn) or {}
+                    if _now_ts - float(_ent.get("t", 0) or 0) < 600:
+                        _ent["suppressed"] = int(_ent.get("suppressed", 0) or 0) + 1
+                        _notify[_hn] = _ent
+                        continue
+                    _sup = int(_ent.get("suppressed", 0) or 0)
+                    _msg = "[IP变更] %s 换 IP：%s → %s" % (_hn, _old_ip, _new_ip)
+                    if _sup:
+                        _msg += "（期间抖动 %d 次已合并）" % _sup
+                    _msgs.append(_msg)
+                    _notify[_hn] = {"t": _now_ts, "suppressed": 0}
+                if len(_notify) > 200:
+                    _notify = dict(sorted(_notify.items(),
+                                          key=lambda kv: float(kv[1].get("t", 0) or 0))[-200:])
+                _st["ip_change_notify"] = _notify
+            return True
+
+        gc_common.update_state(_mut)
+        # probe.json 身份跟随（轮探稳定分不丢）。
+        if ip_changes:
+            with file_lock(p("probe.json")):
+                _pr = load_json(p("probe.json"), {})
+                if isinstance(_pr, dict):
+                    _changed = False
+                    for _old_ip, _new_ip, _hn in ip_changes:
+                        if _old_ip in _pr and _new_ip not in _pr:
+                            _pr[_new_ip] = _pr.pop(_old_ip)
+                            _changed = True
+                    if _changed:
+                        save_json(p("probe.json"), _pr)
+        for _msg in _msgs:
+            try:
+                _add_event, = gc_common._bind("add_event")
+                _add_event(_msg)
+            except Exception:
+                pass
     except Exception:
         pass
-    # v5.10：IP 变更后，收藏跟过去新 IP（否则收藏指向的旧 IP 不在池中，队列显示“已下线”），
-    # 并记一条事件。state 不可用时（如独立脚本）只更新池子，不写收藏/事件。
-    if ip_changes:
-        try:
-            _get_state, _set_state, _add_event = gc_common._bind("get_state", "set_state", "add_event")
-            _st = _get_state()
-            _favs = list(_st.get("favorites", []) or [])
-            _changed_favs = False
-            for _old_ip, _new_ip, _hn in ip_changes:
-                if _old_ip in _favs:
-                    _favs = [_new_ip if x == _old_ip else x for x in _favs]
-                    _changed_favs = True
-            # v5.37：IP 变更事件防抖——志愿者域名在两个 IP 间抖动时每轮抓取
-            # 都记一条，4 秒刷 6 条灌满事件日志（2026-12-12 实测）。同一主机名
-            # 10 分钟内只记第一条，其余计数合并到下一条；收藏跟随不受影响。
-            _notify = _st.get("ip_change_notify")
-            if not isinstance(_notify, dict): _notify = {}
-            _now_ts = time.time()
-            _notify = {k: v for k, v in _notify.items()
-                       if isinstance(v, dict) and _now_ts - float(v.get("t", 0) or 0) <= 86400}
-            _msgs = []
-            for _old_ip, _new_ip, _hn in ip_changes:
-                _ent = _notify.get(_hn) or {}
-                if _now_ts - float(_ent.get("t", 0) or 0) < 600:
-                    _ent["suppressed"] = int(_ent.get("suppressed", 0) or 0) + 1
-                    _notify[_hn] = _ent
-                    continue
-                _sup = int(_ent.get("suppressed", 0) or 0)
-                _msg = "[IP变更] %s 换 IP：%s → %s" % (_hn, _old_ip, _new_ip)
-                if _sup: _msg += "（期间抖动 %d 次已合并）" % _sup
-                _msgs.append(_msg)
-                _notify[_hn] = {"t": _now_ts, "suppressed": 0}
-            if len(_notify) > 200:
-                _notify = dict(sorted(_notify.items(),
-                                      key=lambda kv: float(kv[1].get("t", 0) or 0))[-200:])
-            _st["ip_change_notify"] = _notify
-            if _changed_favs:
-                _st["favorites"] = _favs
-            _set_state(_st)
-            for _msg in _msgs:
-                _add_event(_msg)
-        except Exception:
-            pass
     return merged
 
 
@@ -500,30 +693,43 @@ def hist_get(hist, n):
 
 
 def enrich(nodes):
-    """解码配置，补上 port/proto/tls 字段（缓存解码结果）"""
-    # v5.36：毒节点过滤——非 dict / 缺 ip 的条目直接剔除，池子自愈不崩。
+    """解码配置补 port/proto/tls。M13 endpoints 缓存键 = ip|cfg哈希：
+    同 IP 换端口/换配置时旧缓存不再冒充（此前只认 IP，端口变更
+    后仍用旧端口试连）。缓存文件读-改-写走文件锁串行。"""
     nodes = [n for n in (nodes or []) if isinstance(n, dict) and n.get("ip")]
-    cache = load_json(p("endpoints.json"), {})
-    if not isinstance(cache, dict): cache = {}
-    # v5.37：毒缓存守卫 + 修剪——非 dict 条目剔除；只留当前池内 IP，
-    # endpoints.json 不再只增不减。
-    _pool_ips = {n["ip"] for n in nodes}
-    _kept = {k: v for k, v in cache.items() if k in _pool_ips and isinstance(v, dict)}
-    dirty = len(_kept) != len(cache)
-    cache = _kept
-    for n in nodes:
-        _normalize_node(n)  # v5.34 热修复：汇合点——缺字段的旧节点到这就被补齐
-        k = n["ip"]
-        if k in cache:
-            n.update(cache[k]); continue
-        try:
-            text = base64.b64decode(n["cfg"]).decode("utf-8", "replace")
-            host, port, proto, tls = parse_remote(text)
-            info = {"port": port, "proto": proto, "tls": tls, "remote_host": host}
-        except Exception:
-            info = {"port": None, "proto": "udp", "tls": False, "remote_host": None}
-        cache[k] = info; n.update(info); dirty = True
-    if dirty: save_json(p("endpoints.json"), cache)
+    with file_lock(p("endpoints.json")):
+        cache = load_json(p("endpoints.json"), {})
+        if not isinstance(cache, dict):
+            cache = {}
+        _pool_ips = {n["ip"] for n in nodes}
+        _kept = {k: v for k, v in cache.items()
+                 if isinstance(v, dict) and k.split("|")[0] in _pool_ips and "|" in k}
+        dirty = len(_kept) != len(cache)
+        cache = _kept
+        for n in nodes:
+            _normalize_node(n)
+            _cfg = n.get("cfg") or ""
+            _hash = hashlib.sha256(_cfg.encode()).hexdigest()[:16] if _cfg else "nocfg"
+            k = "%s|%s" % (n["ip"], _hash)
+            if k in cache:
+                n.update(cache[k])
+                continue
+            if n.get("port") and _cfg:
+                # fetch 已解析 endpoint 且 cfg 未变：直接用并记缓存。
+                info = {"port": n.get("port"), "proto": n.get("proto") or "udp",
+                        "tls": bool(n.get("tls")), "remote_host": n.get("remote_host")}
+            else:
+                try:
+                    text = base64.b64decode(_cfg).decode("utf-8", "replace")
+                    host, port, proto, tls = parse_remote(text)
+                    info = {"port": port, "proto": proto, "tls": tls, "remote_host": host}
+                except Exception:
+                    info = {"port": None, "proto": "udp", "tls": False, "remote_host": None}
+            cache[k] = info
+            n.update(info)
+            dirty = True
+        if dirty:
+            save_json(p("endpoints.json"), cache)
     return classify_nodes(nodes)
 
 
@@ -542,7 +748,13 @@ PREFER_RES = os.environ.get("GATECORE_PREFER_RES", "1") != "0"
 
 
 def _isp_lookup(ips):
-    """ip-api 批量查归属（isp/org/as），结果缓存 24h 到 isp.json"""
+    """ip-api 批量查归属（isp/org/as），缓存 24h。H13 文件锁串行
+    （enrich 并发不再互相覆盖 isp.json）；H12 每批总 deadline。"""
+    with file_lock(p("isp.json")):
+        return _isp_lookup_locked(ips)
+
+
+def _isp_lookup_locked(ips):
     cache = load_json(p("isp.json"), {})
     if not isinstance(cache, dict): cache = {}
     now = int(time.time())
@@ -556,8 +768,21 @@ def _isp_lookup(ips):
             body = json.dumps([{"query": ip, "fields": "status,query,isp,org,as"} for ip in chunk]).encode()
             req = urllib.request.Request("http://ip-api.com/batch", data=body,
                                          headers={"Content-Type": "application/json", "User-Agent": "gatecore/1.0"})
-            _body_b = urllib.request.urlopen(req, timeout=25).read(4 * 1024 * 1024 + 1)
-            if len(_body_b) > 4 * 1024 * 1024: raise RuntimeError("ip-api 返回过大")
+            _dl = time.time() + 25
+            _parts = []
+            _tot = 0
+            with urllib.request.urlopen(req, timeout=25) as _resp:
+                while True:
+                    if time.time() > _dl:
+                        raise RuntimeError("ip-api 查询超时")
+                    _c = _resp.read(262144)
+                    if not _c:
+                        break
+                    _tot += len(_c)
+                    if _tot > 4 * 1024 * 1024:
+                        raise RuntimeError("ip-api 返回过大")
+                    _parts.append(_c)
+            _body_b = b"".join(_parts)
             for item in json.loads(_body_b.decode()):
                 if item.get("status") == "success":
                     cache[item["query"]] = {"isp": item.get("isp", ""), "org": item.get("org", ""),
@@ -605,8 +830,9 @@ def sync_residential(nodes):
                         "speed_mbps": round((n.get("speed") or 0) / 1e6, 1), "sessions": n.get("sessions") or 0,
                         "rank": rank_score(n, hist)})
     res.sort(key=lambda x: -x["rank"])
-    save_json(p("residential.json"), {"updated": time.strftime("%Y-%m-%d %H:%M:%S"),
-                                      "count": len(res), "nodes": res})
+    with file_lock(p("residential.json")):
+        save_json(p("residential.json"), {"updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                          "count": len(res), "nodes": res})
     return res
 
 
@@ -625,6 +851,11 @@ def _hist_prune(h):
 
 
 def hist_update(key, ok, ms=None):
+    with file_lock(p("history.json")):
+        return _hist_update_locked(key, ok, ms)
+
+
+def _hist_update_locked(key, ok, ms=None):
     get_history, = gc_common._bind("get_history")
     h = _hist_prune(get_history())
     e = h.get(key)
@@ -637,9 +868,14 @@ def hist_update(key, ok, ms=None):
 
 
 def hist_latency(key, ms):
-    """记录某节点的经隧道实测时延（EWMA 平滑），供排序小权重参考。"""
-    get_history, = gc_common._bind("get_history")
+    """记录经隧道实测时延（EWMA）。文件锁串行。"""
     if not key or not ms: return
+    with file_lock(p("history.json")):
+        return _hist_latency_locked(key, ms)
+
+
+def _hist_latency_locked(key, ms):
+    get_history, = gc_common._bind("get_history")
     h = _hist_prune(get_history())
     e = h.get(key)
     if not isinstance(e, dict): e = {"ok": 0, "fail": 0, "ms": None, "last_ok": 0}
