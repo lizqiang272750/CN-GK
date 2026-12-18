@@ -274,6 +274,193 @@ def blacklist_remove(exit_ip, node_ip):
         return True
 
 
+# v5.43：节点实际连接时长统计——验证通过只证明当时能连，能连多久只有
+# 真正成为当前节点后才知道。会话在 _commit_connected 开始（current 带
+# session_start_ts），在切换提交/断开/全部候选失败/启动对账时结束并记账
+# 到 state['conn_stats'][节点IP]。只在会话开始/结束时随既有 set_state
+# 写盘，面板时长靠时间戳现算，健康检查不新增写盘（session_last_seen_ts
+# 只搭健康检查本来就要写的那次 set_state 的便车，供重启封顶用）。
+CONN_STATS_MAX = 500              # 统计条目封顶（按上次结束时间留最新）
+CONN_STATS_TTL_SEC = 90 * 86400   # 90 天没再连过的节点统计删掉
+CONN_STATS_NEUTRAL_MIN = 30.0     # 无历史节点的中性时长分（分钟当量，探索位）
+SESSION_MAX_SEC = 30 * 86400      # 单次时长 sanity 封顶（防时钟跳变记出天文数字）
+
+SESSION_END_TEXT = {
+    "manual_switch": "手动切换",
+    "auto_switch": "自动切换",
+    "health_fail": "健康检查失败切换",
+    "unstable": "出口不稳定切换",
+    "ipqc_fail": "ipqc 不合格切换",
+    "exit_drift": "出口漂移切换",
+    "blacklist": "拉黑当前出口",
+    "register_exit": "退出注册模式切换",
+    "switchback": "自动回切主国家",
+    "fixed_ip_return": "切回固定 IP",
+    "manual_disconnect": "手动断开",
+    "all_candidates_failed": "全部候选失败",
+    "restart": "服务重启中断",
+    "switch": "切换",
+}
+
+
+def fmt_duration(sec):
+    """秒 → 紧凑中文时长：45秒 / 12分钟 / 2小时13分 / 1天3小时。"""
+    try:
+        sec = max(0, int(sec))
+    except Exception:
+        sec = 0
+    if sec < 60:
+        return "%d秒" % sec
+    if sec < 3600:
+        return "%d分钟" % (sec // 60)
+    if sec < 86400:
+        return "%d小时%d分" % (sec // 3600, (sec % 3600) // 60)
+    return "%d天%d小时" % (sec // 86400, (sec % 86400) // 3600)
+
+
+def session_start_ts(cur):
+    """当前会话开始时间戳（epoch）或 None。v5.43 起 current 自带
+    session_start_ts；升级前连上的旧会话没有该字段，用 since 字符串
+    （本地时间）解析兜底，第一次结束也能记上（精度到秒，口径一致）。"""
+    if not isinstance(cur, dict):
+        return None
+    try:
+        ts = float(cur.get("session_start_ts") or 0)
+        if ts > 0:
+            return ts
+    except Exception:
+        pass
+    since = cur.get("since") or ""
+    if isinstance(since, str) and since:
+        try:
+            return time.mktime(time.strptime(since, "%Y-%m-%d %H:%M:%S"))
+        except Exception:
+            return None
+    return None
+
+
+def session_elapsed_sec(cur, now=None):
+    """当前会话已连接秒数（面板现算）。已结束的会话冻结在结束时刻；
+    开始时间未知返回 None（面板显示 —，不编造）。"""
+    start = session_start_ts(cur)
+    if start is None:
+        return None
+    end = None
+    if isinstance(cur, dict) and cur.get("session_closed"):
+        try:
+            end = float(cur.get("session_end_ts") or 0) or None
+        except Exception:
+            end = None
+    if end is None:
+        end = time.time() if now is None else now
+    return max(0, int(min(end - start, SESSION_MAX_SEC)))
+
+
+def _conn_stats_prune(stats, now):
+    """统计表修剪：删毒记录、删 90 天没连过的、封顶留上次结束最新 500。"""
+    if not isinstance(stats, dict):
+        return {}
+    out = {}
+    for ip, e in stats.items():
+        if not isinstance(e, dict):
+            continue
+        try:
+            last_end = float(e.get("last_end_ts") or 0)
+        except Exception:
+            last_end = 0
+        if last_end and now - last_end > CONN_STATS_TTL_SEC:
+            continue
+        out[str(ip)] = e
+    if len(out) > CONN_STATS_MAX:
+        keep = sorted(out.items(),
+                      key=lambda kv: float(kv[1].get("last_end_ts") or 0),
+                      reverse=True)[:CONN_STATS_MAX]
+        out = dict(keep)
+    return out
+
+
+def close_session_in_state(st, reason, now=None, end_ts=None):
+    """结束 st['current'] 的会话并记账到 st['conn_stats']（只改传入的 st，
+    调用方负责 set_state）。返回是否真的记了一笔。
+    幂等：会话已结束（session_closed）再调直接返回 False，不重复记——
+    切换提交、全部候选失败、_mark_conn_failed 可能先后碰到同一会话。
+    重启口径：reason='restart' 且没给 end_ts 时，结束时刻取最后一次
+    健康检查确认活着的 session_last_seen_ts（没有就取开始时刻），
+    停机时间绝不算成连接时长。开始时间未知不编造时长、不记账。"""
+    if not isinstance(st, dict):
+        return False
+    cur = st.get("current")
+    if not isinstance(cur, dict) or not cur.get("ip") or cur.get("session_closed"):
+        return False
+    now = time.time() if now is None else now
+    start = session_start_ts(cur)
+    cur["session_closed"] = True
+    if start is None:
+        cur["session_end_ts"] = now
+        st["current"] = cur
+        return False
+    if end_ts is None:
+        if reason == "restart":
+            try:
+                end_ts = float(cur.get("session_last_seen_ts") or 0) or start
+            except Exception:
+                end_ts = start
+        else:
+            end_ts = now
+    end_ts = max(start, min(float(end_ts), start + SESSION_MAX_SEC))
+    dur = int(end_ts - start)
+    cur["session_end_ts"] = end_ts
+    st["current"] = cur
+    stats = st.get("conn_stats") if isinstance(st.get("conn_stats"), dict) else {}
+    ent = stats.get(cur["ip"]) if isinstance(stats.get(cur["ip"]), dict) else {}
+    try:
+        n = int(ent.get("n") or 0) + 1
+        total = int(ent.get("total_sec") or 0) + dur
+        longest = max(int(ent.get("max_sec") or 0), dur)
+    except Exception:
+        n, total, longest = 1, dur, dur
+    stats[cur["ip"]] = {"n": n, "total_sec": total, "max_sec": longest,
+                        "last_sec": dur, "last_end_ts": end_ts,
+                        "last_reason": reason,
+                        "last_reason_text": SESSION_END_TEXT.get(reason, reason)}
+    st["conn_stats"] = _conn_stats_prune(stats, now)
+    return True
+
+
+def conn_stats_score(ent):
+    """连接时长排序分（分钟当量，越大越靠前）。
+    无历史给中性分 30：排在实测差的（上次几分钟就断）前面、实测好的
+    后面，新节点有探索位、不会被永久压底。有历史的用上次/平均/最长
+    稳健组合（0.5/0.3/0.2，各自封顶防一次偶然长连接霸榜），再按次数
+    向中性分收缩（w=n/(n+2)）：只连过一次的证据打折，连得越多越可信。"""
+    if not isinstance(ent, dict):
+        return CONN_STATS_NEUTRAL_MIN
+    try:
+        n = int(ent.get("n") or 0)
+        if n <= 0:
+            return CONN_STATS_NEUTRAL_MIN
+        last_m = min(float(ent.get("last_sec") or 0) / 60.0, 480.0)
+        avg_m = min(float(ent.get("total_sec") or 0) / n / 60.0, 480.0)
+        max_m = min(float(ent.get("max_sec") or 0) / 60.0, 720.0)
+    except Exception:
+        return CONN_STATS_NEUTRAL_MIN
+    typical = 0.5 * last_m + 0.3 * avg_m + 0.2 * max_m
+    w = n / (n + 2.0)
+    return w * typical + (1.0 - w) * CONN_STATS_NEUTRAL_MIN
+
+
+def conn_stats_text(ent):
+    """冷备队列一行的历史时长文本。只验证未实际连接显示“未实际连接过”，
+    不显示 0（0 会被误读成连上就断）。"""
+    if not isinstance(ent, dict) or not int(ent.get("n") or 0):
+        return "未实际连接过"
+    return "上次连接 %s · 最长 %s · 累计 %s · %d次" % (
+        fmt_duration(ent.get("last_sec") or 0),
+        fmt_duration(ent.get("max_sec") or 0),
+        fmt_duration(ent.get("total_sec") or 0),
+        int(ent.get("n") or 0))
+
+
 def p(*names): return os.path.join(DATA, *names)
 
 
@@ -374,6 +561,8 @@ def _heal_state(st):
         st["dual"] = {"available": False, "active_dev": None, "standby_dev": None}
     if st.get("register_mode") is not None and not isinstance(st.get("register_mode"), dict):
         st["register_mode"] = None
+    if not isinstance(st.get("conn_stats"), dict):
+        st["conn_stats"] = {}  # v5.43：连接时长统计（毒记录在记账修剪时清）
     return st
 
 def get_state():

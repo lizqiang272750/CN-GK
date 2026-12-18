@@ -23,7 +23,7 @@ import gc_probe
 import gc_tunnel
 import gc_panel
 import gc_archive
-from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, IPQC_MIN_SCORE, blacklist_entries, blacklist_add, blacklist_remove, is_blacklisted
+from gc_common import BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, IPQC_MIN_SCORE, blacklist_entries, blacklist_add, blacklist_remove, is_blacklisted, close_session_in_state, conn_stats_score, conn_stats_text, fmt_duration, session_elapsed_sec
 from gc_nodes import _fetch_one, fetch_nodes, evict_node, pool_add, parse_remote, node_key, hist_get, enrich, enriched_pool, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
 from gc_probe import probe_node, _dev_table, _dev_mark, fav_verify, verify_round, verify_loop, wake_verify, _prewarm_top, get_probe, probe_sweep, probe_loop, _ipqc_fetch, _ipqc_parse, ipqc_check
 from gc_tunnel import Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, slot_exit_check, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, auto_chain, inbound_probe
@@ -277,6 +277,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
       if(r.ipqc)live+=" <span class=mut>"+esc(r.ipqc)+"</span>";
       bts=swf;
     }
+    if(r.conn_text)live+=" <span class=mut>"+esc(r.conn_text)+"</span>";
     return "<div class='qrow"+(r.is_cur?" cur":"")+"'><div><div class=qip>"+esc(r.ip)+"<small>"+sub+"</small></div></div><div class=qstat>"+dot+live+"<div class=qbtns>"+bts+"</div></div></div>";
   }
   function update(d){
@@ -290,6 +291,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
       var c=d.current;
       setText("m-exitip",c.exit_ip);
       setText("m-since",c.since);
+      setText("m-conn",c.conn_text);
       setText("m-verified",c.verified);
       setText("m-speed",c.speed);
       setText("m-web",c.web);
@@ -467,6 +469,19 @@ def _ipqc_text(rec):
     return ""
 
 
+def _conn_row_text(st, ip, cur):
+    """v5.43：冷备队列一行的实际连接时长文本（服务端渲染与轮询共用）。
+    当前节点显本次已连接时长（+历史汇总）；冷备显历史汇总；
+    只验证未实际连接显“未实际连接过”，不显 0。"""
+    ent = (st.get("conn_stats") or {}).get(ip) if isinstance(st, dict) else None
+    hist = conn_stats_text(ent)
+    if cur and ip == cur.get("ip"):
+        sec = session_elapsed_sec(cur)
+        now_txt = "本次已连接 %s" % fmt_duration(sec) if sec is not None else "本次已连接 —"
+        return now_txt if hist == "未实际连接过" else now_txt + " · " + hist
+    return hist
+
+
 def _queue_with_current(queue_nodes, nodes, cur, cc_cfg=""):
     """v5.41：冷备队列强制包含当前节点（置顶）。当前节点徽标被 ipqc 摘掉/
     过期时也不能从队列消失——用户要一眼看到全部节点、哪个在用、哪两个能切。"""
@@ -621,12 +636,13 @@ def _api_state():
         # v5.30：实测速度（mbps，验证通过后下载测出来的）；没测过速度的排最后。
         _mb = _vrec(ip).get("mbps")
         return float(_mb) if isinstance(_mb, (int, float)) else -1.0
+    def _qdur(ip):
+        # v5.43：实际连接时长分（上次/平均/最长稳健组合，无历史中性分）。
+        return conn_stats_score((st.get("conn_stats") or {}).get(ip))
     def _qkey(n):
-        # v5.22：队列按实测质量排——点赞优先，其余按验证延时从低到高，越快越靠前，
-        # 排第一的就是最好的；评分只作平局。
-        # v5.30：速度排在验证延时前面——点赞优先，其余按速度从高到低，越快越靠前，
-        # 再按验证延时从低到高；评分只作平局。
-        return (0 if n["ip"] in _likeset else 1, -_qmbps(n["ip"]), _qvms(n["ip"]), -float(n.get("rank", 0) or 0))
+        # v5.43：队列排序——点赞优先，其次实际连接时长分（能连多久），
+        # 再速度降序、验证延时升序，评分只作平局（与自动切换同一口径）。
+        return (0 if n["ip"] in _likeset else 1, -_qdur(n["ip"]), -_qmbps(n["ip"]), _qvms(n["ip"]), -float(n.get("rank", 0) or 0))
     _q_fallback = None  # v5.23：队列不再回落他国显示，恒为 None（字段保留兼容）。
     if _cc_cfg:
         queue_nodes = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
@@ -654,6 +670,8 @@ def _api_state():
                        "mbps": _vrec(ip).get("mbps"),
                        "ipqc": _ipqc_text(_vrec(ip)),
                        "blacklisted": is_blacklisted(ip, _vrec(ip).get("vexit")),
+                       "conn_text": _conn_row_text(st, ip, cur),
+                       "conn_score": round(_qdur(ip), 1),
                        "stability": _pe.get("up") if _pe else None})
     _cc_nodes = [n for n in nodes if (not _cc_cfg or (n.get("cc") or "").upper() == _cc_cfg)]
     _verified_n = sum(1 for n in _cc_nodes if _verified(n["ip"]))
@@ -731,7 +749,7 @@ def _api_state():
             esc(("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"))
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.42</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.43</b>" % (
         esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -809,6 +827,9 @@ def _api_state():
         "current": ({
             "ip": cur.get("ip", ""), "cc": cur.get("cc", ""), "isp": ex.get("isp", ""),
             "since": cur.get("since", ""), "exit_ip": ex.get("ip", "—"),
+            "conn_sec": session_elapsed_sec(cur),
+            "conn_text": (fmt_duration(session_elapsed_sec(cur))
+                          if session_elapsed_sec(cur) is not None else "—"),
             "verified": (st.get("last_verify") or {}).get("t", ""),
             "speed": ("%s Mbps" % ex.get("speed_mbps")) if ex.get("speed_mbps") is not None else "—",
             "web": ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—",
@@ -1023,7 +1044,7 @@ class Panel(BaseHTTPRequestHandler):
                     or register_mode_failed(st)
                     or bool((st.get("conn_failed") or {}).get("t")))
         _sys_txt = "异常" if _sys_bad else "在线"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.42</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.43</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1097,12 +1118,14 @@ class Panel(BaseHTTPRequestHandler):
             <div class=live-row><div class=dot></div><div class=live-txt id=m-live>已连接 · TUNNEL ACTIVE</div><div class=radar></div></div>
             <div class=exitip id=m-exitip>%s</div>
             <div class=chips><span class='chip green' id=m-livechip>已连接</span>%s<span class=chip>%s %s</span><span class=chip>%s</span></div>
-            <div class=metrics><div class=metric><span>连接自</span><b id=m-since>%s</b></div><div class=metric><span>后台最近验证</span><b id=m-verified>%s</b></div><div class=metric><span>实测速度</span><b class=c id=m-speed>%s</b></div><div class=metric><span>网页延时</span><b class=c id=m-web>%s</b></div><div class=metric><span>当前隧道</span><b class=g id=m-tun>%s</b></div><div class=metric><span>备用隧道</span><b id=m-standby>%s</b></div></div>
+            <div class=metrics><div class=metric><span>连接自</span><b id=m-since>%s</b></div><div class=metric><span>已连接时长</span><b class=g id=m-conn>%s</b></div><div class=metric><span>后台最近验证</span><b id=m-verified>%s</b></div><div class=metric><span>实测速度</span><b class=c id=m-speed>%s</b></div><div class=metric><span>网页延时</span><b class=c id=m-web>%s</b></div><div class=metric><span>当前隧道</span><b class=g id=m-tun>%s</b></div><div class=metric><span>备用隧道</span><b id=m-standby>%s</b></div></div>
             <div class=actions><form method=post action='%s/speed'><button class=ghost>测速</button></form><form method=post action='%s/blacklist/add'><button class=red>拉黑当前出口</button></form><form method=post action='%s/disconnect'><button class=red>断开</button></form></div>
             </div></div>""" % (
                 esc(ex.get("ip", "—")), layer_chip, flag(cur.get("country", "")), esc(ex.get("country", "")),
                 esc(ex.get("isp", "")),
-                esc(cur.get("since", "")), esc(_lv.get("t", "")), esc(speed_s), esc(web_s),
+                esc(cur.get("since", "")),
+                esc(fmt_duration(session_elapsed_sec(cur)) if session_elapsed_sec(cur) is not None else "—"),
+                esc(_lv.get("t", "")), esc(speed_s), esc(web_s),
                 esc(_act), esc(_sb_txt), base, base, base)
             # v5.10：当前卡片显示上次断开（时间 + 原因 + 处置；换 IP 时附新 IP）。
             # v5.14：始终渲染（没有时隐藏），实时轮询才能在断开后把它填出来。
@@ -1238,7 +1261,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.42</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.43</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s &nbsp;·&nbsp; %s</div></div>" % (_tick, _tick)
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1279,9 +1302,12 @@ class Panel(BaseHTTPRequestHandler):
             # v5.30：实测速度（mbps，验证通过后下载测出来的）；没测过速度的排最后。
             _mb = _vrec(ip).get("mbps")
             return float(_mb) if isinstance(_mb, (int, float)) else -1.0
+        def _qdur(ip):
+            # v5.43：实际连接时长分（与 _api_state/自动切换同一公式）。
+            return conn_stats_score((st.get("conn_stats") or {}).get(ip))
         def _qkey(n):
-            # v5.30：点赞优先，其余按速度从高到低，越快越靠前，再按验证延时从低到高；评分只作平局。
-            return (0 if n["ip"] in _likeset else 1, -_qmbps(n["ip"]), _qvms(n["ip"]), -float(n.get("rank", 0) or 0))
+            # v5.43：点赞优先，其次实际连接时长分，再速度降序、验证延时升序；评分只作平局。
+            return (0 if n["ip"] in _likeset else 1, -_qdur(n["ip"]), -_qmbps(n["ip"]), _qvms(n["ip"]), -float(n.get("rank", 0) or 0))
         _q_fallback = None  # v5.23：队列不再回落他国显示，恒为 None。
         if _cc_cfg:
             queue_nodes = sorted([n for n in _verified_nodes if (n.get("cc") or "").upper() == _cc_cfg], key=_qkey)
@@ -1336,6 +1362,7 @@ class Panel(BaseHTTPRequestHandler):
                         live += " <span class=mut>%s</span>" % esc(_iqt)
                     btns = _sw
                     dot_html = "<span class=pdot style='background:#00ffa3'></span>"
+                live += " <span class=mut>%s</span>" % esc(_conn_row_text(st, ip, cur))
                 qrows.append("<div class='qrow%s'><div><div class=qip>%s<small>%s</small></div></div><div class=qstat>%s%s<div class=qbtns>%s</div></div></div>" % (
                     " cur" if is_cur else "", esc(ip), sub, dot_html, live, btns))
             if _verified_n:
@@ -1348,7 +1375,7 @@ class Panel(BaseHTTPRequestHandler):
             <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
             <div class=mut style='margin-bottom:10px' id=q-sum>%s</div>
             <div id=q-rows>%s</div>
-            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其余按速度从高到低排，越快越靠前，再按验证延时从低到高；速度是验证通过后在隧道上下载测出来的，10 分钟复验时刷新；稳定是轮探历史通的比例，越高越不容易掉线）；切国家后队列立刻清空、只显示新国家，验出一个进一个。智能自动 / 固定国家模式下，主节点断开时先按此队列顺延，队列为空或都不可用时回落他国已验证节点、再回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。选定国节点还要过 ipqc 第二关（住宅家宽+原生 IP+纯净度≥90+国家一致）才给徽标，卡片上标纯净度分；ipqc 网站不可用时降级标“ipqc 未核验”，徽标照常。</div></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
+            <div class=note>“✓ 已验证可切换”= 后台已在空闲隧道上真实建通过该节点并验过出口，点切换基本秒连；“轮探通”只代表端口轻探有响应，不代表隧道能建起来。队列 = %s已验证可切换的节点（点赞的排前面，其次按实际连接时长排——上次/平均/最长一次连多久的稳健组合，没实际连过的给中性分排中间、不会被永久压底；再按速度从高到低、验证延时从低到高；每行“上次连接/最长/累计/次数”是这个节点真正当过当前节点的实测时长，只验证没用过的标“未实际连接过”；速度是验证通过后在隧道上下载测出来的，10 分钟复验时刷新；稳定是轮探历史通的比例，越高越不容易掉线）；切国家后队列立刻清空、只显示新国家，验出一个进一个。智能自动 / 固定国家模式下，主节点断开时先按此队列顺延，队列为空或都不可用时回落他国已验证节点、再回落全局排行，不断网优先。手动 / 固定 IP 模式不自动顺延。隧道验证常驻循环、每轮最多 8 个，验完歇 10 秒就排下一轮（只验选定国家，选定国空了才回落他国），已验证的节点每 10 分钟复验一次、复验不过就出队列（有效期上限 30 分钟主国家 / 2 小时其他国家）。点赞只是偏好（同国优先验、队列里排前面），不决定谁进队列。选定国节点还要过 ipqc 第二关（住宅家宽+原生 IP+纯净度≥90+国家一致）才给徽标，卡片上标纯净度分；ipqc 网站不可用时降级标“ipqc 未核验”，徽标照常。</div></div>""" % (_cc_label, qsum, "".join(qrows), _cc_label)
         else:
             _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
@@ -1607,8 +1634,9 @@ class Panel(BaseHTTPRequestHandler):
             if _was_failed or _no_cur:
                 # 钉死节点已死：退出后按正常逻辑自动切已验证节点恢复上网。
                 add_event("钉死节点已失效，正在自动切换到已验证节点")
-                bg(connect_node, cfg, None,
-                   (st.get("cc") or "") if st.get("mode") == "fixed-country" else "")
+                bg(lambda: connect_node(cfg, None,
+                   (st.get("cc") or "") if st.get("mode") == "fixed-country" else "",
+                   end_reason="register_exit"))
             else:
                 _redir()
         elif action == "/register/extend":
@@ -1645,7 +1673,7 @@ class Panel(BaseHTTPRequestHandler):
                           % (_ex.get("ip"), cur.get("ip")))
                 bg(lambda: connect_node(cfg, None,
                    (st.get("cc") or "") if st.get("mode") == "fixed-country" else "",
-                   exclude_ip=cur.get("ip")))
+                   exclude_ip=cur.get("ip"), end_reason="blacklist"))
         elif action == "/blacklist/remove":
             if blacklist_remove(val("exit_ip"), val("node_ip")):
                 add_event("已解除拉黑：出口 %s（节点 %s）" % (val("exit_ip"), val("node_ip")))
@@ -1978,6 +2006,8 @@ def main():
             st0 = get_state()
         if st0.get("current") and not (os.path.exists("/sys/class/net/" + TUN_DEV_A)
                                        or os.path.exists("/sys/class/net/" + TUN_DEV_B)):
+            # v5.43：残影会话按最后一次健康确认时刻封顶记账，停机不算时长。
+            close_session_in_state(st0, "restart")
             st0["current"] = None; st0["standby"] = None; st0["fail_count"] = 0
             st0["conn_failed"] = None  # v5.34：残留连接清掉时失效标记与稳定窗口一起清
             st0["exit_stability"] = {"ip": "", "window": [], "lat_window": [], "rate": 1.0, "samples": 0, "avg_latency_ms": None, "latency_samples": 0, "unstable": False, "unstable_reason": None}
@@ -1989,6 +2019,25 @@ def main():
             set_state(st0)
             add_event("启动对账：无隧道设备，已清除残留的连接状态"
                       + ("；注册模式保留并 fail-closed，未自动切换" if _reg1 else ""))
+        elif st0.get("current"):
+            # v5.43：隧道设备还在（服务重启隧道未死）但离最后一次健康确认
+            # 已隔很久——中间停机时间不能算连接时长：旧会话封顶记账，
+            # 同节点从现在开新会话。间隔小（快速重启）则会话照常延续。
+            _cur0 = st0.get("current") or {}
+            try:
+                _gap0 = time.time() - float(_cur0.get("session_last_seen_ts") or 0)
+            except Exception:
+                _gap0 = 0
+            if _cur0.get("session_last_seen_ts") and _gap0 > 600:
+                close_session_in_state(st0, "restart")
+                _cur0 = dict(st0.get("current") or {})
+                _cur0.pop("session_closed", None); _cur0.pop("session_end_ts", None)
+                _cur0["session_start_ts"] = time.time()
+                _cur0["session_last_seen_ts"] = time.time()
+                _cur0["since"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                st0["current"] = _cur0
+                set_state(st0)
+                add_event("启动对账：服务重启间隔较长，旧会话已封顶记账，同节点开新会话")
         # v5.36：启动日志不打印面板路径（路径本身是凭据的一部分）。
         print("[gatecore] 面板 http://%s:%d/ （路径与账号见 config.json）" % (
             cfg["panel_bind"], cfg["panel_port"]), flush=True)

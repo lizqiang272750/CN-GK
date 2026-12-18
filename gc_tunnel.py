@@ -6,7 +6,7 @@ import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, is_blacklisted
+from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, is_blacklisted, close_session_in_state, conn_stats_score
 from gc_nodes import rank_score, hist_get
 from gc_probe import _dev_mark, _dev_table, _verify_write, fav_verify, WHY_TEXT, ipqc_check
 
@@ -1121,7 +1121,8 @@ def _preprobe(cands, timeout=2.5):
     return resp, unk
 
 
-def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, expect_current_ip=None):
+def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, expect_current_ip=None,
+                 end_reason=None):
     """target: 具体节点 dict；或 None 表示按 cc_hint 自动选最优。逐个试候选，验出口。
     手动指定目标时先探后切：目标明确无响应则拒绝切换，不断当前隧道；
     目标试连失败则回切原节点，不断网。track_switch=True 时把切换结果写进
@@ -1148,6 +1149,10 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
     # 横幅不再一直“切换中”；已验证 = 节点在有效期内真实建通过隧道并验过出口。
     # v5.12：收藏改点赞后，改查 verify_status（不再查 fav_status）。
     _t_start = time.time()
+    # v5.43：旧会话结束原因（记进连接时长统计）。调用方给了就用给的
+    # （健康失败/不稳/ipqc/拉黑/回切等）；没给按入口推：点名切换=手动，
+    # 自动选节点=自动切换。
+    _end_reason = end_reason or ("manual_switch" if target is not None else "auto_switch")
     def _over_budget():
         return (time.time() - _t_start) > SWITCH_BUDGET_SEC
     _vs0 = get_state().get("verify_status", {}) or {}
@@ -1201,6 +1206,13 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                 _c = (_n.get("cc") or "").upper()
                 _vcc_cnt[_c] = _vcc_cnt.get(_c, 0) + 1
                 _vcc_best[_c] = max(_vcc_best.get(_c, 0.0), float(_n.get("rank", 0) or 0))
+        # v5.43：时长分/速度助手（自动选与手动顺延冷备共用同一排序口径）。
+        _cstats0 = get_state().get("conn_stats") or {}
+        def _vdur0(ip):
+            return conn_stats_score(_cstats0.get(ip))
+        def _vmbps0(ip):
+            _mb = (_vs0.get(ip) or {}).get("mbps")
+            return float(_mb) if isinstance(_mb, (int, float)) else -1.0
         prev = None
         if target is not None:
             # 先探后切：目标明确无响应（端口不通）时拒绝切换，当前隧道保持不动。
@@ -1250,9 +1262,12 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                 _vm = (_vs0.get(ip) or {}).get("vms")
                 return float(_vm) if isinstance(_vm, (int, float)) else float("inf")
             def _vkey(n):
-                # v5.22：已验证节点按实测质量排——点赞优先，其余按验证延时（vms）从低到高，
-                # 与冷备队列同一顺序；没测过排最后，评分作平局。
-                return (0 if n["ip"] in likeset else 1, _vms0(n["ip"]), -float(n.get("rank", 0) or 0))
+                # v5.43：已验证节点排序与冷备队列统一口径——点赞优先，其次
+                # 实际连接时长分（能连多久比一时快更重要），再速度降序、
+                # 验证延时升序，评分作平局。
+                return (0 if n["ip"] in likeset else 1, -_vdur0(n["ip"]),
+                        -_vmbps0(n["ip"]), _vms0(n["ip"]),
+                        -float(n.get("rank", 0) or 0))
             _verified_nodes = [n for n in nodes if _is_verified(n["ip"])]
             _chain0 = auto_chain() if not cc_hint else []
             # 选定国优先看 state['cc']（选择器/模式表单设的），没有才看链首。
@@ -1264,6 +1279,7 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                                  key=lambda n: (-_vcc_cnt.get(n["cc"], 0),
                                                 -_vcc_best.get(n["cc"], 0.0),
                                                 0 if n["ip"] in likeset else 1,
+                                                -_vdur0(n["ip"]), -_vmbps0(n["ip"]),
                                                 _vms0(n["ip"]),
                                                 -float(n.get("rank", 0) or 0)))
             else:
@@ -1345,10 +1361,17 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
         def _commit_connected(n, info, ms, dev=None):
             """连接成功后的统一收尾：写 state、记实测时延、记事件。dev 仅双隧道时写。"""
             st = get_state()
+            # v5.43：新会话提交的这一刻旧会话才算结束（双隧道先连后断，
+            # 旧隧道一直 carrying 到翻转；切换失败且旧连接还在时不误记结束）。
+            # 同节点重连（fixed-ip）同样先结束旧会话、再开新会话。
+            close_session_in_state(st, _end_reason)
+            _now_c = time.time()
             st["current"] = {"ip": n["ip"], "cc": n["cc"], "country": n["country"],
                              "port": n.get("port"), "proto": n.get("proto"),
                              "hostname": n.get("hostname", ""),
                              "since": time.strftime("%Y-%m-%d %H:%M:%S"),
+                             "session_start_ts": _now_c,
+                             "session_last_seen_ts": _now_c,
                              "exit": {"ip": info.get("query"), "cc": info.get("countryCode"),
                                       "country": info.get("country"), "isp": info.get("isp") or info.get("org"),
                                       "checked": time.strftime("%H:%M:%S")}}
@@ -1608,6 +1631,7 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                                         -_vcc_cnt.get((n.get("cc") or "").upper(), 0),
                                         -_vcc_best.get((n.get("cc") or "").upper(), 0.0),
                                         0 if n["ip"] in likeset else 1,
+                                        -_vdur0(n["ip"]), -_vmbps0(n["ip"]),
                                         -float(n.get("rank", 0) or 0)))
             for cand in ver_fbs:
                 if _over_budget(): break
@@ -1631,6 +1655,7 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                                         -_vcc_cnt.get((n.get("cc") or "").upper(), 0),
                                         -_vcc_best.get((n.get("cc") or "").upper(), 0.0),
                                         0 if n["ip"] in likeset else 1,
+                                        -_vdur0(n["ip"]), -_vmbps0(n["ip"]),
                                         -float(n.get("rank", 0) or 0)))
             rest = [n for n in nodes
                     if not _is_verified(n["ip"]) and n["ip"] != target["ip"]
@@ -1652,6 +1677,14 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
                             set_switch(target, "failed", "%s %s，已自动切换到冷备节点 %s（%s），当前连接保持" % (target["ip"], _target_fail_text, cand["ip"], cand["cc"]))
                     return True
         add_event("全部候选失败")
+        # v5.43：单隧道全部失败时旧隧道已被停掉，旧会话到此结束记账
+        # （current 暂留给健康检查/面板失效判定，session_closed 防重复记）；
+        # 双隧道旧连接还在（_dual_kept）则会话继续，不误记结束——之后若
+        # 健康检查判定失效走 _mark_conn_failed，那里再结束记账。
+        if not _dual_kept:
+            _st_f = get_state()
+            if close_session_in_state(_st_f, "all_candidates_failed"):
+                set_state(_st_f)
         if target is None:
             set_switch({"ip": "", "cc": ""}, "failed", "自动切换全部候选失败，当前无可用出口")
         if track_switch and target is not None:
@@ -1670,7 +1703,9 @@ def disconnect():
         return
     with TUNNEL.lock:
         TUNNEL.stop()
-        st = get_state(); st["current"] = None; st["standby"] = None
+        st = get_state()
+        close_session_in_state(st, "manual_disconnect")  # v5.43：记账后清 current
+        st["current"] = None; st["standby"] = None
         st["conn_failed"] = None  # v5.34：手动断开不是失败，清掉“连接已失效”标记
         if isinstance(st.get("dual"), dict): st["dual"]["active_dev"] = None
         set_state(st)
@@ -1877,6 +1912,8 @@ def _mark_conn_failed(reason):
     try: TUNNEL.stop()
     except Exception: pass
     _st = get_state()
+    # v5.43：会话结束记账（connect_node 单隧道全失败时可能已记，幂等不重复）。
+    close_session_in_state(_st, "unstable" if "不稳定" in str(reason) else "all_candidates_failed")
     _st["current"] = None; _st["standby"] = None; _st["fail_count"] = 0
     _st["health"] = {"status": "failed", "fail_count": 0,
                      "t": time.strftime("%H:%M:%S")}
@@ -1885,7 +1922,7 @@ def _mark_conn_failed(reason):
     set_state(_st)
 
 
-def _health_reswitch(cfg, cur, mode, note):
+def _health_reswitch(cfg, cur, mode, note, end_reason="health_fail"):
     """v5.34：健康检查触发的重切（断开/不稳共用）：先诊断，再按模式选策略。
     返回 True = 已处理（切换成功 / 手动模式等用户处理）；False = 非手动模式
     下全部候选失败、无可用连接（调用方据此把 current 标记失效）。
@@ -1917,18 +1954,18 @@ def _health_reswitch(cfg, cur, mode, note):
     set_state(_st2)
     add_event("[诊断] %s %s：%s%s，%s" % (_diag["ip"], note, _diag["why_text"], _detail, _action))
     if _new_node is not None and mode != "manual":
-        return bool(connect_node(cfg, _new_node, expect_current_ip=cur.get("ip")))
+        return bool(connect_node(cfg, _new_node, expect_current_ip=cur.get("ip"), end_reason=end_reason))
     if mode == "fixed-ip":
         nodes = enriched_pool()
         tgt = next((n for n in nodes if n["ip"] == cur.get("ip")), None)
-        if tgt and connect_node(cfg, tgt, expect_current_ip=cur.get("ip")):
+        if tgt and connect_node(cfg, tgt, expect_current_ip=cur.get("ip"), end_reason=end_reason):
             _st3 = get_state(); _st3["fixed_fallback"] = None; set_state(_st3)
             return True
         # v5.36：fixed-ip 临时回落保网——同一节点连不上就先切已验证节点保网，
         # 面板/事件明确标记，fixed IP 恢复后健康检查自动切回（见 _health_tick）。
         add_event("fixed IP %s 不可用，临时回落到已验证节点保网" % cur.get("ip"))
         _ok_fb = bool(connect_node(cfg, None, "", exclude_ip=cur.get("ip"),
-                                   expect_current_ip=cur.get("ip")))
+                                   expect_current_ip=cur.get("ip"), end_reason=end_reason))
         if _ok_fb:
             _st3 = get_state()
             _st3["fixed_fallback"] = {"fixed_ip": cur.get("ip"),
@@ -1939,7 +1976,7 @@ def _health_reswitch(cfg, cur, mode, note):
     if mode in ("auto", "fixed-country"):
         # v5.34：自动重切排除当前节点（切到冷备，不原地重连）。
         return bool(connect_node(cfg, None, get_state().get("cc", "") if mode == "fixed-country" else "",
-                                 exclude_ip=cur.get("ip"), expect_current_ip=cur.get("ip")))
+                                 exclude_ip=cur.get("ip"), expect_current_ip=cur.get("ip"), end_reason=end_reason))
     # manual：不切换，等用户处理；fail_count 清零（与旧行为一致）。
     add_event("手动模式：不自动切换，等面板操作")
     _st = get_state(); _st["fail_count"] = 0; set_state(_st)
@@ -1989,7 +2026,8 @@ def _register_health_tick(cfg, st):
         if _old_ex.get("speed_mbps") is not None:
             _new_ex["speed_mbps"] = _old_ex["speed_mbps"]
             _new_ex["speed_t"] = _old_ex.get("speed_t")
-        _cur["exit"] = _new_ex; _st["current"] = _cur
+        _cur["exit"] = _new_ex; _cur["session_last_seen_ts"] = time.time()  # v5.43：搭既有写盘便车，重启封顶用
+        _st["current"] = _cur
         _st["fail_count"] = 0
         _st["health"] = {"status": "ok", "fail_count": 0,
                          "t": time.strftime("%H:%M:%S")}
@@ -2089,6 +2127,7 @@ def _health_tick(cfg, ctx):
                 new_ex["speed_mbps"] = old_ex["speed_mbps"]
                 new_ex["speed_t"] = old_ex.get("speed_t")
             _cur["exit"] = new_ex
+            _cur["session_last_seen_ts"] = time.time()  # v5.43：搭既有写盘便车，重启封顶用
             _st["current"] = _cur
             # v5.25：漂移监测——实测出口是 E2 直连（Oracle），但当前声称连着住宅节点
             # = 主标记路由漏了、流量没进隧道。2026-12-03 晚就是这个状态静默持续了
@@ -2120,13 +2159,13 @@ def _health_tick(cfg, ctx):
                         _nodes = enriched_pool()
                         _tgt = next((x for x in _nodes if x["ip"] == cur.get("ip")), None)
                         if _tgt:
-                            connect_node(cfg, _tgt)
+                            connect_node(cfg, _tgt, end_reason="exit_drift")
                         else:
-                            connect_node(cfg, None, "")
+                            connect_node(cfg, None, "", end_reason="exit_drift")
                     elif _mode == "fixed-country":
-                        connect_node(cfg, None, _st.get("cc", ""))
+                        connect_node(cfg, None, _st.get("cc", ""), end_reason="exit_drift")
                     else:
-                        connect_node(cfg, None, "")
+                        connect_node(cfg, None, "", end_reason="exit_drift")
         # v5.34/v5.35：出口不稳（成功率低于阈值，或平均延迟高于阈值）→ 走与断开相同的重切流程。
         # 漂移已切过节点时当前节点已变，直接跳过（重读 state 核对 IP）。
         if _unstable:
@@ -2161,7 +2200,7 @@ def _health_tick(cfg, ctx):
                             add_event("出口延迟过高（平均延迟 %dms，最近 %d 次检查），自动切换" % (_avg_u or 0, _n))
                         else:
                             add_event("出口不稳定（%s），自动切换" % _detail_u)
-                        _ok_u = _health_reswitch(cfg, _cur_u, _mode_u, _note)
+                        _ok_u = _health_reswitch(cfg, _cur_u, _mode_u, _note, end_reason="unstable")
                         if not _ok_u:
                             _mark_conn_failed("出口不稳定且全部候选失败")
                             add_event("出口不稳定且全部候选失败，当前连接已失效（面板显示未连接）")
@@ -2232,7 +2271,7 @@ def _health_tick(cfg, ctx):
                         _st_q["last_ipqc_switch"] = time.time(); set_state(_st_q)
                         add_event("当前出口 %s ipqc 不合格（%s），自动切到冷备合格节点"
                                   % (_ex_q.get("ip"), _iq_q.get("why_text") or "不合格"))
-                        _health_reswitch(cfg, _cur_q, _mode_q, "ipqc 不合格")
+                        _health_reswitch(cfg, _cur_q, _mode_q, "ipqc 不合格", end_reason="ipqc_fail")
                     elif not _st_q.get("ipqc_cur_noted"):
                         _st_q["ipqc_cur_noted"] = _ex_q.get("ip"); set_state(_st_q)
                         add_event("当前出口 %s ipqc 不合格（%s），%s"
@@ -2257,7 +2296,7 @@ def _health_tick(cfg, ctx):
                 _st_fb["fixed_fallback"] = _fb; set_state(_st_fb)
                 _tgt_fb = next((x for x in enriched_pool()
                                 if x.get("ip") == _fb.get("fixed_ip")), None)
-                if _tgt_fb and connect_node(cfg, _tgt_fb, expect_current_ip=_cur_fb):
+                if _tgt_fb and connect_node(cfg, _tgt_fb, expect_current_ip=_cur_fb, end_reason="fixed_ip_return"):
                     _st_fb2 = get_state(); _st_fb2["fixed_fallback"] = None
                     set_state(_st_fb2)
                     add_event("fixed IP %s 已恢复，自动切回" % _fb.get("fixed_ip"))
@@ -2288,6 +2327,6 @@ def _health_tick(cfg, ctx):
                                 _st3 = get_state()
                                 _st3["last_switchback"] = int(time.time())
                                 set_state(_st3)
-                                connect_node(cfg, None, "")
+                                connect_node(cfg, None, "", end_reason="switchback")
         except Exception as ex:
             print("[switchback] error:", ex, flush=True)

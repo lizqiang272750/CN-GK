@@ -1383,7 +1383,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.42" in _data53.get("ticker", "")
+                     and "v5.43" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -3176,7 +3176,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.42" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.43" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3209,7 +3209,7 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "当前 1 + 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.42" in _html123,
+                     and _block123 is True and "v5.43" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3255,7 +3255,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.42" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.43" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3270,6 +3270,166 @@ results.append(check("W126 blacklisted not archived/picked; manual switch refuse
                      _added126 is False and _pick126 == [] and _manual126 is False,
                      str((_added126, _pick126, _manual126))))
 gc.blacklist_remove("203.0.113.21", "203.0.113.21")
+
+
+# ---------------- W127: v5.43 — session close accounting / idempotent / restart cap / prune ----------------
+_now127 = time.time()
+_st127 = {"current": {"ip": "203.0.113.21", "session_start_ts": _now127 - 3600,
+                      "session_last_seen_ts": _now127 - 60},
+          "conn_stats": {}}
+_ok127a = gc.close_session_in_state(_st127, "manual_switch", now=_now127)
+_ok127b = gc.close_session_in_state(_st127, "manual_switch", now=_now127 + 999)
+_e127 = _st127["conn_stats"].get("203.0.113.21") or {}
+_st127r = {"current": {"ip": "203.0.113.22", "session_start_ts": _now127 - 7200,
+                       "session_last_seen_ts": _now127 - 3600},
+           "conn_stats": {}}
+gc.close_session_in_state(_st127r, "restart", now=_now127)
+_er127 = _st127r["conn_stats"].get("203.0.113.22") or {}
+_st127p = {"current": {"ip": "203.0.113.23", "session_start_ts": _now127 - 60},
+           "conn_stats": {"198.51.100.%d" % i: {"n": 1, "total_sec": 60, "max_sec": 60,
+                                                 "last_sec": 60, "last_end_ts": _now127 - i,
+                                                 "last_reason": "switch"}
+                          for i in range(600)}}
+_st127p["conn_stats"]["192.0.2.1"] = {"n": 1, "total_sec": 60, "max_sec": 60,
+                                      "last_sec": 60, "last_end_ts": _now127 - 91 * 86400,
+                                      "last_reason": "switch"}
+gc.close_session_in_state(_st127p, "switch", now=_now127)
+results.append(check("W127 session close: duration/reason recorded, idempotent, restart capped at last_seen, stats pruned+ttl",
+                     _ok127a is True and _ok127b is False
+                     and _e127.get("n") == 1 and _e127.get("last_sec") == 3600
+                     and _e127.get("last_reason") == "manual_switch"
+                     and _er127.get("last_sec") == 3600
+                     and len(_st127p["conn_stats"]) == 500
+                     and "192.0.2.1" not in _st127p["conn_stats"]
+                     and "203.0.113.23" in _st127p["conn_stats"],
+                     str((_e127, _er127, len(_st127p["conn_stats"])))))
+
+# ---------------- W128: v5.43 — duration score: neutral exploration / shrink / cap ----------------
+_s_none128 = gc.conn_stats_score(None)
+_s_bad128 = gc.conn_stats_score({"n": 5, "total_sec": 5 * 300, "max_sec": 600, "last_sec": 300})
+_s_good128 = gc.conn_stats_score({"n": 5, "total_sec": 5 * 7200, "max_sec": 10800, "last_sec": 7200})
+_s_once128 = gc.conn_stats_score({"n": 1, "total_sec": 86400, "max_sec": 86400, "last_sec": 86400})
+results.append(check("W128 duration score: no-history neutral between bad and good; one long session shrunk+capped",
+                     _s_bad128 < _s_none128 < _s_good128
+                     and _s_once128 < 250
+                     and gc.conn_stats_text(None) == "未实际连接过"
+                     and gc.fmt_duration(3720) == "1小时2分",
+                     str((_s_bad128, _s_none128, _s_good128, _s_once128))))
+
+# ---------------- W129: v5.43 — queue order by duration before speed; panel/api duration text ----------------
+_now129 = time.time()
+_st129 = {"mode": "auto", "cc": "US", "chain": ["US"],
+          "current": dict(_cur("203.0.113.22", "US", "United States"),
+                          session_start_ts=_now129 - 3720,
+                          session_last_seen_ts=_now129),
+          "favorites": [], "fav_status": {},
+          "verify_status": {
+              "203.0.113.21": {"verified": True, "vt": _now129, "vms": 50, "mbps": 99,
+                               "vexit": "203.0.113.21"},
+              "203.0.113.22": {"verified": True, "vt": _now129, "vms": 60, "mbps": 50,
+                               "vexit": "203.0.113.22"},
+              "203.0.113.23": {"verified": True, "vt": _now129, "vms": 500, "mbps": 1,
+                               "vexit": "203.0.113.23"}},
+          "conn_stats": {
+              "203.0.113.21": {"n": 5, "total_sec": 1500, "max_sec": 600,
+                               "last_sec": 300, "last_end_ts": _now129,
+                               "last_reason": "health_fail"},
+              "203.0.113.23": {"n": 5, "total_sec": 36000, "max_sec": 10800,
+                               "last_sec": 7200, "last_end_ts": _now129,
+                               "last_reason": "manual_switch"}},
+          "fail_count": 0, "events": [], "watch": [], "watch_interval": 900,
+          "watch_hits": [], "likes": []}
+_data129 = render_api(_st129, pool=[US1, US2, US3])
+_rows129 = _data129.get("queue", {}).get("rows") or []
+_html129 = render_panel(_st129, pool=[US1, US2, US3])
+results.append(check("W129 queue: current pinned, then duration order (good>no-history>bad) before speed; duration text shown",
+                     [r.get("ip") for r in _rows129] == ["203.0.113.22", "203.0.113.23", "203.0.113.21"]
+                     and "本次已连接 1小时2分" in (_rows129[0].get("conn_text") or "")
+                     and "上次连接 2小时0分" in (_rows129[1].get("conn_text") or "")
+                     and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
+                     and "已连接时长" in _html129 and "未实际连接过" in _html129
+                     and "v5.43" in _html129,
+                     str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
+
+# ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
+e = Env(pool=[US1, US2], dual=False); e.install()
+e.set_current(US1)
+e.state["current"]["session_start_ts"] = time.time() - 3600
+e.state["current"]["session_last_seen_ts"] = time.time()
+e.state["conn_stats"] = {}
+e.tun.ok_ips = {"203.0.113.22"}
+e.exit_map["default"] = {"status": "success", "query": "203.0.113.22",
+                         "countryCode": "US", "country": "United States",
+                         "isp": "Test ISP"}
+_ok130 = gc.connect_node({}, US2, track_switch=True)
+_cs130 = e.state.get("conn_stats") or {}
+_cur130 = e.state.get("current") or {}
+gc.disconnect()
+_cs130b = e.state.get("conn_stats") or {}
+results.append(check("W130 switch closes old session (manual_switch), new session starts; disconnect records",
+                     _ok130 is True
+                     and (_cs130.get("203.0.113.21") or {}).get("n") == 1
+                     and abs((_cs130.get("203.0.113.21") or {}).get("last_sec", 0) - 3600) <= 5
+                     and (_cs130.get("203.0.113.21") or {}).get("last_reason") == "manual_switch"
+                     and _cur130.get("ip") == "203.0.113.22"
+                     and abs(time.time() - float(_cur130.get("session_start_ts") or 0)) < 60
+                     and (_cs130b.get("203.0.113.22") or {}).get("last_reason") == "manual_disconnect"
+                     and e.state.get("current") is None,
+                     str((_cs130, _cur130, _cs130b))))
+
+# ---------------- W131: v5.43 — all-fail single closes once; dual-kept does not close ----------------
+e = Env(pool=[US1, US3], dual=False); e.install()
+e.set_current(US1)
+e.state["current"]["session_start_ts"] = time.time() - 600
+e.state["conn_stats"] = {}
+e.tun.ok_ips = set()
+_ok131 = gc.connect_node({}, US3, track_switch=True)
+import gc_tunnel as _gt131
+_gt131._mark_conn_failed("全部候选失败")
+_e131 = (e.state.get("conn_stats") or {}).get("203.0.113.21") or {}
+e = Env(pool=[US1, US3], dual=True); e.install()
+e.set_current(US1)
+e.state["current"]["session_start_ts"] = time.time() - 600
+e.state["conn_stats"] = {}
+e.tun.ok_ips = set(); e.tun.exit_ok_ips = set()
+_ok131d = gc.connect_node({}, US3, track_switch=True)
+results.append(check("W131 all-fail single-tunnel closes session once (mark_failed idempotent); dual-kept keeps session open",
+                     _ok131 is False and _e131.get("n") == 1
+                     and _e131.get("last_reason") == "all_candidates_failed"
+                     and _ok131d is False
+                     and not (e.state.get("conn_stats") or {})
+                     and not (e.state.get("current") or {}).get("session_closed"),
+                     str((_e131, e.state.get("conn_stats"), e.state.get("current")))))
+
+# ---------------- W132: v5.43 — auto-switch picks duration-best verified (same order as queue) ----------------
+e = Env(pool=[US1, US2, US3], dual=True); e.install()
+_now132 = time.time()
+e.state["mode"] = "auto"; e.state["cc"] = "US"; e.state["chain"] = ["US"]
+e.state["verify_status"] = {
+    "203.0.113.21": {"verified": True, "vt": _now132, "vms": 50, "mbps": 99,
+                     "vexit": "203.0.113.21"},
+    "203.0.113.22": {"verified": True, "vt": _now132, "vms": 60, "mbps": 50,
+                     "vexit": "203.0.113.22"},
+    "203.0.113.23": {"verified": True, "vt": _now132, "vms": 500, "mbps": 1,
+                     "vexit": "203.0.113.23"}}
+e.state["conn_stats"] = {
+    "203.0.113.21": {"n": 5, "total_sec": 1500, "max_sec": 600, "last_sec": 300,
+                     "last_end_ts": _now132, "last_reason": "health_fail"},
+    "203.0.113.23": {"n": 5, "total_sec": 36000, "max_sec": 10800, "last_sec": 7200,
+                     "last_end_ts": _now132, "last_reason": "manual_switch"}}
+e.set_current(US1)
+e.state["current"]["session_start_ts"] = _now132 - 1800
+e.tun.ok_ips = {"203.0.113.21", "203.0.113.22", "203.0.113.23"}
+e.tun.exit_ok_ips = {"203.0.113.21", "203.0.113.22", "203.0.113.23"}
+e.exit_map["default"] = {"status": "success", "query": "203.0.113.23",
+                         "countryCode": "US", "country": "United States",
+                         "isp": "Test ISP"}
+_ok132 = gc.connect_node({}, None, "US")
+results.append(check("W132 auto-switch tries duration-best verified first despite lowest speed",
+                     _ok132 is True
+                     and (e.state.get("current") or {}).get("ip") == "203.0.113.23",
+                     str((e.state.get("current"), e.events[-5:]))))
+
 
 
 print()
