@@ -112,6 +112,9 @@ def cooldown_sec_for_why(why, fails=0, local_fails=0, in_cc=False):
         return IPQC_COOLDOWN_SEC
     if why == "exit_country":
         return EXIT_COUNTRY_COOLDOWN_SEC
+    if why == "exit_country_unknown":
+        # v5.56：第二源无结果只降级——短冷却后重验，不长冷却误杀。
+        return 1800
     if why == "ipqc_unknown":
         return 1800
     if why == "blacklisted":

@@ -75,6 +75,9 @@ WHY_TEXT = {
     "exit_direct": "出口直连（本机路由）",
     # H6：隧道通但出口国家与节点国家不一致（错国出口不给徽标、不提交）。
     "exit_country": "出口国家不一致",
+    # v5.56：ip-api 判错国但第二源无结果（失败/限流/超时）——未确认，
+    # 只降级短冷却，不摘徽标长冷却、不触发切换。
+    "exit_country_unknown": "出口国家未确认（第二源无结果）",
     # H6：ipqc 连续未核验达到续期上限，徽标不再续（身份长期不明）。
     "ipqc_unknown": "ipqc 未核验（连续）",
     # M9：日志关键字细分类（此前 DNS/权限/TLS 等一律记节点无响应）。
@@ -93,12 +96,12 @@ LOCAL_WHYS = {"local_dev", "local_resource", "exit_service", "route_flip", "exit
 TRANSIENT_WHYS = {"node_noresponse", "exit_dns", "exit_tcp", "node_tls"}  # 暂时不行：连续 2 次才淘汰，TTL 缩到 30 分钟
 PERMANENT_WHYS = {"node_auth", "node_config"}  # 永久不行：1 次直接淘汰
 EVICT_AFTER_2_WHYS = {"node_refused"} | TRANSIENT_WHYS  # 连续 2 次失败才淘汰
-NEVER_EVICT_WHYS = LOCAL_WHYS | {"exit_timeout", "blacklisted", "exit_country", "ipqc_unknown"} | IPQC_WHYS  # 永不淘汰（本机/服务问题 + 出口太慢只降级 + ipqc/错国只摘徽标）
+NEVER_EVICT_WHYS = LOCAL_WHYS | {"exit_timeout", "blacklisted", "exit_country", "exit_country_unknown", "ipqc_unknown"} | IPQC_WHYS  # 永不淘汰（本机/服务问题 + 出口太慢只降级 + ipqc/错国只摘徽标）
 TRANSIENT_TTL_SEC = 1800  # 暂时失败重验 TTL（30 分钟）
 # v5.54：复验宽限——已验证节点复验失败一次（暂时/被拒/本机/出口太慢类）
 # 保留徽标到原 TTL 到期，5 分钟后复验，连续两次才摘；认证/配置/ipqc/
 # 拉黑类仍立即摘（身份或凭据问题不宽限）。
-GRACE_WHYS = EVICT_AFTER_2_WHYS | LOCAL_WHYS | {"exit_timeout"}
+GRACE_WHYS = EVICT_AFTER_2_WHYS | LOCAL_WHYS | {"exit_timeout", "exit_country_unknown"}  # v5.56 第二源无结果宽限保留徽标
 GRACE_RECHECK_SEC = 300
 
 
@@ -122,7 +125,7 @@ def _fail_counters(prev, verified, why, now=None):
                 "ipqc_fails": 0, "first_fail_ts": None}
     if why in LOCAL_WHYS:
         out["local_fails"] += 1
-    elif why in IPQC_WHYS or why in ("exit_country", "ipqc_unknown"):
+    elif why in IPQC_WHYS or why in ("exit_country", "exit_country_unknown", "ipqc_unknown"):
         # M9/H6：隧道已建通、出口已验到，只是身份不合格/错国/未核验
         # ——连通证据成立，节点侧连败清零（此前不重置，旧连败会让
         # 一次后续暂时失败就触发淘汰，连通证据被丢弃）。
@@ -727,8 +730,13 @@ def _verify_tunnel(ip, n, cfg, keep_up=False, speed=True):
                     and not exit_country_mismatch(n.get("cc"), _info2) \
                     and not is_oracle_exit(_info2):
                 info = _info2
-            else:
+            elif _info2 and _info2.get("status") == "success":
+                # 第二源确认错国（或确认 Oracle）：真错国，长冷却。
                 return (False, ms, info.get("query"), "exit_country", None)
+            else:
+                # v5.56：第二源无结果≠确认错国。只降级：短冷却、
+                # 徽标宽限保留、不记节点连败（见 GRACE_WHYS）。
+                return (False, ms, info.get("query"), "exit_country_unknown", None)
         if info and info.get("status") == "success":
             _ok = True
             _mbps = None
@@ -806,8 +814,9 @@ def fav_verify(cfg=None):
             _fav_verify_write(target_ip, False, ms, None, "exit_direct")  # H3 本机类
         elif info and info.get("status") == "success" \
                 and exit_country_mismatch(n.get("cc"), info):
-            # H6：错国出口不给徽标（与 _verify_tunnel 同口径）。
-            _fav_verify_write(target_ip, False, ms, info.get("query"), "exit_country")
+            # H6/v5.56：单源判错国未确认（fav 路径无第二源交叉），
+            # 只降级 exit_country_unknown，不长冷却误杀。
+            _fav_verify_write(target_ip, False, ms, info.get("query"), "exit_country_unknown")
         elif info and info.get("status") == "success":
             # v5.39：ipqc 第二关（只核验选定国；不通过摘徽标，未核验降级照常）。
             _cc_cfg = ((get_state() or {}).get("cc") or "").upper()
@@ -1114,6 +1123,8 @@ def _archive_probe_step(cfg, t_start=None, budget_sec=None, max_probed=None):
         return (0, 0)
     probed = 0
     revived = 0
+    _changed = {}   # v5.56 快照合并：本步改过的条目
+    _removed = []   # 复活出档案的条目
     _deadline = (now + float(budget_sec)) if budget_sec is not None else None
     for key, entry in cands:
         if probed >= batch:
@@ -1203,14 +1214,27 @@ def _archive_probe_step(cfg, t_start=None, budget_sec=None, max_probed=None):
             entry["why"] = why
             if exit_ip:
                 entry["last_exit"] = exit_ip
+        # v5.56：记录本步对快照的修改，结束时合并写回最新档案。
+        if key in data:
+            _changed[key] = entry
+        else:
+            _removed.append(key)
     if not probed:
         # H1：测 0 个不刷节流 last_step、不写档案（last_probe 也没打），
         # 下一轮立刻重试，不再被节流饿死。
         return (0, 0)
+    _total = len(data)
     try:
-        archive_prune(data, time.time())
-        save_archive(data)
-        archive_note_step(probed, revived, len(data), time.time(),
+        try:
+            _apply_step, = gc_common._bind("archive_apply_step")
+        except Exception:
+            _apply_step = None
+        if _apply_step is not None:
+            _total = _apply_step(_changed, _removed)
+        else:
+            archive_prune(data, time.time())
+            save_archive(data)
+        archive_note_step(probed, revived, _total, time.time(),
                           cc=cc_cfg, data=data)
     except Exception:
         pass

@@ -29,7 +29,7 @@ from gc_probe import ipqc_breaker_status, probe_node, _dev_table, _dev_mark, fav
 from gc_tunnel import _connect_node_impl, recover_no_active, reconcile_startup, _find_node_anywhere, Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, exit_check_second, slot_exit_check, slot_second_exit_check, close_all_gateway_conns, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, _upgrade_check, auto_chain, inbound_probe
 from gc_panel import esc, flag
 # v5.33：节点档案（进入口名空间，供 gc_nodes/gc_probe 经 gc_common._bind 取用）。
-from gc_archive import ARCHIVE_ENABLED, archive_enabled, source_down, archive_add, archive_add_many, archive_pick, load_archive, save_archive, archive_prune, archive_note_step, archive_panel_stats, archive_summary_text, archive_counts, archive_ready_count
+from gc_archive import ARCHIVE_ENABLED, archive_enabled, source_down, archive_add, archive_add_many, archive_pick, load_archive, save_archive, archive_prune, archive_note_step, archive_panel_stats, archive_summary_text, archive_counts, archive_ready_count, archive_apply_step
 
 # 共享补丁表指向本入口的命名空间：测试在 gc 上打的补丁，
 # 各模块函数通过 gc_common._bind 重绑定后即可看到。
@@ -445,6 +445,16 @@ document.querySelectorAll("[data-count]").forEach(function(el){
         em.textContent=d.emergency.text;
       }else{em.style.display="none";}
     }
+    // v5.56：顶部系统芯片轮询更新（此前无 id，永远首屏状态）。
+    if(d.system){setText("sys-chip-txt",d.system.text);}
+    // v5.56：ipqc 熔断横幅（熔断期出口降级未核验，开注册前能看见）。
+    var iq=document.getElementById("m-ipqc-breaker");
+    if(iq){
+      if(d.ipqc_breaker&&d.ipqc_breaker.open){
+        iq.style.display="";
+        iq.textContent="⚠ ipqc 核验熔断中（连续失败 "+(d.ipqc_breaker.fails||0)+" 次），出口暂时降级为未核验，注册前请等恢复";
+      }else{iq.style.display="none";}
+    }
     // v5.36：健康检查失败时立刻显示连接异常，不顶着过期“已连接”。
     if(d.health){
       var _failing=d.health.status==="failing";
@@ -560,6 +570,16 @@ def _archive_cc_count(cc):
         return 0
 
 
+def _system_status(st):
+    """顶部系统芯片口径（服务端渲染与轮询 API 共用，v5.56 芯片
+    加 id 轮询更新，此前无 id 永远显示首屏状态）。"""
+    _bad = ((st.get("health") or {}).get("status") in ("failing", "failed")
+            or (st.get("inbound") or {}).get("ok") is False
+            or register_mode_failed(st)
+            or bool((st.get("conn_failed") or {}).get("t")))
+    return {"bad": bool(_bad), "text": "异常" if _bad else "在线"}
+
+
 def _emergency_panel(st, nodes, cc_cfg, verified_n, vrec, probe):
     """v5.54：补货模式面板数据（_api_state 与服务端渲染共用）。
     构成口径：已验证=新鲜徽标（统一计数）；轮探通=选定国池内轮探 ok；
@@ -609,11 +629,25 @@ def _emergency_panel(st, nodes, cc_cfg, verified_n, vrec, probe):
     _next_txt = time.strftime("%H:%M", time.localtime(_next)) if _next else "马上"
     _comp = "已验证 %d / 轮探通 %d / 冷却中 %d / dead %d / 档案 %s %d" % (
         verified_n, _probe_ok, _cooling, _dead_n, cc_cfg, _arc_n)
-    _text = "%s %s已验证仅 %d 个 · 补货验证中（已持续 %s · 下次重试 %s）· %s" % (
-        "⚠" if verified_n == 0 else "补货中：", cc_cfg, verified_n, _dur, _next_txt, _comp)
+    # v5.56 名实相符：_next 是池内失败冷却最早到期，不是系统下次
+    # 干活时间（抓取/轮探/恢复都在这之前动）；无活动隧道时补货
+    # 验证根本没跑（守卫挡住），横幅明说等待重连、补货暂停。
+    _tun_active = True
+    try:
+        if getattr(TUNNEL, "is_dual", False):
+            _tun_active = TUNNEL.active_slot() is not None
+        else:
+            _tun_active = bool(st.get("current"))
+    except Exception:
+        _tun_active = bool(st.get("current"))
+    _phase = "补货验证中" if _tun_active else "等待重连，补货暂停"
+    _text = "%s %s已验证仅 %d 个 · %s（已持续 %s · 冷却最早到期 %s）· %s" % (
+        "⚠" if verified_n == 0 else "补货中：", cc_cfg, verified_n, _phase, _dur, _next_txt, _comp)
     return {"active": True, "cc": cc_cfg, "verified_n": verified_n,
             "level": _em["level"], "elapsed_sec": _elapsed,
-            "next_retry": _next_txt, "composition": _comp, "text": _text,
+            "next_retry": _next_txt, "cooldown_next": _next_txt,
+            "tunnel_active": _tun_active,
+            "composition": _comp, "text": _text,
             "probe_ok": _probe_ok, "cooling": _cooling, "dead": _dead_n,
             "archive_cc": _arc_n}
 
@@ -717,7 +751,7 @@ def _ticker_text(st, tun_s, tick_cur, counts, cc_cfg, pool_n, cc_all):
     _label = ("%s已验证" % cc_cfg) if cc_cfg else "全池已验证"
     return ("● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; %s %d 个（冷备 %d 个可切换）"
             " &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; %s"
-            " &nbsp;·&nbsp; <b>CN-GK v5.55</b>") % (
+            " &nbsp;·&nbsp; <b>CN-GK v5.56</b>") % (
         esc(tun_s), tick_cur, _label, counts["selected"], counts["cold"],
         pool_n, cc_all, esc(next_probe_text(
             st, emergency=bool(cc_cfg and emergency_status(st, cc_cfg, counts["selected"])))))
@@ -1049,7 +1083,7 @@ def _api_state():
         _arc_txt = archive_summary_text(_arc)
     except Exception:
         _arc = {"count": 0, "revived_today": 0, "rate": None, "source_down": False, "source_since": None}
-        _arc_txt = "档案 %s 0 · 其他国家 0 · 今日复活(%s) 0/0 · 可立即重测 0 · 源头正常" % (_cc_cfg or "—", _cc_cfg or "—")
+        _arc_txt = "档案 %s 0 · 其他国家 0 · 今日复活(%s) 0/— · 可立即重测 0 · 源头正常" % (_cc_cfg or "—", _cc_cfg or "—")
     # v5.34：出站稳定率 + 入站状态 + 连接失效标记（与 do_GET 同口径，供 3 秒轮询）。
     _es = st.get("exit_stability") or {}
     _inb = st.get("inbound") or {}
@@ -1074,7 +1108,10 @@ def _api_state():
         "connected": bool(cur),
         "tunnel_active": _tun_active,
         "tunnel_warn": ("有当前记录但无活动隧道，正在恢复" if cur and not _tun_active else ""),
-        "ipqc_breaker": (st.get("ipqc_breaker") or ipqc_breaker_status()),
+        # v5.56：ipqc 熔断 open 永远现算（state 里的 open 会过期说谎），
+        # 面板有专门横幅，熔断期开注册钉未核验出口能看见。
+        "ipqc_breaker": ipqc_breaker_status(),
+        "system": _system_status(st),
         "blacklist_meta": {"count": len(_bl_entries), "max": 200,
                            "full": len(_bl_entries) >= 200},
         "supervisor_stale": heartbeat_stale(
@@ -1347,12 +1384,8 @@ class Panel(BaseHTTPRequestHandler):
         if register_mode(st):
             mode_chip = "注册模式 · " + mode_chip
         # v5.36：系统状态如实显示——健康失败/入口不通/连接失效时不写死“在线”。
-        _sys_bad = ((st.get("health") or {}).get("status") in ("failing", "failed")
-                    or (st.get("inbound") or {}).get("ok") is False
-                    or register_mode_failed(st)
-                    or bool((st.get("conn_failed") or {}).get("t")))
-        _sys_txt = "异常" if _sys_bad else "在线"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.55</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        _sys_txt = _system_status(st)["text"]
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.56</div></div><div class=sys-right><span class=sys-chip>● 系统 <b id=sys-chip-txt>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1697,6 +1730,14 @@ class Panel(BaseHTTPRequestHandler):
             emergency_html = "<div class='alert sw %s' id=m-emergency>%s</div>" % (_em_cls, esc(_emerg["text"]))
         else:
             emergency_html = "<div id=m-emergency style='display:none'></div>"
+        # v5.56：ipqc 熔断横幅（服务端首屏与轮询同口径，现算 open）。
+        _iqb = ipqc_breaker_status()
+        if _iqb.get("open"):
+            ipqc_html = ("<div class='alert sw sw-ing' id=m-ipqc-breaker>"
+                         "⚠ ipqc 核验熔断中（连续失败 %d 次），出口暂时降级为未核验，"
+                         "注册前请等恢复</div>" % int(_iqb.get("fails") or 0))
+        else:
+            ipqc_html = "<div id=m-ipqc-breaker style='display:none'></div>"
         hist = get_history()
         likeset = set(st.get("likes", []))
 
@@ -1864,8 +1905,8 @@ class Panel(BaseHTTPRequestHandler):
         <div class=frow><a href='%s/?cc=%s&meas=0'>全部节点</a> · <a href='%s/?cc=%s&ver=1&meas=0'>可切换</a></div></div></details>""" % (
             esc(_sel_cc or "未选"), "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
-        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.55</div>"
-        self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + emergency_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
+        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.56</div>"
+        self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + emergency_html + ipqc_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
 
     def do_POST(self):
         base = "/" + self.cfg["panel_path"]
@@ -2384,9 +2425,26 @@ def main():
         _tracemalloc_start()
         # v5.32：开 malloc_trim 后台线程（每 60 秒还一次空闲堆内存；堆保留修复其一）。
         _malloc_trim_start()
-        # v5：先初始化策略路由（双隧道可用性）；失败则回落单隧道（setup_dual 内记事件）
+        # v5.56 高1：先对账认槽、setup 时 preserve 当前 dev 路由——
+        # 此前 setup_dual 无条件把两表 clear 成 blackhole，随后
+        # reconcile 查路由已被自己清掉，每次重启必断网重连。
+        # current.dev 设备还在就 preserve 它（setup 内 set_route+
+        # activate），reconcile 再核进程/路由/出口决定恢复或清理。
+        _preserve_dev = None
         try:
-            if hasattr(TUNNEL, "setup_dual"): TUNNEL.setup_dual()
+            _cur_pre = (get_state().get("current") or {})
+            _dev_pre = (_cur_pre.get("dev") or "").strip()
+            if _dev_pre in (TUN_DEV_A, TUN_DEV_B) and os.path.exists(
+                    "/sys/class/net/" + _dev_pre):
+                _preserve_dev = _dev_pre
+        except Exception:
+            _preserve_dev = None
+        try:
+            if hasattr(TUNNEL, "setup_dual"):
+                try:
+                    TUNNEL.setup_dual(preserve_dev=_preserve_dev)
+                except TypeError:
+                    TUNNEL.setup_dual()
         except Exception as ex:
             print("[serve] setup_dual error:", ex, flush=True)
         # 启动对账：state 记着已连接、但两条 tun 设备都不在 = 关机/重启前的残影连接，

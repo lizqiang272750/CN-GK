@@ -49,6 +49,7 @@
 档案里只存 VPN Gate 节点的公开数据，不碰 SOCKS 密码与 VLESS UUID。
 """
 import base64
+import copy
 import json
 import os
 import threading
@@ -180,8 +181,28 @@ def _archive_invalidate():
 
 
 def load_archive():
+    """v5.56 高5：返回深拷贝快照。调用方（档案步锁外逐个改 entry、
+    面板统计迭代、隧道候选迭代）不再共享缓存 dict 本身，消除
+    dictionary changed size during iteration 与收录刷新清零竞态。
+    档案步的修改经 archive_apply_step 合并写回，不整表覆盖。"""
     with _ARCHIVE_LOCK:
-        return _load_archive_locked()
+        return copy.deepcopy(_load_archive_locked())
+
+
+def archive_apply_step(changed, removed):
+    """档案步合并写回：锁内重读最新档案，只应用本步测过的条目
+    修改/复活删除，再修剪保存。期间并发收录的新条目不被覆盖。
+    changed={key: entry}，removed=[key]。返回合并后档案总数。"""
+    with _ARCHIVE_LOCK:
+        data = _load_archive_locked()
+        for _k, _v in (changed or {}).items():
+            if _k in data and isinstance(_v, dict):
+                data[_k] = copy.deepcopy(_v)
+        for _k in (removed or []):
+            data.pop(_k, None)
+        archive_prune(data, time.time())
+        _save_archive_locked(data)
+        return len(data)
 
 
 def _load_archive_locked():
@@ -205,9 +226,17 @@ def _load_archive_locked():
             raise ValueError("archive root not a dict")
         data = {k: v for k, v in data.items() if isinstance(v, dict)}
     except Exception as ex:
+        # v5.56 高4：档案损坏走与 load_json 相同的隔离逻辑——原文件
+        # 改名保留（或隔离失败进拒写名单），绝不返回空档案后被下一次
+        # save_archive 覆盖清零。隔离后原路径不存在，后续保存是新建，
+        # 损坏原件留在 .corrupt.* 可人工恢复。
         if c.get("warned") != key:
-            print("[archive] 档案文件损坏或无法解析（%s），已重建空档案继续跑" % ex, flush=True)
+            print("[archive] 档案文件损坏或无法解析（%s），隔离保留原文件" % ex, flush=True)
             c["warned"] = key
+        try:
+            gc_common._quarantine_corrupt(path, ex)
+        except Exception:
+            pass
         data = {}
     c["data"] = data
     c["mtime"], c["size"] = key
@@ -606,8 +635,9 @@ def _archive_add_many_locked(nodes):
         data = load_archive()
         now = time.time()
         _sel_cc, _sel_since = _selected_since(now)
-        if not _sel_cc:
-            return 0  # 未选国家/全球模式：暂停收录
+        # v5.56：全球模式暂停“新”收录，但带归属戳的节点离池仍进
+        # 原归属分区（此前直接 return 0 把它们丢了，与归属戳注释矛盾）。
+        # archive_eligible_cc 在 sel 为空时只认归属戳，正好此口径。
         n = 0
         for node in nodes:
             if not isinstance(node, dict) or not node.get("ip"):
@@ -668,8 +698,20 @@ def archive_note_step(probed, revived, count, now, cc=None, data=None):
                 arc["revived_today"] = 0
                 arc["probed_today"] = 0
                 arc["today_by_cc"] = {}
-            arc["revived_today"] = int(arc.get("revived_today") or 0) + int(revived)
-            arc["probed_today"] = int(arc.get("probed_today") or 0) + int(probed)
+                arc["today_probed_unknown"] = False
+            # v5.56 旧计数迁移：旧版只有 revived_today 分子、probed_today
+            # 为 0/缺失（面板显示 6/0）。首次新计数时把旧分子种子进
+            # today_by_cc，分母标 unknown（今日内显示 —，不编造分母，
+            # 分子也不跳变消失）；跨天自动重置。
+            _legacy_rev = int(arc.get("revived_today") or 0)
+            _legacy_probed = int(arc.get("probed_today") or 0)
+            _tbc0 = arc.get("today_by_cc") if isinstance(arc.get("today_by_cc"), dict) else {}
+            if _legacy_rev and not _legacy_probed and not _tbc0 and (cc or "").upper():
+                _tbc0[(cc or "").upper()] = {"probed": 0, "revived": _legacy_rev}
+                arc["today_by_cc"] = _tbc0
+                arc["today_probed_unknown"] = True
+            arc["revived_today"] = _legacy_rev + int(revived)
+            arc["probed_today"] = _legacy_probed + int(probed)
             _cc = (cc or "").upper()
             if _cc:
                 _tbc = arc.get("today_by_cc") if isinstance(arc.get("today_by_cc"), dict) else {}
@@ -719,10 +761,15 @@ def archive_panel_stats():
     if _same_day and _ent is not None:
         revived_today = int(_ent.get("revived") or 0)
         probed_today = int(_ent.get("probed") or 0)
+        if arc.get("today_probed_unknown"):
+            probed_today = None  # v5.56 旧分子无分母：显示 — 不编造
     elif _same_day and not _tbc:
-        # 旧计数器（无按国记录）：今日数就是当时选定国的，照用。
+        # 旧计数器（无按国记录）：今日数就是当时选定国的，照用；
+        # 分母缺失（0 且分子>0）显示 —，不再 6/0。
         revived_today = int(arc.get("revived_today") or 0)
         probed_today = int(arc.get("probed_today") or 0)
+        if revived_today and not probed_today:
+            probed_today = None
     else:
         revived_today = 0
         probed_today = 0
@@ -793,7 +840,8 @@ def archive_summary_text(s=None):
     if not _cc:
         return "档案 未选国家（暂停收录/复活）· 其他国家 %d · 今日复活 — · 可立即重测 0 · %s" % (
             s.get("other_n") or s.get("count") or 0, src)
-    return "档案 %s %d · 其他国家 %d · 今日复活(%s) %d/%d · 可立即重测 %d · %s" % (
+    _probed_txt = "—" if not s.get("probed_today") else str(s.get("probed_today"))
+    return "档案 %s %d · 其他国家 %d · 今日复活(%s) %d/%s · 可立即重测 %d · %s" % (
         _cc, s.get("sel_n") or 0, s.get("other_n") or 0, _cc,
-        s.get("revived_today") or 0, s.get("probed_today") or 0,
+        s.get("revived_today") or 0, _probed_txt,
         s.get("ready") or 0, src)

@@ -290,10 +290,10 @@ class DualTunnel:
         if not ok:
             add_event("双隧道不可用（策略路由未就绪），回落单隧道模式")
         return self.dual_available
-    def start(self, n):
+    def start(self, n, timeout=15):
         """单隧道语义（回落/兼容用）：停掉全部，在主槽上建新隧道并激活。返回 bool。"""
         self.stop()
-        ok, _reason = self.slot_a.start(n)
+        ok, _reason = self.slot_a.start(n, timeout=max(3, timeout))
         if not ok: return False
         if getattr(self.router, "available", False):
             # v5.2: 路由跟随隧道，不跟随 dual 开关。dual_available 曾因空闲槽
@@ -322,7 +322,7 @@ class DualTunnel:
             self.router.clear_route(slot.dev)
         if was_active:
             self.active = None
-    def start_idle(self, n):
+    def start_idle(self, n, timeout=15):
         """在空闲槽上建新隧道，不碰活动槽。返回 (slot, ok, reason)。
         v5.13：隧道起来后立即把该槽的策略表默认路由指向它——否则空闲槽的表
         是 blackhole（启动时置的基线，停槽时也会清掉），出口检查（DNS/TCP
@@ -347,7 +347,7 @@ class DualTunnel:
                     return (idle, False, "busy")
         except Exception:
             pass
-        ok, reason = idle.start(n)
+        ok, reason = idle.start(n, timeout=max(3, timeout))
         if ok:
             _router = getattr(self, "router", None)
             if _router is not None:
@@ -361,19 +361,20 @@ class DualTunnel:
                     self.stop_slot(idle)
                     return (idle, False, "dev")
         return (idle, ok, reason)
-    def verify_slot(self, slot, cfg):
+    def verify_slot(self, slot, cfg, timeout=8):
         """经该槽的验证标记直接验出口（不走网关、不扰动主路由）。返回 (dict 或 None, 失败原因码或 None)。
         v5.6 修正：旧代码把 cfg（dict）原样传给 slot_exit_check(dev, timeout=12)
         的 timeout 形参，socket.settimeout(dict) 抛 TypeError 被吞掉，导致备用
         隧道验证恒返回 None——已连接状态下的一切切换都在验出口这步失败，
         这就是 2026-11-30 用户点切换一直卡“切换中”然后失败的直接原因。
-        cfg 在此不再使用（保留签名以兼容调用方与测试替身），超时用固定 8 秒。
+        cfg 在此不再使用（保留签名以兼容调用方与测试替身），超时默认 8 秒，
+        v5.56 单候选 deadline 时调用方按剩余预算收缩。
         v5.9：失败分阶段返回原因码（见 slot_exit_check）。"""
-        return slot_exit_check(slot.dev, 8)
-    def verify_slot_second(self, slot, cfg=None):
+        return slot_exit_check(slot.dev, max(2, timeout))
+    def verify_slot_second(self, slot, cfg=None, timeout=6):
         """H4/H6：经该槽用第二出口源（ipinfo）交叉验证，返回 dict 或 None。
         只在 ip-api 失败/国家不一致时由调用方触发，控制请求量。"""
-        info, _why = slot_second_exit_check(slot.dev, 6)
+        info, _why = slot_second_exit_check(slot.dev, max(2, timeout))
         return info
     def speed_test(self, slot, size=SPEED_TEST_SIZE, timeout=SPEED_TEST_TIMEOUT_SEC):
         """在该槽隧道上测速（验证通过后调用，隧道还连着时测）。返回 Mbps 或 None。
@@ -1732,6 +1733,27 @@ def _connect_node_impl(cfg, target, cc_hint="", track_switch=False, exclude_ip=N
     _end_reason = end_reason or ("manual_switch" if target is not None else "auto_switch")
     def _over_budget():
         return (time.time() - _t_start) > SWITCH_BUDGET_SEC
+    # v5.56 单候选总 deadline：单候选上限 45 秒且不超整轮 60 秒预算，
+    # 各阶段（建隧道/验出口/第二源/翻转复查）超时按剩余收缩，
+    # 此前预算只在候选之间查，队首慢候选可持续 1-2 分钟占锁。
+    _CAND_BUDGET_SEC = 45
+    def _cand_left(t0):
+        return max(1.0, min(_CAND_BUDGET_SEC - (time.time() - t0),
+                            SWITCH_BUDGET_SEC - (time.time() - _t_start)))
+    def _call_timeout(fn, *args, **kw):
+        """带 timeout kwarg 调用；旧替身签名不认 timeout 时回落无参
+        （inspect 判签名，不靠 TypeError 捕获，避免内部 TypeError 重跑）。"""
+        if "timeout" in kw:
+            try:
+                import inspect as _inspect
+                _params = _inspect.signature(fn).parameters
+                if "timeout" not in _params and not any(
+                        v.kind == _inspect.Parameter.VAR_KEYWORD
+                        for v in _params.values()):
+                    kw.pop("timeout", None)
+            except (ValueError, TypeError):
+                pass
+        return fn(*args, **kw)
     _vs0 = get_state().get("verify_status", {}) or {}
     # v5.46：已验证口径与面板冷备队列统一——选定国徽标 30 分钟、他国 2 小时。
     # 旧口径一律 2 小时，选定国徽标已过期（面板队列里没有）的节点仍可能被
@@ -2158,13 +2180,14 @@ def _connect_node_impl(cfg, target, cc_hint="", track_switch=False, exclude_ip=N
                     add_event("已验证节点均不可用，已回落全局排行")
             add_event("✓ 已连接 %s，出口 %s (%s, %s)" % (n["ip"], info.get("query"), info.get("country"), info.get("isp") or ""))
         _single_attempted = [False]  # 真试过单隧道=旧隧道已被停（全失败清 current 用）
-        def _second_via_gateway():
+        def _second_via_gateway(t0=None):
             try:
                 _fn, = gc_common._bind("exit_check_second")
             except Exception:
                 _fn = exit_check_second
             try:
-                return _fn(cfg, timeout=6)
+                _to = min(6, _cand_left(t0)) if t0 else 6
+                return _fn(cfg, timeout=_to)
             except Exception:
                 return None
         def _validate_exit(n, info, t0, oracle_why="exit_direct", crosscheck=None):
@@ -2192,9 +2215,18 @@ def _connect_node_impl(cfg, target, cc_hint="", track_switch=False, exclude_ip=N
                         and not is_oracle_exit(_info2) \
                         and not is_blacklisted(n["ip"], _info2.get("query")):
                     info = _info2
-                else:
+                elif _info2 and _info2.get("status") == "success":
+                    # 第二源确认错国：真错国，摘徽标长冷却。
                     _fail_note("exit_country", "出口国家不一致", _ms, stage="exit")
                     return (None, "exit_country")
+                else:
+                    # v5.56：第二源无结果只降级——不提交（国家未确认）
+                    # 但不摘徽标、不长冷却（invalidate=False，短冷却
+                    # 由验证侧 exit_country_unknown 口径处理）。
+                    _fail_note("exit_country_unknown",
+                               "出口国家未确认（第二源无结果），未切换",
+                               _ms, stage="exit", invalidate=False)
+                    return (None, "exit_country_unknown")
             if target is None and not _ipqc_bypass[0]:
                 _sel = (get_state().get("cc") or "").upper() or _sel_cc0
                 if _sel and (n.get("cc") or "").upper() == _sel:
@@ -2213,7 +2245,8 @@ def _connect_node_impl(cfg, target, cc_hint="", track_switch=False, exclude_ip=N
             _single_attempted[0] = True
             add_event("尝试连接 %s (%s, %s:%s/%s)…" % (n["ip"], n["cc"], n.get("remote_host") or n["ip"], n.get("port"), n.get("proto")))
             t0 = time.time()
-            ok = TUNNEL.start(n)
+            ok = _call_timeout(TUNNEL.start, n,
+                               timeout=min(15, _cand_left(t0)))
             ms = round((time.time() - t0) * 1000)
             if not ok:
                 hist_update(node_key(n), False); add_event("✗ %s 隧道建立失败" % n["ip"])
@@ -2223,7 +2256,7 @@ def _connect_node_impl(cfg, target, cc_hint="", track_switch=False, exclude_ip=N
                 _why_s = _build_why(_slot_s, "node") if _slot_s is not None else None
                 _fail_note(_why_s, WHY_TEXT.get(_why_s, "隧道建立失败"),
                            ms, stage="start"); return False
-            info = exit_check(cfg)
+            info = exit_check(cfg, timeout=min(12, _cand_left(t0)))
             if not info or info.get("status") != "success":
                 hist_update(node_key(n), False); add_event("✗ %s 出口验证失败" % n["ip"])
                 TUNNEL.stop()
@@ -2233,7 +2266,7 @@ def _connect_node_impl(cfg, target, cc_hint="", track_switch=False, exclude_ip=N
             # v5.25 Oracle 语义保留：单隧道网关出口是 E2=路由没生效，
             # 停新隧道走回落恢复上网，不提交。
             info, _rej = _validate_exit(n, info, t0, oracle_why="route_flip",
-                                        crosscheck=_second_via_gateway)
+                                        crosscheck=lambda: _second_via_gateway(t0))
             if _rej:
                 hist_update(node_key(n), False)
                 add_event("✗ %s %s，未切换" % (n["ip"], _fail["text"]))
@@ -2264,7 +2297,8 @@ def _connect_node_impl(cfg, target, cc_hint="", track_switch=False, exclude_ip=N
                 ms = round((time.time() - t0) * 1000)
                 add_event("空闲槽已预热 %s，直接验出口" % n["ip"])
             else:
-                slot, ok, reason = TUNNEL.start_idle(n)
+                slot, ok, reason = _call_timeout(
+                    TUNNEL.start_idle, n, timeout=min(15, _cand_left(t0)))
                 ms = round((time.time() - t0) * 1000)
                 if not ok:
                     hist_update(node_key(n), False)
@@ -2313,14 +2347,17 @@ def _connect_node_impl(cfg, target, cc_hint="", track_switch=False, exclude_ip=N
             _st = get_state()
             _st["standby"] = {"dev": slot.dev, "ip": n["ip"], "cc": n["cc"], "status": "verifying"}
             set_state(_st)
-            info, _why = TUNNEL.verify_slot(slot, cfg)
+            info, _why = _call_timeout(TUNNEL.verify_slot, slot, cfg,
+                                       timeout=min(8, _cand_left(t0)))
             if info and info.get("status") == "success":
                 # H6 翻转前统一校验：拉黑/Oracle/出口国家/选定国 ipqc，
                 # 此前双隧道只查拉黑，错国/Oracle 出口能翻转提交。
                 _second_fn = getattr(TUNNEL, "verify_slot_second", None)
                 info, _rej = _validate_exit(
                     n, info, t0, oracle_why="exit_direct",
-                    crosscheck=(lambda: _second_fn(slot, cfg)) if _second_fn else None)
+                    crosscheck=(lambda: _call_timeout(
+                        _second_fn, slot, cfg,
+                        timeout=min(6, _cand_left(t0)))) if _second_fn else None)
                 if _rej:
                     hist_update(node_key(n), False)
                     add_event("✗ %s %s，未切换（备用隧道，未影响当前连接）"
@@ -2354,16 +2391,16 @@ def _connect_node_impl(cfg, target, cc_hint="", track_switch=False, exclude_ip=N
                 _st = get_state(); _st["standby"] = None; set_state(_st)
                 _fail_note(None, "路由切换失败", round((time.time() - t0) * 1000), stage="flip", invalidate=False)
                 return False
-            _gw = exit_check(cfg)
+            _gw = exit_check(cfg, timeout=min(12, _cand_left(t0)))
             # v5.36/H4/H6：切后闭环复查——拿不到结果先短超时复查，
             # 再第二源交叉验证；两源都无结果时不再无条件提交：
             # 旧隧道入口健康就回滚保旧（新隧道虽在空闲槽验通，主标记
             # 路径未被证明），旧隧道已死/无旧槽才提交新隧道（空闲槽
             # 验证是证据，回滚到死节点更差），健康检查随后纠正。
             if not (_gw and _gw.get("status") == "success"):
-                _gw = exit_check(cfg, timeout=5)
+                _gw = exit_check(cfg, timeout=min(5, _cand_left(t0)))
             if not (_gw and _gw.get("status") == "success"):
-                _gw = _second_via_gateway()
+                _gw = _second_via_gateway(t0)
             _mismatch = False
             _mismatch_why = "route_flip"
             if _gw and _gw.get("status") == "success":
@@ -2672,6 +2709,11 @@ def recover_no_active(cfg, st=None, reason="无活动隧道"):
     st = st or get_state()
     if register_mode(st):
         return False
+    # v5.56 高2：手动断开标记优先于一切自动恢复（此前只在 manual
+    # 无目标时生效，auto/fixed-country 点断开 30 秒内自动连回）。
+    # 手动点名连接会清 user_disconnected 并记 manual_pick，不受影响。
+    if st.get("user_disconnected") and not manual_pick_ip(st):
+        return False
     mode = st.get("mode", "manual")
     cur = st.get("current") or {}
     _retry = st.get("recover_retry") if isinstance(st.get("recover_retry"), dict) else {}
@@ -2729,10 +2771,15 @@ def reconcile_startup(cfg):
     st = get_state()
     cur = st.get("current") or {}
     _reg = register_mode(st)
-    # 找存在的 tun 设备
+    # 找存在的 tun 设备。v5.56 高1：优先认 current.dev（此前取第一个
+    # 存在的设备，空闲槽残留设备会认错隧道）；current.dev 不在时
+    # 才按 A/B/单隧道顺序找。
     _dev = None
-    for _d in (TUN_DEV_A, TUN_DEV_B, TUN_DEV):
-        if os.path.exists("/sys/class/net/" + _d):
+    _cur_dev = (cur.get("dev") or "").strip()
+    _dev_order = ([_cur_dev] if _cur_dev else []) + \
+        [d for d in (TUN_DEV_A, TUN_DEV_B, TUN_DEV) if d != _cur_dev]
+    for _d in _dev_order:
+        if _d and os.path.exists("/sys/class/net/" + _d):
             _dev = _d
             break
     if not cur.get("ip"):
@@ -2781,6 +2828,11 @@ def reconcile_startup(cfg):
             _exit_ok = bool(_exit_info and _exit_info.get("status") == "success"
                             and not is_oracle_exit(_exit_info))
             if _exit_ok and _reg and _exit_info.get("query") != _reg.get("exit_ip"):
+                _exit_ok = False
+            # v5.56 高1：出口 IP 与 current 记录核对——设备还在但出口
+            # 已不是记录的那个（认错槽/隧道已换），不恢复冒充原连接。
+            _cur_exit_ip = ((cur.get("exit") or {}).get("ip") or "").strip()
+            if _exit_ok and _cur_exit_ip and _exit_info.get("query") != _cur_exit_ip:
                 _exit_ok = False
         except Exception:
             _exit_ok = False
@@ -2837,11 +2889,17 @@ def reconcile_startup(cfg):
             _st["dual"]["active_dev"] = None
         if register_mode(_st):
             _rm = dict(_st.get("register_mode") or {})
+            # v5.56 高3：判定认 status=="failed"（此前写 failed=True
+            # 字段写错，健康首轮前网关不 fail-closed、面板不显失效）。
+            _rm["status"] = "failed"
             _rm["failed"] = True
+            _rm["fail_reason"] = "重启后隧道未恢复"
             _rm["failed_reason"] = "重启后隧道未恢复"
             _st["register_mode"] = _rm
         return True
     gc_common.update_state(_mut_bad)
+    try: register_marker_sync(get_state())  # v5.56 同步独立标记文件
+    except Exception: pass
     add_event("启动对账：残影 current（%s）设备/进程/路由/出口不齐，已清理，等待恢复"
               % cur["ip"])
     return "cleared"
@@ -2864,6 +2922,11 @@ def disconnect(panel_gen=None):
                 clear_manual_pick(st)
                 st["current"] = None; st["standby"] = None
                 st["conn_failed"] = None
+                # v5.56：手动断开清 health，顶部系统芯片不再挂“异常”
+                # 到下次连上（断开是用户意图，不是故障）。
+                st["health"] = {"status": "ok", "fail_count": 0,
+                                "t": time.strftime("%H:%M:%S")}
+                st["fail_count"] = 0
                 st["user_disconnected"] = True  # H2 手动断开不自动恢复
                 if isinstance(st.get("dual"), dict): st["dual"]["active_dev"] = None
                 return True
@@ -2914,11 +2977,13 @@ def health_loop(cfg):
            "last_dual_retry": time.time()}
     while True:
         heartbeat("health")
-        time.sleep(30)
+        # v5.56 高1：首轮立即跑（此前先 sleep 30 秒，重启断网后
+        # 恢复试连要等半分钟，期间验证/档案/预热全停）。
         try:
             _health_tick(cfg, ctx)
         except Exception as ex:
             print("[health] error:", ex, flush=True)
+        time.sleep(30)
 
 
 # v5.10：当前节点断开原因码（方案第 1.3 节）。
@@ -2947,8 +3012,13 @@ def _diagnose_disconnect(cur, cfg):
         _slot = TUNNEL.active_slot() if hasattr(TUNNEL, "active_slot") else None
         _log = p(_slot.log_name) if _slot is not None and getattr(_slot, "log_name", None) else None
         if _log and os.path.exists(_log):
+            # v5.56：seek 尾读 8KB（长连数周日志几十 MB，此前全量
+            # 读入内存再切片，E2 1GB 是真风险）。
             with open(_log, "rb") as f:
-                _log_text = f.read()[-8000:].decode("utf-8", "replace")
+                f.seek(0, os.SEEK_END)
+                _sz = f.tell()
+                f.seek(max(0, _sz - 8000))
+                _log_text = f.read(8000).decode("utf-8", "replace")
     except Exception:
         _log_text = ""
     _low = _log_text.lower()
@@ -3480,6 +3550,8 @@ def _health_tick(cfg, ctx):
         except Exception:
             pass
     if not cur:
+        if st.get("user_disconnected") and not manual_pick_ip(st):
+            return  # v5.56 高2：手动断开不自动连回（auto 分支同口径）
         if st.get("mode") == "auto":
             # M8：无 current 时 auto 不再每 30 秒全候选重试——失败
             # 退避 30→60→120→240→300 秒封顶，成功清零。退避状态
@@ -3753,8 +3825,16 @@ def _health_tick(cfg, ctx):
                         _info_w2 = _second_w(cfg, timeout=6)
                     except Exception:
                         _info_w2 = None
-                    if _info_w2 and _info_w2.get("status") == "success" \
-                            and not exit_country_mismatch(_cur_w.get("cc"), _info_w2):
+                    if not (_info_w2 and _info_w2.get("status") == "success"):
+                        # v5.56：第二源无结果≠确认错国，只降级不切换
+                        # （此前无结果也走切换，ipinfo 限流会误杀当前）。
+                        if _st_w.get("exit_country_noted") != _ex_w.get("ip"):
+                            _st_w6 = get_state()
+                            _st_w6["exit_country_noted"] = _ex_w.get("ip")
+                            set_state(_st_w6)
+                            add_event("出口国家未确认（ip-api %s，第二源无结果），"
+                                      "只降级不切换" % info.get("countryCode"))
+                    elif not exit_country_mismatch(_cur_w.get("cc"), _info_w2):
                         _st_w2 = get_state()
                         _st_w2["exit_country_streak"] = None
                         set_state(_st_w2)
