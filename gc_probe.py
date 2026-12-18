@@ -513,6 +513,15 @@ def _ipqc_unknown_cap(prev, verified, why, ipqc):
         return (verified, why, streak)
     if not verified:
         return (verified, why, streak)
+    # v5.58：unknown 续期计数按验证节奏（约 10 分钟一次）计——
+    # 健康检查 30 秒一轮写徽标时不能把 3 次上限 2 分钟刷爆，
+    # 当前节点健康却被 ipqc_unknown 摘徽标、计数少 1。
+    try:
+        _prev_vt = float(prev.get("vt") or 0)
+    except Exception:
+        _prev_vt = 0
+    if _prev_vt and time.time() - _prev_vt < 540 and prev.get("verified") is True:
+        return (verified, why, streak)
     streak += 1
     if streak > IPQC_UNKNOWN_MAX_RENEW:
         return (False, "ipqc_unknown", streak)
@@ -1499,8 +1508,14 @@ def verify_round(cfg=None, limit=None):
         gc_common.update_state(_mut_em)
     except Exception:
         pass
+    # v5.58：当前节点不在空闲槽重复复验——同一服务器第二条隧道
+    # 本就不可靠（重复连接被拒/丢包），失败还会宽限到期摘掉当前
+    # 徽标，面板计数与队列对不上；当前节点的新鲜度由健康检查
+    # （真实出口+ipqc）续徽标证明，比空闲槽复验更强。名额让给
+    # 冷备/补货候选。
     cands = [n for n in nodes
-             if _cand_ok(n) and _stale(n["ip"], _ttl_for(n), _in_cc(n))
+             if n["ip"] != cur_ip
+             and _cand_ok(n) and _stale(n["ip"], _ttl_for(n), _in_cc(n))
              # H7：按节点+已知出口双过滤（出口拉黑、节点 IP 未拉黑也不验）
              and not is_blacklisted(n["ip"], _last_entry(n["ip"]).get("vexit"))
              and (not cc_cfg or _in_cc(n))]
@@ -1518,7 +1533,8 @@ def verify_round(cfg=None, limit=None):
                           for n in nodes)
         if not _has_usable:
             _fb = [n for n in nodes
-                   if _cand_ok(n) and _stale(n["ip"], _ttl_for(n))
+                   if n["ip"] != cur_ip
+                   and _cand_ok(n) and _stale(n["ip"], _ttl_for(n))
                    and not is_blacklisted(n["ip"], _last_entry(n["ip"]).get("vexit"))
                    and not _in_cc(n)]
             if _fb:
@@ -1620,7 +1636,9 @@ def verify_round(cfg=None, limit=None):
     # 正常期档案到期时主验证留 2 个名额给档案（预算保留，不被吃光）；
     # 档案没到期/没候选时主验证用满 8 个，不浪费。
     _arc_first = bool(_emerg or st.get("source_down"))
-    _arc_reserve = 3 if st.get("source_down") else 2
+    # v5.58：补货期档案保留名额 2→4（主验证候选常因轮探不通
+    # 为空，档案是唯一补货来源；总上限仍 8、串行不变）。
+    _arc_reserve = 3 if st.get("source_down") else (4 if _emerg else 2)
     _arc_probed = 0
     _main_limit = limit
     if _arc_first:

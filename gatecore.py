@@ -116,7 +116,7 @@ body{font-size:15.5px;background:var(--bg);color:var(--txt);font-family:"SF Mono
 .cur-meta .chip{padding:3px 11px;font-size:13px}
 .metrics4{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:0}
 .metrics4 .metric{padding:16px 18px}
-.metrics4 .metric b{font-size:20px;white-space:nowrap}
+.metrics4 .metric{min-width:0}.metrics4 .metric b{font-size:20px;white-space:normal;overflow-wrap:anywhere;line-height:1.35}
 .metrics4 .metric b.since{font-size:15px}
 .tunband{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;margin-top:0;border:1px solid var(--line);border-radius:10px;background:rgba(0,229,255,.03);padding:13px 16px;color:var(--mut2);font-size:14.5px;line-height:1.65;overflow-wrap:anywhere}
 .tunband b{color:var(--green);font-variant-numeric:tabular-nums}
@@ -682,7 +682,18 @@ def _merged_records(st, nodes, cur=None):
     return out
 
 
-def _queue_sum_text(counts, cc_cfg, vprog=""):
+def _cur_unverified_reason(rec):
+    """v5.58：当前未验证时明说原因（徽标过期/失败原因），
+    队列行数与已验证计数对不上时用户不用自己对账。"""
+    rec = rec if isinstance(rec, dict) else {}
+    if rec.get("verified") is True:
+        return "徽标已过期，待健康检查续期"
+    if rec.get("why_text"):
+        return str(rec["why_text"])
+    return "尚未验证"
+
+
+def _queue_sum_text(counts, cc_cfg, vprog="", cur_why=""):
     """冷备摘要（服务端/轮询共用，算术与统一计数对得上）：
     已验证=选定国新鲜徽标；当前已验证时 当前1+冷备=已验证；
     当前未验证/他国兜底时明说，不把当前算进已验证。补货构成
@@ -692,7 +703,8 @@ def _queue_sum_text(counts, cc_cfg, vprog=""):
         if counts["cur_in_queue"] and counts["cur_verified"]:
             return "已验证 %d 个 · 当前 1 + 冷备 %d（点切换基本秒连）" % (_sel, _cold)
         if counts["cur_in_queue"]:
-            return "已验证 %d 个 · 当前未验证 + 冷备 %d（点切换基本秒连）" % (_sel, _cold)
+            return "已验证 %d 个 · 当前未验证（%s，不计入已验证）+ 冷备 %d（点切换基本秒连）" % (
+                _sel, cur_why or "尚未验证", _cold)
         if counts.get("cur_exists"):
             return ("已验证 %d 个 · 当前为他国兜底（不在%s队列）+ 冷备 %d（点切换基本秒连）"
                     % (_sel, cc_cfg or "选定国", _cold))
@@ -758,7 +770,7 @@ def _ticker_text(st, tun_s, tick_cur, counts, cc_cfg, pool_n, cc_all):
     _label = ("%s已验证" % cc_cfg) if cc_cfg else "全池已验证"
     return ("● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; %s %d 个（冷备 %d 个可切换）"
             " &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; %s"
-            " &nbsp;·&nbsp; <b>CN-GK v5.57</b>") % (
+            " &nbsp;·&nbsp; <b>CN-GK v5.58</b>") % (
         esc(tun_s), tick_cur, _label, counts["selected"], counts["cold"],
         pool_n, cc_all, esc(next_probe_text(
             st, emergency=bool(cc_cfg and emergency_status(st, cc_cfg, counts["selected"])))))
@@ -1005,7 +1017,8 @@ def _api_state():
         _total = (_verifying or {}).get("total") or ""
         _vprog = "，正在验证 %s（第 %s/%s 个）" % (_verifying_ip, _done, _total) if _done and _total else "，正在验证 %s" % _verifying_ip
     # 冷备摘要算术与统一计数对得上；补货构成只在横幅出现一遍。
-    qsum = _queue_sum_text(_counts, _cc_cfg, _vprog if not _verified_n else "")
+    qsum = _queue_sum_text(_counts, _cc_cfg, _vprog if not _verified_n else "",
+                           _cur_unverified_reason(_vrec(cur.get("ip", ""))) if cur else "")
     _emerg = _emergency_panel(st, nodes, _cc_cfg, _verified_n, _vrec, prb_q)
     # 统计 + 原因统计（与 do_GET 同口径）。
     res_all = sum(1 for n in nodes if n.get("residential") is True)
@@ -1146,8 +1159,11 @@ def _api_state():
             "conn_sec": session_elapsed_sec(cur),
             "conn_text": (fmt_duration(session_elapsed_sec(cur))
                           if session_elapsed_sec(cur) is not None else "—"),
-            "verified": (st.get("last_verify") or {}).get("t", ""),
-            "speed": ("%s Mbps（%s测）" % (ex.get("speed_mbps"), ex.get("speed_t"))) if ex.get("speed_mbps") is not None and ex.get("speed_t") else (("%s Mbps" % ex.get("speed_mbps")) if ex.get("speed_mbps") is not None else "—"),
+            # v5.58：当前卡验证时间认当前节点自己的验证记录 vt，
+            # 不再拿任意节点的 last_verify 冒充（名实一致）。
+            "verified": (time.strftime("%H:%M:%S", time.localtime(float(_vrec(cur.get("ip", "")).get("vt") or 0)))
+                         if float(_vrec(cur.get("ip", "")).get("vt") or 0) else "—"),
+            "speed": ("%s Mbps（%s测）" % (ex.get("speed_mbps"), str(ex.get("speed_t"))[:5])) if ex.get("speed_mbps") is not None and ex.get("speed_t") else (("%s Mbps" % ex.get("speed_mbps")) if ex.get("speed_mbps") is not None else "—"),
             "web": ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—",
             "tun": _act, "standby": _sb_txt,
             "disc": _disc_out,
@@ -1392,7 +1408,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "注册模式 · " + mode_chip
         # v5.36：系统状态如实显示——健康失败/入口不通/连接失效时不写死“在线”。
         _sys_txt = _system_status(st)["text"]
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.57</div></div><div class=sys-right><span class=sys-chip>● 系统 <b id=sys-chip-txt>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.58</div></div><div class=sys-right><span class=sys-chip>● 系统 <b id=sys-chip-txt>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1455,7 +1471,7 @@ class Panel(BaseHTTPRequestHandler):
             _sb_txt = "单隧道"
         if cur:
             ex = cur.get("exit") or {}
-            speed_s = ("%s Mbps（%s测）" % (ex.get("speed_mbps"), ex.get("speed_t"))) if ex.get("speed_mbps") is not None and ex.get("speed_t") else (("%s Mbps" % ex.get("speed_mbps")) if ex.get("speed_mbps") is not None else "—")
+            speed_s = ("%s Mbps（%s测）" % (ex.get("speed_mbps"), str(ex.get("speed_t"))[:5])) if ex.get("speed_mbps") is not None and ex.get("speed_t") else (("%s Mbps" % ex.get("speed_mbps")) if ex.get("speed_mbps") is not None else "—")
             web_s = ("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"
             _iq_cur = _ipqc_text(_vrec(cur.get("ip", "")))
             _meta_parts = []
@@ -1471,13 +1487,16 @@ class Panel(BaseHTTPRequestHandler):
             <div class=cur-head><h2>当前出口节点</h2><div class=cur-state><div class=dot id=m-dot></div><div class=live-txt id=m-live>已连接 · 隧道已连接</div></div><div class=cur-dur><span>已连接时长</span><b id=m-conn>%s</b></div></div>
             <div class=cur-iprow><div class=exitip id=m-exitip>%s</div><div class=cur-actions><form method=post action='%s/speed'><button>测速</button></form><form method=post action='%s/blacklist/add'><button class=red>拉黑当前出口</button></form><form method=post action='%s/disconnect'><button class=red>断开</button></form></div></div>
             <div class=cur-meta>%s</div>
-            <div class=metrics4><div class=metric><span>连接自</span><b class=since id=m-since>%s</b></div><div class=metric><span>后台最近验证</span><b id=m-verified>%s</b></div><div class=metric><span>当前实测速度</span><b class=c id=m-speed>%s</b></div><div class=metric><span>网页延时</span><b class=c id=m-web>%s</b></div></div>
+            <div class=metrics4><div class=metric><span>连接自</span><b class=since id=m-since>%s</b></div><div class=metric><span>当前节点最近验证</span><b id=m-verified>%s</b></div><div class=metric><span>当前实测速度</span><b class=c id=m-speed>%s</b></div><div class=metric><span>网页延时</span><b class=c id=m-web>%s</b></div></div>
             <div class=tunband><span class=lbl>当前隧道</span><b id=m-tun>%s</b><span class=sep>·</span><span class=lbl>备用</span><span id=m-standby>%s</span></div>
             <div class=cur-status-slot></div>
             </div></div>""" % (
                 esc(fmt_duration(session_elapsed_sec(cur)) if session_elapsed_sec(cur) is not None else "—"),
                 esc(ex.get("ip", "—")), base, base, base, _cur_meta,
-                esc(cur.get("since", "")), esc(_lv.get("t", "")), esc(speed_s), esc(web_s),
+                esc(cur.get("since", "")),
+                esc(time.strftime("%H:%M:%S", time.localtime(float(_vrec(cur.get("ip", "")).get("vt") or 0)))
+                    if float(_vrec(cur.get("ip", "")).get("vt") or 0) else "—"),
+                esc(speed_s), esc(web_s),
                 esc(_act), esc(_sb_txt))
             # v5.47：状态胶囊旁明示手动选择；始终渲染（非手动时隐藏），
             # 3 秒轮询按 /api/state 的 current.manual_pick 同步显隐。
@@ -1723,7 +1742,7 @@ class Panel(BaseHTTPRequestHandler):
                 meta += "<span class='qtag dur'>%s</span>" % esc(_conn_row_text(st, ip, cur))
                 qrows.append("<div class='qrow%s'><div class=qhead>%s<span class=qip>%s</span>%s<span class=qbtns>%s</span></div><div class=qsub>%s</div><div class=qmeta>%s</div></div>" % (
                     " cur" if is_cur else "", dot_html, esc(ip), live, btns, sub, meta))
-            qsum = _queue_sum_text(_counts, _cc_cfg)
+            qsum = _queue_sum_text(_counts, _cc_cfg, cur_why=_cur_unverified_reason(_vrec(cur.get("ip", ""))) if cur else "")
             _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
             <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
@@ -1734,7 +1753,7 @@ class Panel(BaseHTTPRequestHandler):
             _cc_label = ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"
             queue_card = """<div class='hud card'><span class=c3></span><span class=c4></span>
             <h2>冷备队列 <span class=tag id=q-tag>已验证驱动 · %s</span></h2>
-            <div class=mut id=q-sum>%s</div><div id=q-rows></div></div>""" % (_cc_label, esc(_queue_sum_text(_counts, _cc_cfg)))
+            <div class=mut id=q-sum>%s</div><div id=q-rows></div></div>""" % (_cc_label, esc(_queue_sum_text(_counts, _cc_cfg, cur_why=_cur_unverified_reason(_vrec(cur.get("ip", ""))) if cur else "")))
         _emerg = _emergency_panel(st, nodes, _cc_cfg, _verified_n, _vrec, prb_q)
         if _emerg:
             _em_cls = "sw-bad" if _emerg["level"] == "bad" else "sw-ing"
@@ -1924,7 +1943,7 @@ class Panel(BaseHTTPRequestHandler):
         <div class=frow><a href='%s/?cc=%s&meas=0'>全部节点</a> · <a href='%s/?cc=%s&ver=1&meas=0'>可切换</a></div></div></details>""" % (
             esc(_sel_cc or "未选"), "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
-        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.57</div>"
+        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.58</div>"
         self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + emergency_html + ipqc_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
 
     def do_POST(self):

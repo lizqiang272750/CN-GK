@@ -1673,6 +1673,16 @@ def _note_connected_badge(node, exit_ip, ms, selected_cc, manual=False):
     档案（选定国分区），不等离池。返回是否给了徽标。"""
     try:
         _v, _w, _iq = _ipqc_gate(True, exit_ip, node.get("cc"), selected_cc or "")
+        # v5.58：ipqc 本次未核验（unknown/熔断）但同一出口此前已
+        # 核验通过（100 分）时，沿用通过结论，不降级、不触发
+        # unknown 续期计数把健康当前节点的徽标摘掉。
+        if isinstance(_iq, dict) and _iq.get("status") == "unknown":
+            _gs_badge, = gc_common._bind("get_state")
+            _prev_iq_rec = (_gs_badge().get("verify_status") or {}).get(node.get("ip")) or {}
+            _prev_iq = _prev_iq_rec.get("ipqc") or {}
+            if (_prev_iq.get("status") == "pass"
+                    and _prev_iq_rec.get("vexit") == exit_ip):
+                _iq = _prev_iq
         if _v and is_blacklisted(node.get("ip"), exit_ip):
             _v, _w = False, "blacklisted"
         _verify_write(node["ip"], _v, ms, exit_ip, why=_w, ipqc=_iq,
@@ -1685,7 +1695,10 @@ def _note_connected_badge(node, exit_ip, ms, selected_cc, manual=False):
             except Exception:
                 pass
         return bool(_v)
-    except Exception:
+    except Exception as _ex_badge:
+        # v5.58：不再静默吞掉——徽标没写上要能在日志里查到原因。
+        print("[badge] _note_connected_badge failed for %s: %r"
+              % (node.get("ip"), _ex_badge), flush=True)
         return False
 
 

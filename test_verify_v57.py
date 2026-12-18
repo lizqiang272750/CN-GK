@@ -565,10 +565,10 @@ e.tun.ok_ips = {"203.0.113.21"}
 e.tun.exit_ok_ips = {"203.0.113.21"}
 gc.verify_round({})
 vs = e.state["verify_status"].get("203.0.113.21", {})
-results.append(check("W9 current node re-verified on idle slot (no shortcut)",
-                     vs.get("verified") is True
-                     and any(ev[0] == "start_idle" and ev[2] == "203.0.113.21" for ev in e.tun.log)
-                     and ("stop_slot", "geotun1") in e.tun.log,
+# v5.58 口径变更：当前节点不在空闲槽重复复验（健康检查续徽标），
+# 避免第二条隧道失败摘徽标导致计数与队列对不上。
+results.append(check("W9 current node NOT re-verified on idle slot (health renews badge)",
+                     not any(ev[0] == "start_idle" and ev[2] == "203.0.113.21" for ev in e.tun.log),
                      str((vs, e.tun.log))))
 # 重验失败时徽标摘掉（verified=False），但当前节点永不淘汰、正在跑的连接不受影响。
 e = Env(dual=True); e.install()
@@ -578,8 +578,8 @@ e.tun.ok_ips = set()  # 建隧道失败
 e.tun.exit_ok_ips = set()
 gc.verify_round({})
 vs = e.state["verify_status"].get("203.0.113.21", {})
-results.append(check("W9 failed re-verification removes badge but never evicts the current node",
-                     vs.get("verified") is False
+results.append(check("W9 idle-slot failure cannot strip current badge; current never evicted",
+                     vs.get("verified") is not False
                      and e.state.get("current", {}).get("ip") == "203.0.113.21",
                      str((vs, e.state.get("current")))))
 
@@ -1410,7 +1410,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.57" in _data53.get("ticker", "")
+                     and "v5.58" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -2878,7 +2878,7 @@ results.append(check("W105 panel shows abnormal on health fail, ticker escaped, 
                      and "连接异常 · 健康检查失败，正在切换" in _html105
                      and "<script>alert(1)</script>" not in _data105.get("ticker", "")
                      and "&lt;script&gt;" in _data105.get("ticker", "")
-                     and "信号质量" not in _html105 and "后台最近验证" in _html105,
+                     and "信号质量" not in _html105 and "当前节点最近验证" in _html105,
                      str((_data105.get("health"), _data105.get("ticker")))))
 
 
@@ -3219,7 +3219,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.57" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.58" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3250,9 +3250,9 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      len(_rows123) == 2 and _rows123[0].get("ip") == "203.0.113.22"
                      and _rows123[0].get("is_cur") is True
                      and "不通过" in (_rows123[0].get("ipqc") or "")
-                     and "已验证 1 个 · 当前未验证 + 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
+                     and "已验证 1 个 · 当前未验证（ipqc 不合格，不计入已验证）+ 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.57" in _html123,
+                     and _block123 is True and "v5.58" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3298,7 +3298,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.57" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.58" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3391,7 +3391,7 @@ results.append(check("W129 queue: current pinned, then speed order before durati
                      and "上次连接 2小时0分" in (_rows129[2].get("conn_text") or "")
                      and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
                      and "已连接时长" in _html129 and "未实际连接过" in _html129
-                     and "v5.57" in _html129,
+                     and "v5.58" in _html129,
                      str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
 
 # ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
@@ -3508,7 +3508,7 @@ results.append(check("W133 layout: country+note folded, queue 3-line tags, stati
                      and "已连接 · 隧道已连接" in _html133
                      and "TUNNEL ACTIVE" not in _html133 and ">LIVE<" not in _html133
                      and "id=st-cause" in _html133 and "class=cause" in _html133
-                     and "v5.57" in _html133 and "v5.57" in _data133.get("ticker", ""),
+                     and "v5.58" in _html133 and "v5.58" in _data133.get("ticker", ""),
                      _html133[:800]))
 
 
@@ -3557,7 +3557,7 @@ results.append(check("W134 current card: head state+duration, meta line, 4 metri
                      and "class=cur-actions" in _card134 and "拉黑当前出口" in _card134
                      and "radar" not in _html134 and "m-livechip" not in _html134
                      and "当前隧道</span>" in _card134 and "备用隧道" not in _card134
-                     and "v5.57" in _html134,
+                     and "v5.58" in _html134,
                      _card134[:1200]))
 
 
@@ -3768,7 +3768,7 @@ results.append(check("W139 layout v5.52: stretch align, uniform gap, queue scrol
                      and ".qtag{display:inline-block" in _html138 and "font-size:13.5px" in _html138
                      and "qr.scrollTop=_qst" in _html138
                      and "margin-top:auto" not in _html138
-                     and "v5.57" in _html138
+                     and "v5.58" in _html138
                      and "健康时也会择优切换" in _html138,
                      _html138[:600]))
 
@@ -4029,7 +4029,7 @@ results.append(check("W148 actions beside current IP, no bottom actions row, gen
                      and "/disconnect" in _html138
                      and "padding:26px" in _html138
                      and "clamp(34px,5.6vw,48px)" in _html138
-                     and "v5.57" in _html138,
+                     and "v5.58" in _html138,
                      _html138[:600]))
 
 
@@ -4179,7 +4179,7 @@ if _html151:
     results.append(check("W151e panel emergency banner html itself (bad class)",
                          "id=m-emergency" in _html151 and "alert sw sw-bad' id=m-emergency" in _html151
                          and ("补货验证中" in _html151 or "等待重连，补货暂停" in _html151)
-                         and "冷却最早到期" in _html151 and "v5.57" in _html151))
+                         and "冷却最早到期" in _html151 and "v5.58" in _html151))
 # 择优保位：已验证 ≤2 时不择优（_upgrade_env 默认当前+队首共 2 个已验证）
 e = _upgrade_env()
 del e.state["verify_status"]["203.0.113.21"]  # 只剩当前+队首 2 个已验证
@@ -4813,6 +4813,10 @@ e = Env(pool=[US1], dual=True); e.install(); e.set_current(JP)
 _iq164 = {"status": "unknown", "score": None, "why": None, "exit_ip": "203.0.113.21"}
 _seq164 = []
 for _ in range(4):
+    # v5.58：unknown 计数按约10分钟验证节奏计，模拟每轮间隔。
+    _rec_age = (e.state.get("verify_status") or {}).get("203.0.113.21")
+    if _rec_age:
+        _rec_age["vt"] = time.time() - 700
     _gcp159._verify_write("203.0.113.21", True, 100, "203.0.113.21", ipqc=dict(_iq164))
     _seq164.append(dict((e.state.get("verify_status") or {})["203.0.113.21"]))
 _gcp159._verify_write("203.0.113.21", True, 100, "203.0.113.21",
@@ -5549,7 +5553,7 @@ results.append(check("W209 system chip id + api system + ipqc banner element",
                      "id=sys-chip-txt" in _html209 and "异常" in _html209
                      and (_api209.get("system") or {}).get("text") == "异常"
                      and "id=m-ipqc-breaker" in _html209
-                     and "v5.57" in _html209,
+                     and "v5.58" in _html209,
                      str(_api209.get("system"))))
 # W210 补货横幅无活动隧道等待重连（API text 本身）
 _st210 = dict(_st151)
@@ -5625,6 +5629,77 @@ results.append(check("W218 panel metric labels carry source (speed/stability/API
                      and "池内US" in (_api218.get("emergency") or {}).get("text", "")
                      and "池外 dead" in (_api218.get("emergency") or {}).get("text", ""),
                      (_api218.get("emergency") or {}).get("text", "")))
+
+
+# ---------------- W219-W223: v5.58 当前徽标续期/计数自洽/速度格 ----------------
+# W219 当前节点不在空闲槽重复复验（健康续徽标，名额给冷备）。
+e = Env(pool=[US1, US2], dual=True); e.install(); e.set_current(US1)
+e.state["cc"] = "US"; e.state["mode"] = "auto"
+_now219 = time.time()
+e.state["verify_status"] = {
+    US1["ip"]: {"verified": True, "vt": _now219 - 700, "vms": 50, "vexit": US1["ip"], "ok_count": 3},
+    US2["ip"]: {"verified": True, "vt": _now219 - 700, "vms": 60, "vexit": US2["ip"], "ok_count": 2}}
+_probe_ok(US1["ip"], US2["ip"])
+e.tun.ok_ips = {US1["ip"], US2["ip"]}; e.tun.exit_ok_ips = {US1["ip"], US2["ip"]}
+gc.verify_round({})
+_starts219 = [ev[2] for ev in e.tun.log if ev[0] == "start_idle"]
+results.append(check("W219 verify_round never rechecks current node on idle slot",
+                     US1["ip"] not in _starts219 and US2["ip"] in _starts219,
+                     str(_starts219)))
+# W220 当前健康续徽标后顶部计数=队列US节点数（当前1+冷备1=2）。
+e = Env(pool=[US1, US2], dual=True); e.install(); e.set_current(US1)
+e.state["cc"] = "US"; e.state["mode"] = "auto"
+e.state["verify_status"] = {
+    US1["ip"]: {"verified": True, "vt": _now219 - 1700, "vms": 50, "vexit": US1["ip"], "ok_count": 3,
+                "ipqc": {"status": "pass", "score": 100}},
+    US2["ip"]: {"verified": True, "vt": _now219 - 60, "vms": 60, "vexit": US2["ip"], "ok_count": 2,
+                "ipqc": {"status": "pass", "score": 100}}}
+e.exit_map["default"] = {"status": "success", "query": US1["ip"],
+                         "countryCode": "US", "country": "United States", "isp": "Test ISP"}
+_ctx220 = {"last_watch": 0, "last_fav": 0,
+           "last_switchback_check": time.time(), "last_upgrade_check": time.time()}
+gc._health_tick({}, _ctx220)
+_api220 = render_api(e.state, pool=[US1, US2])
+results.append(check("W220 healthy current badge renewed; top count equals queue US rows (2)",
+                     (_api220.get("queue") or {}).get("verified_n") == 2
+                     and "当前 1 + 冷备 1" in ((_api220.get("queue") or {}).get("sum") or "")
+                     and (_api220.get("stats") or {}).get("verified_n") == 2,
+                     str((_api220.get("queue"), _api220.get("stats")))))
+# W221 当前未验证时摘要明说原因+不计入；验证时间认当前节点 vt。
+_st221 = {"mode": "auto", "cc": "US", "current": _cur(US1["ip"], "US", "United States"),
+          "favorites": [], "fav_status": {},
+          "verify_status": {
+              US1["ip"]: {"verified": True, "vt": _now219 - 3600, "vexit": US1["ip"]},
+              US2["ip"]: {"verified": True, "vt": _now219 - 60, "vexit": US2["ip"]}},
+          "last_verify": {"ip": US2["ip"], "ok": True, "t": "23:59:59"},
+          "fail_count": 0, "events": [], "watch": [], "watch_interval": 900, "watch_hits": [],
+          "health": {"status": "ok", "fail_count": 0},
+          "dual": {"available": True, "active_dev": "geotun0", "standby_dev": "geotun1"}}
+_api221 = render_api(_st221, pool=[US1, US2])
+_html221 = render_panel(_st221, pool=[US1, US2])
+results.append(check("W221 current-unverified reason shown; verify time is current node vt",
+                     "当前未验证（徽标已过期" in ((_api221.get("queue") or {}).get("sum") or "")
+                     and "不计入已验证" in ((_api221.get("queue") or {}).get("sum") or "")
+                     and ((_api221.get("current") or {}).get("verified") or "") != "23:59:59"
+                     and "当前节点最近验证" in _html221 and "后台最近验证" not in _html221,
+                     str((_api221.get("queue"), _api221.get("current")))))
+# W222 ipqc unknown 计数不被健康节奏刷爆；同出口旧 pass 沿用。
+import gc_probe as _gcp222
+_prev222 = {"verified": True, "vt": _now219 - 60, "ipqc_unknown_streak": 3}
+_cap222 = _gcp222._ipqc_unknown_cap(_prev222, True, None, {"status": "unknown"})
+results.append(check("W222 ipqc unknown cap not burned by 30s health cadence",
+                     _cap222[0] is True and _cap222[2] == 3, str(_cap222)))
+# W223 速度格不重叠：指标格可换行+速度时间短格式。
+_st223 = dict(_st221)
+_st223["current"] = dict(_st221["current"])
+_st223["current"]["exit"] = dict(_st221["current"]["exit"], speed_mbps=14.0,
+                                 speed_t="21:24:19", web_ms=146)
+_html223 = render_panel(_st223, pool=[US1, US2])
+results.append(check("W223 speed metric wraps, short time, no nowrap overlap",
+                     "14.0 Mbps（21:24测）" in _html223
+                     and ".metrics4 .metric b{font-size:20px;white-space:normal" in _html223
+                     and "white-space:nowrap" not in _html223.split(".metrics4 .metric b{")[1].split("}")[0],
+                     ""))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

@@ -814,6 +814,10 @@ st4 = _copy.deepcopy(st3)
 st4["dual"] = {"available": True, "active_dev": "geotun0", "standby_dev": "geotun1"}
 st4["standby"] = None
 st4["last_verify"] = {"ip": "1.2.3.4", "ok": False, "t": "19:04:06"}
+# v5.58：当前卡“当前节点最近验证”认当前节点自己的 vt，不认任意节点 last_verify。
+import time as _t27
+_vt27 = _t27.mktime(_t27.strptime(_t27.strftime("%Y-%m-%d") + " 19:04:06", "%Y-%m-%d %H:%M:%S"))
+st4["verify_status"] = {st4["current"]["ip"]: {"verified": True, "vt": _vt27, "vexit": st4["current"]["ip"]}}
 st4["last_verify_round"] = {"t": "19:07:03", "done": 0, "reason": "无过期候选"}
 st4["last_harvest"] = {"t": "19:12:03", "added": 3, "removed": 1, "total": 1196}
 st4["last_evict"] = {"t": "19:08:07", "n": 2}
