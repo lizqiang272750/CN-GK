@@ -42,7 +42,7 @@ CSS = """*{box-sizing:border-box;margin:0;padding:0}
   --cyan:#00e5ff; --cyan2:#00b8d4; --green:#00ffa3; --red:#ff3b5c; --amber:#ffb020; --violet:#a78bfa;
   --txt:#d7e6ff; --mut:#7d92b8; --mut2:#a9bedd;
 }
-body{font-size:15px;background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono",ui-monospace,Menlo,Consolas,"PingFang SC","Microsoft YaHei",sans-serif;padding:0 0 40px;overflow-x:hidden;
+body{font-size:15.5px;background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono",ui-monospace,Menlo,Consolas,"PingFang SC","Microsoft YaHei",sans-serif;padding:0 0 40px;overflow-x:hidden;
   background-image:radial-gradient(900px 420px at 18% -8%,rgba(0,229,255,.12),transparent 60%),radial-gradient(700px 380px at 88% 0%,rgba(167,139,250,.10),transparent 60%),linear-gradient(rgba(0,229,255,.03) 1px,transparent 1px),linear-gradient(90deg,rgba(0,229,255,.03) 1px,transparent 1px);background-size:auto,auto,46px 46px,46px 46px}
 #particles{position:fixed;inset:0;z-index:0;pointer-events:none}
 .wrap{max-width:1560px;margin:0 auto;padding:0 18px;position:relative;z-index:1}
@@ -80,10 +80,12 @@ body{font-size:15px;background:var(--bg);color:var(--txt);font-family:"SF Mono",
 /* rotating energy border on the hero card */
 .ring{padding:2px;border:0;background:transparent;overflow:hidden}
 .ring::before{content:"";position:absolute;inset:-55%;background:conic-gradient(from 0deg,transparent 0 58%,var(--cyan) 72%,var(--green) 80%,var(--violet) 87%,transparent 96%);animation:spin 3.6s linear infinite;z-index:0}
-.ring .inner{position:relative;z-index:1;background:linear-gradient(180deg,#0b1326,#070b16);border-radius:14px;padding:24px}
+.ring .inner{position:relative;z-index:1;background:linear-gradient(180deg,#0b1326,#070b16);border-radius:14px;padding:26px;height:100%;box-sizing:border-box}
 .ring::after,.ring .c3,.ring .c4{display:none}
 /* ===== main grid ===== */
-.grid{display:grid;grid-template-columns:1.55fr 1fr;gap:18px;margin-bottom:18px;align-items:start} /* v5.49: 左卡高度随内容，右队列内层滚动，两列不再互相拉长 */
+.grid{display:grid;grid-template-columns:1.55fr 1fr;gap:20px;margin-bottom:20px;align-items:stretch} /* v5.50: 左右卡上下边缘对齐等高 */
+.grid>.card{margin:0;display:flex;flex-direction:column} /* v5.50: 右卡去底部外边距与左卡底边对齐，内部纵向撑满 */
+.grid>.hud{min-height:0}
 @media(max-width:820px){.grid{grid-template-columns:1fr}}
 .card{padding:20px}
 .card h2{font-size:14px;letter-spacing:3px;color:var(--mut2);margin-bottom:14px}
@@ -97,9 +99,9 @@ body{font-size:15px;background:var(--bg);color:var(--txt);font-family:"SF Mono",
 .live-txt{color:var(--green);font-size:13.5px;letter-spacing:3px;font-weight:700}
 .live-txt.off{color:var(--mut2)}
 /* v5.46 current-node card redesign */
-.ring .inner{display:flex;flex-direction:column;gap:16px;justify-content:flex-start} /* v5.49: 大方舒展，间距适中均匀不拉空档 */
+.ring .inner{display:flex;flex-direction:column;gap:18px;justify-content:space-between} /* v5.50: 间距微增，等高时剩余高度均匀分到各区块之间 */
 .cur-head{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
-.cur-head h2{margin:0;font-size:17px;letter-spacing:2px}
+.cur-head h2{margin:0;font-size:18px;letter-spacing:2px}
 .cur-state{display:inline-flex;align-items:center;gap:8px;border:1px solid rgba(0,255,163,.32);background:rgba(0,255,163,.06);border-radius:999px;padding:4px 12px 4px 10px}
 .cur-state .dot{width:9px;height:9px}
 .cur-state .live-txt{letter-spacing:1px}
@@ -108,21 +110,21 @@ body{font-size:15px;background:var(--bg);color:var(--txt);font-family:"SF Mono",
 .live-txt.warn{color:var(--amber)}
 .cur-dur{margin-left:auto;text-align:right;line-height:1.15}
 .cur-dur span{display:block;color:var(--mut2);font-size:12.5px;letter-spacing:2px}
-.cur-dur b{color:var(--green);font-size:24px;font-variant-numeric:tabular-nums;text-shadow:0 0 16px rgba(0,255,163,.35)}
-.cur-meta{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;color:var(--mut2);font-size:14.5px;margin:0}
+.cur-dur b{color:var(--green);font-size:25px;font-variant-numeric:tabular-nums;text-shadow:0 0 16px rgba(0,255,163,.35)}
+.cur-meta{display:flex;align-items:center;flex-wrap:wrap;gap:7px 11px;color:var(--mut2);font-size:15px;margin:0}
 .cur-meta .sep{opacity:.45}
 .cur-meta .chip{padding:3px 11px;font-size:13px}
-.metrics4{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:0}
-.metrics4 .metric{padding:14px 16px}
-.metrics4 .metric b{font-size:19px;white-space:nowrap}
+.metrics4{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:0}
+.metrics4 .metric{padding:16px 18px}
+.metrics4 .metric b{font-size:20px;white-space:nowrap}
 .metrics4 .metric b.since{font-size:15px}
-.tunband{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;margin-top:0;border:1px solid var(--line);border-radius:10px;background:rgba(0,229,255,.03);padding:11px 14px;color:var(--mut2);font-size:14px;line-height:1.6;overflow-wrap:anywhere}
+.tunband{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;margin-top:0;border:1px solid var(--line);border-radius:10px;background:rgba(0,229,255,.03);padding:13px 16px;color:var(--mut2);font-size:14.5px;line-height:1.65;overflow-wrap:anywhere}
 .tunband b{color:var(--green);font-variant-numeric:tabular-nums}
 .tunband .sep{opacity:.45}
 .tunband .lbl{letter-spacing:1px}
 .cur-status{margin:0;display:flex;flex-direction:column;gap:10px}
 .cur-status .disc{margin-top:0}
-.statusline{display:flex;flex-wrap:wrap;gap:4px 10px;color:var(--mut2);font-size:14px;line-height:1.7;overflow-wrap:anywhere}
+.statusline{display:flex;flex-wrap:wrap;gap:5px 11px;color:var(--mut2);font-size:14.5px;line-height:1.7;overflow-wrap:anywhere}
 .statusline .sep{opacity:.45}
 @media(max-width:640px){.metrics4{grid-template-columns:repeat(2,1fr)}.cur-dur b{font-size:20px}.ring .inner{gap:13px}.grid{gap:14px}#q-rows{max-height:420px}}
 .exitip{font-size:clamp(34px,5.6vw,48px);font-weight:800;letter-spacing:1px;line-height:1.1;color:#fff;text-shadow:0 0 28px rgba(0,229,255,.55),0 0 60px rgba(0,229,255,.22);font-variant-numeric:tabular-nums;margin:0}
@@ -154,15 +156,15 @@ body{font-size:15px;background:var(--bg);color:var(--txt);font-family:"SF Mono",
 .metric span{display:block;color:var(--mut2);font-size:12.5px;letter-spacing:1px;margin-bottom:4px}
 .metric b{font-size:16.5px;line-height:1.45;color:#eaf2ff;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .metric b.c{color:var(--cyan)} .metric b.g{color:var(--green)}
-.disc{margin-top:0;padding:11px 14px;border:1px solid var(--line);border-radius:10px;background:rgba(255,176,32,.05);color:#eaf2ff;font-size:14.5px;line-height:1.6}
+.disc{margin-top:0;padding:13px 16px;border:1px solid var(--line);border-radius:10px;background:rgba(255,176,32,.05);color:#eaf2ff;font-size:15px;line-height:1.65}
 .disc b{color:var(--amber)}
 .disc.bad{border-color:rgba(255,59,92,.5);background:rgba(255,59,92,.07);color:#ffb3c0}
 /* actions */
-.cur-iprow{display:flex;align-items:center;gap:16px;flex-wrap:wrap} /* v5.49: 按钮在当前节点 IP 旁 */
+.cur-iprow{display:flex;align-items:center;gap:16px;flex-wrap:wrap} /* v5.50: 按钮在当前节点 IP 旁 */
 .cur-actions{margin-left:auto;display:flex;gap:9px;flex-wrap:wrap;align-items:center}
 .cur-actions button{padding:9px 17px}
 @media(max-width:640px){.cur-actions{margin-left:0}}
-button{background:linear-gradient(135deg,#00b8d4,#00e5ff);color:#02141c;border:0;border-radius:10px;padding:10px 20px;cursor:pointer;font-size:14.5px;font-weight:700;letter-spacing:1px;box-shadow:0 0 18px rgba(0,229,255,.35)}
+button{background:linear-gradient(135deg,#00b8d4,#00e5ff);color:#02141c;border:0;border-radius:10px;padding:11px 21px;cursor:pointer;font-size:15px;font-weight:700;letter-spacing:1px;box-shadow:0 0 18px rgba(0,229,255,.35)}
 button:hover{filter:brightness(1.15)}
 button.ghost{background:transparent;color:var(--cyan);border:1px solid rgba(0,229,255,.45);box-shadow:none}
 button.star{background:transparent;color:#ffcf3d;border:1px solid rgba(255,207,61,.55);box-shadow:0 0 12px rgba(255,207,61,.15)}
@@ -170,20 +172,20 @@ button.red{background:transparent;color:var(--red);border:1px solid rgba(255,59,
 button.gray{background:transparent;color:var(--cyan);border:1px solid rgba(0,229,255,.45);box-shadow:none}
 button.favb{background:transparent;color:#ffcf3d;border:1px solid rgba(255,207,61,.55);box-shadow:0 0 12px rgba(255,207,61,.15)}
 button.sm{padding:7px 15px;font-size:13px;border-radius:8px}
-/* queue v5.49: 恢复内层滚动框，主节点 sticky 置顶固定可见，冷备在框内滚 */
-#q-rows{max-height:545px;overflow-y:auto;padding-right:6px;scrollbar-width:thin;scrollbar-color:rgba(0,229,255,.45) rgba(0,229,255,.06)}
+/* queue v5.50: 恢复内层滚动框，主节点 sticky 置顶固定可见，冷备在框内滚 */
+#q-rows{flex:1 1 auto;min-height:0;max-height:500px;overflow-y:auto;padding-right:6px;scrollbar-width:thin;scrollbar-color:rgba(0,229,255,.45) rgba(0,229,255,.06)}
 #q-rows::-webkit-scrollbar{width:9px}
 #q-rows::-webkit-scrollbar-track{background:rgba(0,229,255,.05);border-radius:99px}
 #q-rows::-webkit-scrollbar-thumb{background:rgba(0,229,255,.4);border-radius:99px}
-.qrow{padding:14px 12px;border-bottom:1px solid var(--line)}
+.qrow{padding:15px 13px;border-bottom:1px solid var(--line)}
 .qrow:last-child{border-bottom:0}
 .qrow.cur{position:sticky;top:0;z-index:3;background:#0a1830;border:1px solid rgba(0,229,255,.25);border-radius:10px}
 .qhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .qhead .qbtns{margin-left:auto}
-.qip{font-weight:700;font-size:17.5px;color:#eaf2ff;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.qsub{color:var(--mut2);font-size:13.5px;margin-top:3px;overflow-wrap:anywhere}
+.qip{font-weight:700;font-size:18px;color:#eaf2ff;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.qsub{color:var(--mut2);font-size:14px;margin-top:3px;overflow-wrap:anywhere}
 .qmeta{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px}
-.qtag{display:inline-block;border:1px solid var(--line2);background:rgba(0,229,255,.04);color:var(--mut2);border-radius:7px;padding:4px 10px;font-size:13.5px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.qtag{display:inline-block;border:1px solid var(--line2);background:rgba(0,229,255,.04);color:var(--mut2);border-radius:7px;padding:5px 11px;font-size:14px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .qtag.dur{border-color:rgba(0,255,163,.4);color:var(--green);background:rgba(0,255,163,.06)}
 .qtag.warn{border-color:rgba(255,176,32,.45);color:var(--amber);background:rgba(255,176,32,.06)}
 .qstat{margin-left:auto;text-align:right}
@@ -216,7 +218,7 @@ button.sm{padding:7px 15px;font-size:13px;border-radius:8px}
 .foot{text-align:center;color:var(--mut2);font-size:12px;letter-spacing:4px;margin-top:22px}
 .foot span{color:var(--cyan)}
 /* ===== functional cards below the fold (control / watch / table / log) ===== */
-.card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:14px;padding:22px;margin:0 0 18px}
+.card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:14px;padding:24px;margin:0 0 20px}
 .card.err{border-color:rgba(255,59,92,.55);background:linear-gradient(90deg,rgba(255,59,92,.14),rgba(255,59,92,.03));color:#ff8ba0}
 label{font-size:13.5px;color:var(--mut2)}
 input,select{padding:8px 11px;border:1px solid var(--line2);border-radius:10px;font-size:14px;background:#0a1122;color:var(--txt)}
@@ -818,7 +820,7 @@ def _api_state():
             esc(("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"))
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.49</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.50</b>" % (
         esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -1115,7 +1117,7 @@ class Panel(BaseHTTPRequestHandler):
                     or register_mode_failed(st)
                     or bool((st.get("conn_failed") or {}).get("t")))
         _sys_txt = "异常" if _sys_bad else "在线"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.49</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.50</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1353,7 +1355,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.49</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.50</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s</div></div>" % _tick
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1649,7 +1651,7 @@ class Panel(BaseHTTPRequestHandler):
         <div class=frow><a href='%s/?cc=%s&meas=0'>全部节点</a> · <a href='%s/?cc=%s&ver=1&meas=0'>可切换</a></div></div></details>""" % (
             esc(_sel_cc or "未选"), "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
-        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.49</div>"
+        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.50</div>"
         self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
 
     def do_POST(self):
