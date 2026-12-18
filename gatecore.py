@@ -42,7 +42,7 @@ CSS = """*{box-sizing:border-box;margin:0;padding:0}
   --cyan:#00e5ff; --cyan2:#00b8d4; --green:#00ffa3; --red:#ff3b5c; --amber:#ffb020; --violet:#a78bfa;
   --txt:#d7e6ff; --mut:#7d92b8; --mut2:#a9bedd;
 }
-body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono",ui-monospace,Menlo,Consolas,"PingFang SC","Microsoft YaHei",sans-serif;padding:0 0 40px;overflow-x:hidden;
+body{font-size:15px;background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono",ui-monospace,Menlo,Consolas,"PingFang SC","Microsoft YaHei",sans-serif;padding:0 0 40px;overflow-x:hidden;
   background-image:radial-gradient(900px 420px at 18% -8%,rgba(0,229,255,.12),transparent 60%),radial-gradient(700px 380px at 88% 0%,rgba(167,139,250,.10),transparent 60%),linear-gradient(rgba(0,229,255,.03) 1px,transparent 1px),linear-gradient(90deg,rgba(0,229,255,.03) 1px,transparent 1px);background-size:auto,auto,46px 46px,46px 46px}
 #particles{position:fixed;inset:0;z-index:0;pointer-events:none}
 .wrap{max-width:1560px;margin:0 auto;padding:0 18px;position:relative;z-index:1}
@@ -55,9 +55,9 @@ body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono
 @keyframes breathe{0%,100%{box-shadow:0 0 24px rgba(0,229,255,.5),inset 0 0 12px rgba(0,229,255,.2)}50%{box-shadow:0 0 44px rgba(0,229,255,.85),inset 0 0 20px rgba(0,229,255,.35)}}
 .sysbar h1{font-size:22px;letter-spacing:5px;background:linear-gradient(90deg,#eef7ff 20%,var(--cyan) 40%,var(--violet) 55%,var(--green) 70%,#eef7ff 90%);background-size:220% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:shimmer 4s linear infinite}
 @keyframes shimmer{0%{background-position:220% 0}100%{background-position:-220% 0}}
-.sysbar .ver{color:var(--mut2);font-size:11px;letter-spacing:2px;margin-top:2px}
+.sysbar .ver{color:var(--mut2);font-size:12.5px;letter-spacing:2px;margin-top:2px}
 .sys-right{margin-left:auto;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-.sys-chip{border:1px solid var(--line2);background:var(--panel);border-radius:999px;padding:5px 12px;font-size:11px;letter-spacing:1px;color:var(--mut2)}
+.sys-chip{border:1px solid var(--line2);background:var(--panel);border-radius:999px;padding:6px 13px;font-size:12.5px;letter-spacing:1px;color:var(--mut2)}
 .sys-chip b{color:var(--green)}
 .sys-chip.c b{color:var(--cyan)}
 /* ===== alert (switch banner) ===== */
@@ -65,7 +65,7 @@ body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono
 .alert .spin{width:16px;height:16px;border:2px solid rgba(255,176,32,.35);border-top-color:var(--amber);border-radius:50%;animation:sp 1s linear infinite;flex:none}
 @keyframes sp{to{transform:rotate(360deg)}}
 .alert b{color:var(--amber)}
-.alert .mut{color:var(--mut2);font-size:12px}
+.alert .mut{color:var(--mut2);font-size:13px}
 .alert.sw-ok{border-color:rgba(0,255,163,.55);background:linear-gradient(90deg,rgba(0,255,163,.16),rgba(0,255,163,.03));box-shadow:0 0 22px rgba(0,255,163,.12)}
 .alert.sw-ok b{color:var(--green)}
 .alert.sw-bad{border-color:rgba(255,59,92,.55);background:linear-gradient(90deg,rgba(255,59,92,.16),rgba(255,59,92,.03));box-shadow:0 0 22px rgba(255,59,92,.12)}
@@ -80,59 +80,59 @@ body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono
 /* rotating energy border on the hero card */
 .ring{padding:2px;border:0;background:transparent;overflow:hidden}
 .ring::before{content:"";position:absolute;inset:-55%;background:conic-gradient(from 0deg,transparent 0 58%,var(--cyan) 72%,var(--green) 80%,var(--violet) 87%,transparent 96%);animation:spin 3.6s linear infinite;z-index:0}
-.ring .inner{position:relative;z-index:1;background:linear-gradient(180deg,#0b1326,#070b16);border-radius:12px;padding:22px;height:100%}
+.ring .inner{position:relative;z-index:1;background:linear-gradient(180deg,#0b1326,#070b16);border-radius:12px;padding:20px}
 .ring::after,.ring .c3,.ring .c4{display:none}
 /* ===== main grid ===== */
-.grid{display:grid;grid-template-columns:1.65fr 1fr;gap:20px;margin-bottom:20px;align-items:stretch} /* v5.47: 两列等高，左卡靠均匀间距分布填满，不留空白洞 */
+.grid{display:grid;grid-template-columns:1.55fr 1fr;gap:18px;margin-bottom:18px;align-items:start} /* v5.48: 左卡高度随内容，右队列内层滚动，两列不再互相拉长 */
 @media(max-width:820px){.grid{grid-template-columns:1fr}}
-.card{padding:22px}
-.card h2{font-size:12px;letter-spacing:4px;color:var(--mut2);margin-bottom:16px}
+.card{padding:20px}
+.card h2{font-size:14px;letter-spacing:3px;color:var(--mut2);margin-bottom:14px}
 .card h2::before{content:"▸ ";color:var(--cyan)}
-.card h2 .tag{float:right;letter-spacing:1px;color:var(--cyan);font-size:11px}
+.card h2 .tag{float:right;letter-spacing:1px;color:var(--cyan);font-size:12.5px}
 /* current node */
 .live-row{display:flex;align-items:center;gap:10px}
 .dot{width:12px;height:12px;border-radius:50%;background:var(--green);box-shadow:0 0 14px var(--green),0 0 0 6px rgba(0,255,163,.13);animation:pulse 1.8s infinite}
 @keyframes pulse{0%,100%{box-shadow:0 0 14px var(--green),0 0 0 6px rgba(0,255,163,.13)}50%{box-shadow:0 0 26px var(--green),0 0 0 10px rgba(0,255,163,.06)}}
 .dot.off{background:#54678c;box-shadow:0 0 0 6px rgba(84,103,140,.18);animation:none}
-.live-txt{color:var(--green);font-size:12px;letter-spacing:3px;font-weight:700}
+.live-txt{color:var(--green);font-size:13.5px;letter-spacing:3px;font-weight:700}
 .live-txt.off{color:var(--mut2)}
 /* v5.46 current-node card redesign */
-.ring .inner{display:flex;flex-direction:column;gap:20px;justify-content:space-between} /* v5.47: 区块间距统一加大，剩余高度均匀分布到各区块之间 */
+.ring .inner{display:flex;flex-direction:column;gap:15px;justify-content:flex-start} /* v5.48: 间距回调适中均匀，内容自然排布不拉空档 */
 .cur-head{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 .cur-head h2{margin:0}
 .cur-state{display:inline-flex;align-items:center;gap:8px;border:1px solid rgba(0,255,163,.32);background:rgba(0,255,163,.06);border-radius:999px;padding:4px 12px 4px 10px}
 .cur-state .dot{width:9px;height:9px}
 .cur-state .live-txt{letter-spacing:1px}
-.manual-pick{color:var(--amber);font-size:11px;font-weight:700;letter-spacing:1px;white-space:nowrap;border-left:1px solid var(--line2);padding-left:8px}
+.manual-pick{color:var(--amber);font-size:12.5px;font-weight:700;letter-spacing:1px;white-space:nowrap;border-left:1px solid var(--line2);padding-left:8px}
 .dot.warn{background:var(--amber);box-shadow:0 0 14px var(--amber),0 0 0 6px rgba(255,176,32,.13)}
 .live-txt.warn{color:var(--amber)}
 .cur-dur{margin-left:auto;text-align:right;line-height:1.15}
-.cur-dur span{display:block;color:var(--mut2);font-size:11px;letter-spacing:2px}
-.cur-dur b{color:var(--green);font-size:21px;font-variant-numeric:tabular-nums;text-shadow:0 0 16px rgba(0,255,163,.35)}
-.cur-meta{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;color:var(--mut2);font-size:13px;margin:0}
+.cur-dur span{display:block;color:var(--mut2);font-size:12.5px;letter-spacing:2px}
+.cur-dur b{color:var(--green);font-size:24px;font-variant-numeric:tabular-nums;text-shadow:0 0 16px rgba(0,255,163,.35)}
+.cur-meta{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;color:var(--mut2);font-size:14.5px;margin:0}
 .cur-meta .sep{opacity:.45}
-.cur-meta .chip{padding:2px 10px;font-size:11.5px}
+.cur-meta .chip{padding:3px 11px;font-size:13px}
 .metrics4{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:0}
-.metrics4 .metric{padding:10px 13px}
-.metrics4 .metric b{font-size:16px;white-space:nowrap}
-.metrics4 .metric b.since{font-size:13.5px}
-.tunband{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;margin-top:0;border:1px solid var(--line);border-radius:10px;background:rgba(0,229,255,.03);padding:10px 14px;color:var(--mut2);font-size:12.5px;line-height:1.6;overflow-wrap:anywhere}
+.metrics4 .metric{padding:12px 14px}
+.metrics4 .metric b{font-size:18px;white-space:nowrap}
+.metrics4 .metric b.since{font-size:15px}
+.tunband{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;margin-top:0;border:1px solid var(--line);border-radius:10px;background:rgba(0,229,255,.03);padding:11px 14px;color:var(--mut2);font-size:14px;line-height:1.6;overflow-wrap:anywhere}
 .tunband b{color:var(--green);font-variant-numeric:tabular-nums}
 .tunband .sep{opacity:.45}
 .tunband .lbl{letter-spacing:1px}
 .cur-status{margin:0;display:flex;flex-direction:column;gap:10px}
 .cur-status .disc{margin-top:0}
-.statusline{display:flex;flex-wrap:wrap;gap:4px 10px;color:var(--mut2);font-size:12.5px;line-height:1.7;overflow-wrap:anywhere}
+.statusline{display:flex;flex-wrap:wrap;gap:4px 10px;color:var(--mut2);font-size:14px;line-height:1.7;overflow-wrap:anywhere}
 .statusline .sep{opacity:.45}
 .actions .spacer{flex:1}
-@media(max-width:640px){.metrics4{grid-template-columns:repeat(2,1fr)}.cur-dur b{font-size:18px}.ring .inner{gap:16px}.grid{gap:16px}}
+@media(max-width:640px){.metrics4{grid-template-columns:repeat(2,1fr)}.cur-dur b{font-size:20px}.ring .inner{gap:13px}.grid{gap:14px}#q-rows{max-height:420px}}
 .exitip{font-size:clamp(30px,5.2vw,44px);font-weight:800;letter-spacing:1px;line-height:1.1;color:#fff;text-shadow:0 0 28px rgba(0,229,255,.55),0 0 60px rgba(0,229,255,.22);font-variant-numeric:tabular-nums;margin:0}
 .chips{display:flex;flex-wrap:wrap;gap:7px}
-.chip{background:rgba(0,229,255,.07);border:1px solid rgba(0,229,255,.28);color:var(--cyan);border-radius:999px;padding:4px 12px;font-size:12px}
+.chip{background:rgba(0,229,255,.07);border:1px solid rgba(0,229,255,.28);color:var(--cyan);border-radius:999px;padding:4px 12px;font-size:13px}
 .chip.green{background:rgba(0,255,163,.07);border-color:rgba(0,255,163,.32);color:var(--green)}
 .ccgrid{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
 .ccgrid form{margin:0}
-.ccchip{background:rgba(0,229,255,.06);border:1px solid rgba(0,229,255,.25);color:var(--cyan);border-radius:999px;padding:5px 12px;font-size:12px;cursor:pointer}
+.ccchip{background:rgba(0,229,255,.06);border:1px solid rgba(0,229,255,.25);color:var(--cyan);border-radius:999px;padding:6px 13px;font-size:13px;cursor:pointer}
 .ccchip b{color:#fff}
 .ccchip.sel{background:rgba(0,255,163,.14);border-color:rgba(0,255,163,.55);color:var(--green)}
 /* EKG pulse line */
@@ -152,37 +152,41 @@ body{background:var(--bg);color:var(--txt);font-family:"SF Mono","JetBrains Mono
 .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:10px;margin-top:16px}
 .metric{background:rgba(0,229,255,.045);border:1px solid var(--line);border-radius:10px;padding:11px 13px;transition:box-shadow .3s;min-width:0}
 .metric:hover{box-shadow:0 0 16px rgba(0,229,255,.22);border-color:rgba(0,229,255,.4)}
-.metric span{display:block;color:var(--mut2);font-size:11px;letter-spacing:1px;margin-bottom:4px}
-.metric b{font-size:15px;line-height:1.45;color:#eaf2ff;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.metric span{display:block;color:var(--mut2);font-size:12.5px;letter-spacing:1px;margin-bottom:4px}
+.metric b{font-size:16.5px;line-height:1.45;color:#eaf2ff;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .metric b.c{color:var(--cyan)} .metric b.g{color:var(--green)}
-.disc{margin-top:12px;padding:10px 13px;border:1px solid var(--line);border-radius:10px;background:rgba(255,176,32,.05);color:#eaf2ff;font-size:13px;line-height:1.6}
+.disc{margin-top:0;padding:11px 14px;border:1px solid var(--line);border-radius:10px;background:rgba(255,176,32,.05);color:#eaf2ff;font-size:14.5px;line-height:1.6}
 .disc b{color:var(--amber)}
 .disc.bad{border-color:rgba(255,59,92,.5);background:rgba(255,59,92,.07);color:#ffb3c0}
 /* actions */
-.actions{display:flex;gap:10px;margin-top:0;padding-top:18px;flex-wrap:wrap;align-items:center} /* v5.47: 间距由卡片 flex gap 统一，按钮上方不再一整块空白 */
+.actions{display:flex;gap:10px;margin-top:0;padding-top:14px;flex-wrap:wrap;align-items:center} /* v5.48: 按钮紧跟状态区，固定间距不贴底 */
 .ring .actions{border-top:1px solid var(--line)}
-button{background:linear-gradient(135deg,#00b8d4,#00e5ff);color:#02141c;border:0;border-radius:10px;padding:9px 18px;cursor:pointer;font-size:13px;font-weight:700;letter-spacing:1px;box-shadow:0 0 18px rgba(0,229,255,.35)}
+button{background:linear-gradient(135deg,#00b8d4,#00e5ff);color:#02141c;border:0;border-radius:10px;padding:10px 20px;cursor:pointer;font-size:14.5px;font-weight:700;letter-spacing:1px;box-shadow:0 0 18px rgba(0,229,255,.35)}
 button:hover{filter:brightness(1.15)}
 button.ghost{background:transparent;color:var(--cyan);border:1px solid rgba(0,229,255,.45);box-shadow:none}
 button.star{background:transparent;color:#ffcf3d;border:1px solid rgba(255,207,61,.55);box-shadow:0 0 12px rgba(255,207,61,.15)}
 button.red{background:transparent;color:var(--red);border:1px solid rgba(255,59,92,.5);box-shadow:none}
 button.gray{background:transparent;color:var(--cyan);border:1px solid rgba(0,229,255,.45);box-shadow:none}
 button.favb{background:transparent;color:#ffcf3d;border:1px solid rgba(255,207,61,.55);box-shadow:0 0 12px rgba(255,207,61,.15)}
-button.sm{padding:6px 13px;font-size:12px;border-radius:8px}
-/* queue */
-.qrow{padding:11px 10px;border-bottom:1px solid var(--line)}
+button.sm{padding:7px 15px;font-size:13px;border-radius:8px}
+/* queue v5.48: 恢复内层滚动框，主节点 sticky 置顶固定可见，冷备在框内滚 */
+#q-rows{max-height:545px;overflow-y:auto;padding-right:6px;scrollbar-width:thin;scrollbar-color:rgba(0,229,255,.45) rgba(0,229,255,.06)}
+#q-rows::-webkit-scrollbar{width:9px}
+#q-rows::-webkit-scrollbar-track{background:rgba(0,229,255,.05);border-radius:99px}
+#q-rows::-webkit-scrollbar-thumb{background:rgba(0,229,255,.4);border-radius:99px}
+.qrow{padding:12px 10px;border-bottom:1px solid var(--line)}
 .qrow:last-child{border-bottom:0}
-.qrow.cur{background:rgba(0,229,255,.06);border-radius:10px}
+.qrow.cur{position:sticky;top:0;z-index:3;background:#0a1830;border:1px solid rgba(0,229,255,.25);border-radius:10px}
 .qhead{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .qhead .qbtns{margin-left:auto}
-.qip{font-weight:700;font-size:15px;color:#eaf2ff;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.qsub{color:var(--mut2);font-size:12px;margin-top:3px;overflow-wrap:anywhere}
+.qip{font-weight:700;font-size:16.5px;color:#eaf2ff;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.qsub{color:var(--mut2);font-size:13.5px;margin-top:3px;overflow-wrap:anywhere}
 .qmeta{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px}
-.qtag{display:inline-block;border:1px solid var(--line2);background:rgba(0,229,255,.04);color:var(--mut2);border-radius:6px;padding:2px 8px;font-size:11.5px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.qtag{display:inline-block;border:1px solid var(--line2);background:rgba(0,229,255,.04);color:var(--mut2);border-radius:6px;padding:3px 9px;font-size:13px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .qtag.dur{border-color:rgba(0,255,163,.4);color:var(--green);background:rgba(0,255,163,.06)}
 .qtag.warn{border-color:rgba(255,176,32,.45);color:var(--amber);background:rgba(255,176,32,.06)}
 .qstat{margin-left:auto;text-align:right}
-.badge{display:inline-block;border-radius:999px;padding:3px 10px;font-size:11px;font-weight:700;letter-spacing:1px;white-space:nowrap;background:rgba(0,255,163,.1);color:var(--green);border:1px solid rgba(0,255,163,.35)}
+.badge{display:inline-block;border-radius:999px;padding:4px 11px;font-size:12.5px;font-weight:700;letter-spacing:1px;white-space:nowrap;background:rgba(0,255,163,.1);color:var(--green);border:1px solid rgba(0,255,163,.35)}
 .badge.ok{background:rgba(0,255,163,.1);color:var(--green);border:1px solid rgba(0,255,163,.35);box-shadow:0 0 10px rgba(0,255,163,.18)}
 .badge.bad{background:rgba(255,59,92,.1);color:var(--red);border:1px solid rgba(255,59,92,.35)}
 .badge.idle{background:rgba(139,161,199,.08);color:var(--mut2);border:1px solid var(--line2)}
@@ -198,36 +202,36 @@ button.sm{padding:6px 13px;font-size:12px;border-radius:8px}
 .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:10px}
 @media(max-width:640px){.stats{grid-template-columns:repeat(2,1fr)}.exitip{font-size:32px}}
 .stat{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:12px;padding:9px 14px}
-.stat b{display:block;font-size:20px;line-height:1.25;color:#fff;font-variant-numeric:tabular-nums;text-shadow:0 0 18px rgba(0,229,255,.35)}
+.stat b{display:block;font-size:22px;line-height:1.25;color:#fff;font-variant-numeric:tabular-nums;text-shadow:0 0 18px rgba(0,229,255,.35)}
 .stat b.g{color:var(--green)} .stat b.c{color:var(--cyan)}
-.stat span{color:var(--mut2);font-size:11px;letter-spacing:2px}
-.note{color:var(--mut2);font-size:12.5px;line-height:1.75;margin-top:12px;overflow-wrap:anywhere}
-.cause{color:var(--mut2);font-size:13px;line-height:1.8;margin:2px 0 12px;overflow-wrap:anywhere}
-.mut{color:var(--mut2);font-size:12px}
+.stat span{color:var(--mut2);font-size:12.5px;letter-spacing:2px}
+.note{color:var(--mut2);font-size:14px;line-height:1.75;margin-top:12px;overflow-wrap:anywhere}
+.cause{color:var(--mut2);font-size:14px;line-height:1.8;margin:2px 0 12px;overflow-wrap:anywhere}
+.mut{color:var(--mut2);font-size:13.5px}
 /* ticker */
 .ticker{border:1px solid var(--line);border-radius:10px;background:rgba(0,229,255,.03);padding:8px 14px;margin-bottom:14px}
-.ticker .track{font-size:12.5px;line-height:1.7;letter-spacing:.5px;color:var(--mut2);overflow-wrap:anywhere}
+.ticker .track{font-size:14px;line-height:1.7;letter-spacing:.5px;color:var(--mut2);overflow-wrap:anywhere}
 .ticker .track b{color:var(--cyan)}
-.foot{text-align:center;color:var(--mut2);font-size:11px;letter-spacing:4px;margin-top:22px}
+.foot{text-align:center;color:var(--mut2);font-size:12px;letter-spacing:4px;margin-top:22px}
 .foot span{color:var(--cyan)}
 /* ===== functional cards below the fold (control / watch / table / log) ===== */
-.card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:14px;padding:22px;margin:0 0 16px}
+.card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:14px;padding:20px;margin:0 0 16px}
 .card.err{border-color:rgba(255,59,92,.55);background:linear-gradient(90deg,rgba(255,59,92,.14),rgba(255,59,92,.03));color:#ff8ba0}
-label{font-size:12px;color:var(--mut2)}
-input,select{padding:7px 10px;border:1px solid var(--line2);border-radius:10px;font-size:13px;background:#0a1122;color:var(--txt)}
+label{font-size:13.5px;color:var(--mut2)}
+input,select{padding:8px 11px;border:1px solid var(--line2);border-radius:10px;font-size:14px;background:#0a1122;color:var(--txt)}
 input:focus,select:focus{outline:2px solid rgba(0,229,255,.35);border-color:var(--cyan)}
 form{display:inline}
 .frow{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:7px 0}
 .tblwrap{overflow-x:auto}
-table{width:100%;border-collapse:collapse;font-size:13px;min-width:780px}
+table{width:100%;border-collapse:collapse;font-size:14px;min-width:780px}
 table.plain{min-width:0}
-th{color:var(--mut);font-weight:600;font-size:11px;text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--mut);font-weight:600;font-size:12.5px;text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
 td{padding:8px;border-bottom:1px solid var(--line);white-space:nowrap;font-variant-numeric:tabular-nums}
 tbody tr:hover td{background:rgba(0,229,255,.05)}
 tr.cur td{background:rgba(0,229,255,.08)}
 .rank{display:inline-block;min-width:30px;text-align:center;background:#0d1830;border-radius:8px;padding:2px 6px;font-weight:600;color:var(--mut2)}
-pre{background:#050a14;border:1px solid var(--line);color:var(--mut2);border-radius:12px;padding:12px 14px;font-size:12px;line-height:1.7;overflow:auto;max-height:200px;margin:0}
-.hit{padding:5px 0;border-bottom:1px dashed var(--line);font-size:12.5px}
+pre{background:#050a14;border:1px solid var(--line);color:var(--mut2);border-radius:12px;padding:12px 14px;font-size:13px;line-height:1.7;overflow:auto;max-height:200px;margin:0}
+.hit{padding:5px 0;border-bottom:1px dashed var(--line);font-size:14px}
 .hit:last-child{border-bottom:0}
 a{color:var(--cyan)}
 /* ===== fold (country picker / queue note) ===== */
@@ -235,11 +239,11 @@ details.fold>summary{cursor:pointer;list-style:none;display:flex;align-items:cen
 details.fold>summary::-webkit-details-marker{display:none}
 details.fold>summary::before{content:"▸";color:var(--cyan);font-size:13px}
 details.fold[open]>summary::before{content:"▾"}
-.fold-title{font-size:12px;letter-spacing:4px;color:var(--mut2);font-weight:700}
-details.fold>summary .tag{margin-left:auto;letter-spacing:1px;color:var(--cyan);font-size:11px}
+.fold-title{font-size:14px;letter-spacing:4px;color:var(--mut2);font-weight:700}
+details.fold>summary .tag{margin-left:auto;letter-spacing:1px;color:var(--cyan);font-size:12.5px}
 details.fold .fold-body{margin-top:14px}
 details.qnote{margin-top:12px}
-details.qnote>summary{cursor:pointer;color:var(--cyan);font-size:12.5px;letter-spacing:1px}
+details.qnote>summary{cursor:pointer;color:var(--cyan);font-size:14px;letter-spacing:1px}
 @media(max-width:640px){.wrap{padding:0 10px}.card{padding:16px}.ring .inner{padding:16px}.metrics{grid-template-columns:repeat(auto-fit,minmax(128px,1fr))}.exitip{overflow-wrap:anywhere}}
 /* ===== account menu ===== */
 .usermenu{position:relative;flex:none}
@@ -361,7 +365,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
       setText("q-sum",d.queue.sum);
       setText("q-tag","已验证驱动 · "+d.queue.label);
       var qr=document.getElementById("q-rows");
-      if(qr){qr.innerHTML=d.queue.rows.map(qrow).join("");}
+      if(qr){var _qst=qr.scrollTop;qr.innerHTML=d.queue.rows.map(qrow).join("");qr.scrollTop=_qst;}
     }
     if(d.stats){
       var s=d.stats;
@@ -813,7 +817,7 @@ def _api_state():
             esc(("%s ms" % ex.get("web_ms")) if ex.get("web_ms") is not None else "—"))
     else:
         _tick_cur = "未连接"
-    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.47</b>" % (
+    _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.48</b>" % (
         esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
     # 表徽标：新鲜记录才有；正在验证的覆盖。
     vmap = {}
@@ -1110,7 +1114,7 @@ class Panel(BaseHTTPRequestHandler):
                     or register_mode_failed(st)
                     or bool((st.get("conn_failed") or {}).get("t")))
         _sys_txt = "异常" if _sys_bad else "在线"
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.47</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.48</div></div><div class=sys-right><span class=sys-chip>● 系统 <b>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1348,7 +1352,7 @@ class Panel(BaseHTTPRequestHandler):
                 esc(("%s ms" % _ex.get("web_ms")) if _ex.get("web_ms") is not None else "—"))
         else:
             _tick_cur = "未连接"
-        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.47</b>" % (
+        _tick = "● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; 冷备队列 %d 个已验证可切换 &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; 下次轻探 5 分钟后 &nbsp;·&nbsp; <b>CN-GK v5.48</b>" % (
             esc(tun_s), _tick_cur, _verified_n, len(nodes), cc_all)
         ticker = "<div class=ticker><div class=track id=ticker-track>%s</div></div>" % _tick
         modes = "".join("<option value='%s'%s>%s</option>" % (v, " selected" if mode == v else "", label)
@@ -1644,7 +1648,7 @@ class Panel(BaseHTTPRequestHandler):
         <div class=frow><a href='%s/?cc=%s&meas=0'>全部节点</a> · <a href='%s/?cc=%s&ver=1&meas=0'>可切换</a></div></div></details>""" % (
             esc(_sel_cc or "未选"), "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
-        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.47</div>"
+        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.48</div>"
         self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
 
     def do_POST(self):

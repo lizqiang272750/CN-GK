@@ -1399,7 +1399,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.47" in _data53.get("ticker", "")
+                     and "v5.48" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -3192,7 +3192,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.47" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.48" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3225,7 +3225,7 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "当前 1 + 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.47" in _html123,
+                     and _block123 is True and "v5.48" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3271,7 +3271,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.47" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.48" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3364,7 +3364,7 @@ results.append(check("W129 queue: current pinned, then duration order (good>no-h
                      and "上次连接 2小时0分" in (_rows129[1].get("conn_text") or "")
                      and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
                      and "已连接时长" in _html129 and "未实际连接过" in _html129
-                     and "v5.47" in _html129,
+                     and "v5.48" in _html129,
                      str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
 
 # ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
@@ -3480,7 +3480,7 @@ results.append(check("W133 layout: country+note folded, queue 3-line tags, stati
                      and "已连接 · 隧道已连接" in _html133
                      and "TUNNEL ACTIVE" not in _html133 and ">LIVE<" not in _html133
                      and "id=st-cause" in _html133 and "class=cause" in _html133
-                     and "v5.47" in _html133 and "v5.47" in _data133.get("ticker", ""),
+                     and "v5.48" in _html133 and "v5.48" in _data133.get("ticker", ""),
                      _html133[:800]))
 
 
@@ -3529,7 +3529,7 @@ results.append(check("W134 current card: head state+duration, meta line, 4 metri
                      and "class=spacer" in _card134 and "拉黑当前出口" in _card134
                      and "radar" not in _html134 and "m-livechip" not in _html134
                      and "当前隧道</span>" in _card134 and "备用隧道" not in _card134
-                     and "v5.47" in _html134,
+                     and "v5.48" in _html134,
                      _card134[:1200]))
 
 
@@ -3730,12 +3730,16 @@ results.append(check("W138 queue: stability 100% beats 61% on duration micro-dif
 
 
 # ---------------- W139: v5.47 — equal-height grid, uniform spacing, upgrade note ----------------
-results.append(check("W139 layout: equal-height grid, uniform card gap, v5.47",
-                     "align-items:stretch" in _html138
-                     and "gap:20px;justify-content:space-between" in _html138
-                     and ".actions{display:flex;gap:10px;margin-top:0;padding-top:18px" in _html138
+results.append(check("W139 layout v5.48: start grid, moderate gap, queue scroll, bigger fonts",
+                     "align-items:start" in _html138
+                     and "gap:15px;justify-content:flex-start" in _html138
+                     and "#q-rows{max-height:545px;overflow-y:auto" in _html138
+                     and ".qrow.cur{position:sticky" in _html138
+                     and "body{font-size:15px" in _html138
+                     and ".qtag{display:inline-block" in _html138 and "font-size:13px" in _html138
+                     and "qr.scrollTop=_qst" in _html138
                      and "margin-top:auto" not in _html138
-                     and "v5.47" in _html138
+                     and "v5.48" in _html138
                      and "健康时也会择优切换" in _html138,
                      _html138[:600]))
 
