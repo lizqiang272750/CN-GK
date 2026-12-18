@@ -540,9 +540,8 @@ def _prewarm_top(cfg):
         mb = (vstat.get(ip) or {}).get("mbps")
         return float(mb) if isinstance(mb, (int, float)) else -1.0
 
-    # v5.51：预热队首与冷备队列/自动切换同一排序（点赞>单次时长>ipqc>
-    # 速度>稳定>延时>rank）。旧口径点赞>速度>延时没跟 v5.43/v5.45
-    # 更新，预热的常不是队首，切换时只能停掉重建、加速落空。
+    # v5.52：预热队首与冷备队列/自动切换同一排序（点赞>速度>单次>
+    # ipqc>稳定>延时>rank），预热的即队首，切换不用停掉重建。
     _cstats_w = st.get("conn_stats") or {}
     try:
         _probe_w = get_probe() or {}

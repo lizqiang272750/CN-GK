@@ -6,7 +6,7 @@ import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
 import gc_common
-from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, node_priority_key, single_conn_sec, session_elapsed_sec, fmt_duration, UPGRADE_CHECK_INTERVAL_SEC, UPGRADE_COOLDOWN_SEC, UPGRADE_MIN_SESSION_SEC, UPGRADE_HEAD_MAX_SEC, UPGRADE_SINGLE_RATIO, UPGRADE_SINGLE_MIN_GAP_SEC, manual_pick_ip, is_manual_pick, set_manual_pick, clear_manual_pick
+from gc_common import FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, node_priority_key, single_conn_sec, session_elapsed_sec, fmt_duration, UPGRADE_CHECK_INTERVAL_SEC, UPGRADE_COOLDOWN_SEC, UPGRADE_MIN_SESSION_SEC, UPGRADE_SPEED_RATIO, UPGRADE_SPEED_MIN_GAP_MBPS, SPEED_NEUTRAL_MBPS, manual_pick_ip, is_manual_pick, set_manual_pick, clear_manual_pick
 from gc_nodes import rank_score, hist_get
 from gc_probe import _dev_mark, _dev_table, _verify_write, fav_verify, WHY_TEXT, ipqc_check, get_probe
 
@@ -1075,7 +1075,7 @@ def _primary_ready(chain):
             return v.get("verified") is True and (now - float(v.get("vt", 0) or 0)) < FAV_VERIFY_TTL_SEC
         except Exception:
             return False
-    # v5.51：回切目标与冷备队列同一顺序（点赞>单次>ipqc>速度>稳定>延时>
+    # v5.52：回切目标与冷备队列同一顺序（点赞>速度>单次>ipqc>稳定>延时>
     # rank），排第一的就是队列队首。
     def _pvms(ip):
         _vm = (vstat.get(ip) or {}).get("vms")
@@ -1298,8 +1298,8 @@ def connect_node(cfg, target, cc_hint="", track_switch=False, exclude_ip=None, e
             # （该国已验证数多、最高评分高）排进回落段。点赞只是偏好。
             by_ip = {n["ip"]: n for n in nodes}
             def _vkey(n):
-                # v5.51：已验证节点排序与冷备队列统一词典序——点赞 > 单次
-                # 时长 > ipqc > 速度 > 稳定 > 验证延时 > rank。
+                # v5.52：已验证节点排序与冷备队列统一词典序——点赞 > 速度
+                # > 单次时长 > ipqc > 稳定 > 验证延时 > rank。
                 return node_priority_key(
                     n["ip"] in likeset, _cstats0.get(n["ip"]), _vs0.get(n["ip"]),
                     _vmbps0(n["ip"]), _vstab0(n["ip"]), _vms0(n["ip"]), n.get("rank"))
@@ -2148,9 +2148,9 @@ def _manual_picked_current(st, cur_ip):
 
 
 def _upgrade_check(cfg):
-    """v5.47 择优升级切换：当前健康时，若冷备队首是显著更优的稳定长连
-    节点，主动切过去。此前系统只在断开/不稳/ipqc 不合格时切换，健康时
-    单次连过 8 小时的节点只能在冷备干等（用户 2026-12-18 报告）。
+    """v5.52 择优升级切换：当前健康时，若冷备队首速度显著更快，主动
+    切过去。此前系统只在断开/不稳/ipqc 不合格时切换，健康时慢节点
+    会一直坐着（用户 2026-12-18 报告）。
 
     触发门槛（常量见 gc_common，保守防抖）：
     - 仅 auto/fixed-country；注册模式/手动/fixed-ip 绝不触发；
@@ -2160,9 +2160,10 @@ def _upgrade_check(cfg):
       ≥ UPGRADE_COOLDOWN_SEC（失败也计冷却）；
     - 队首 = 选定国新鲜已验证（30 分钟徽标）、未拉黑、非回切排除期，
       按冷备队列同一排序排第一；
-    - 队首最长单次 ≥ UPGRADE_HEAD_MAX_SEC，且单次时长 ≥ 当前有效单次
-      （历史最长与本次已连取大）UPGRADE_SINGLE_RATIO 倍、至少长
-      UPGRADE_SINGLE_MIN_GAP_SEC（当前已连越久越难被换掉）；
+    - 队首须有实测速度（中性值不触发），且速度 ≥ 当前速度
+      UPGRADE_SPEED_RATIO 倍、至少快 UPGRADE_SPEED_MIN_GAP_MBPS；
+      当前速度取 current.exit.speed_mbps、其次验证 mbps，都没有
+      按中性 SPEED_NEUTRAL_MBPS（5）算，队首须 ≥15 Mbps 才切；
     - 当前被点赞而队首没被点赞时不切（用户偏好优先）。
     切换走 connect_node 点名试连 + keep_current_on_fail：队首连不上
     就留在当前（双隧道零断网、单隧道只回切原节点），不顺延其他冷备。
@@ -2230,41 +2231,42 @@ def _upgrade_check(cfg):
              and not is_blacklisted(n["ip"], (vstat.get(n["ip"]) or {}).get("vexit"))]
     if not cands:
         return False
-    # v5.51：队首判定与队列同一词典序（点赞>单次>ipqc>速度>稳定>延时）。
+    # v5.52：队首判定与队列同一词典序（点赞>速度>单次>ipqc>稳定>延时）。
     cands.sort(key=lambda n: node_priority_key(
         n["ip"] in likeset, cstats.get(n["ip"]), vstat.get(n["ip"]),
         _mbps(n["ip"]), _stab(n["ip"]), _vms(n["ip"]), n.get("rank")))
     head = cands[0]
     if cur_ip in likeset and head["ip"] not in likeset:
         return False
-    head_ent = cstats.get(head["ip"]) or {}
-    try:
-        head_max = int(head_ent.get("max_sec") or 0)
-    except Exception:
-        head_max = 0
-    if head_max < UPGRADE_HEAD_MAX_SEC:
+    # v5.52：触发只看速度差距。队首必须有实测速度（无数据靠中性
+    # 5 Mbps 排到队首也不触发，证据不足不折腾出口）；当前速度优先
+    # current.exit.speed_mbps（面板测速/速度循环实测），其次验证
+    # mbps，都没有按中性 5 算。单次/ipqc/稳定只决定谁是队首。
+    head_mbps = _mbps(head["ip"])
+    if head_mbps < 0:
         return False
-    # v5.51：触发只看单次时长差距——当前有效单次 = 历史最长与本次已连
-    # 取大（当前连得越久越难被换）；队首须 ≥2 小时（上）、≥当前 3 倍
-    # 且至少长 1 小时。ipqc/速度/稳定只决定谁是队首，不抵偿时长差距。
-    cur_ent = cstats.get(cur_ip) or {}
-    try:
-        cur_single = max(int(cur_ent.get("max_sec") or 0), int(elapsed))
-    except Exception:
-        cur_single = int(elapsed)
-    if (head_max < cur_single * UPGRADE_SINGLE_RATIO
-            or head_max - cur_single < UPGRADE_SINGLE_MIN_GAP_SEC):
+    cur_mbps = None
+    _ex = cur.get("exit") or {}
+    for _v in (_ex.get("speed_mbps"), (vstat.get(cur_ip) or {}).get("mbps")):
+        if isinstance(_v, (int, float)) and not isinstance(_v, bool) and _v >= 0:
+            cur_mbps = float(_v); break
+    cur_known = cur_mbps is not None
+    if not cur_known:
+        cur_mbps = SPEED_NEUTRAL_MBPS
+    if (head_mbps < cur_mbps * UPGRADE_SPEED_RATIO
+            or head_mbps - cur_mbps < UPGRADE_SPEED_MIN_GAP_MBPS):
         return False
     # 先写冷却再尝试：失败也进冷却，防每轮评估都撞同一个坏队首。
     st2 = get_state(); st2["last_upgrade_switch"] = now; set_state(st2)
-    add_event("择优切换：冷备队首 %s 单次最长连过 %s，显著优于当前 %s"
-              "（有效单次 %s），主动切换"
-              % (head["ip"], fmt_duration(head_max),
-                 cur_ip, fmt_duration(cur_single)))
+    add_event("择优切换：冷备队首 %s 速度 %.1f Mbps，显著快于当前 %s"
+              "（%.1f Mbps%s），主动切换"
+              % (head["ip"], head_mbps, cur_ip, cur_mbps,
+                 "" if cur_known else "，当前无测速按中性算"))
     ok = connect_node(cfg, head, expect_current_ip=cur_ip,
                       end_reason="upgrade_switch", keep_current_on_fail=True)
     if ok:
-        add_event("择优切换成功：已连到稳定长连节点 %s" % head["ip"])
+        add_event("择优切换成功：已连到更快节点 %s（%.1f Mbps）"
+                  % (head["ip"], head_mbps))
     else:
         add_event("择优切换失败：%s 未连上，保持当前节点 %s 不变（30 分钟冷却）"
                   % (head["ip"], cur_ip))
