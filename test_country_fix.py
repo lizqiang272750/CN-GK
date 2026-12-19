@@ -15,6 +15,7 @@ preserved on top of the upstream fix.
 """
 import importlib.util
 import os
+import sys
 import tempfile
 import threading
 
@@ -150,3 +151,4 @@ results.append(check("C5 measured US node tried before unmeasured US node",
 print()
 print("ALL PASS" if all(results) else "SOME FAILED")
 print("%d PASS, %d FAIL" % (sum(1 for x in results if x), sum(1 for x in results if not x)))
+sys.exit(0 if all(results) else 1)

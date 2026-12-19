@@ -2,6 +2,10 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## CI 修正 — 2026-12-19（无程序改动，不需部署）
+
+**CI 覆盖全部 6 个套件**。起因：接管核查发现 `.github/workflows/ci.yml` 停在 v5.4.1 时代——只跑 4 个套件（标注 157 断言），test_verified_switch（79）与 test_verify_v57（372）从未进 CI，611 断言里 451 个 CI 不覆盖，近期回归修复大多在这两套；编译检查也漏 `gc_archive.py`。另 test_country_fix 失败时退出码仍为 0，CI 抓不到。修法：①CI 跑全部 6 套件（标注 611 断言），编译补 gc_archive.py/test_verified_switch.py/test_verify_v57.py；②test_country_fix 末尾按结果 `sys.exit`（与其他 5 套件同口径）。gatecore 七个程序文件未动，版本号仍 v5.60，服务器无需部署。测试 611 断言不变（Windows 本地 608 通过，余 3 个 W74/W75/W225 依赖 Linux 的 SIGUSR1/libc malloc_trim/进程检查，交 CI 在 ubuntu 上验）。下发 script `node --check` 仍为发版手动步骤，未进 CI。回退：还原 ci.yml 与 test_country_fix.py 两个文件。
+
 ## v5.60 — 2026-12-19
 
 **徽标写入事务修复（补货 9 小时补不出的真根因）+ 补货供给/分配改进**。起因：06:53 面板 US 已验证 0/39、补货持续 9 小时 53 分从未退出，当前美国 Frontier ipqc100 已连接 2 小时 11 分却不计入已验证、最近验证停在昨晚 20:29；档案重测 637 次只复活 4 个。根因代码实证：`_verify_write`/`_fav_verify_write` 的事务回调 `return bool(_grace)`，而 `update_state` 约定 mutator 返回 False=放弃写入——非宽限（绝大多数）返回 False，徽标、失败记录、健康续徽标、连接提交徽标、档案复活徽标自 v5.55 事务化起全部被丢弃，只有宽限写入（保留旧 vt）能落盘。测试桩 get_state 返回同一 dict 对象、原地修改可见，掩盖了放弃写入。修法：回调恒 return True，宽限标志经闭包带出；新增拷贝语义 state 断言（W229-W231，含健康 tick 端到端续 vt）。补货改进：①轮探 UDP 单包改双包（总超时不变，防丢包误杀供给，39 个 US 只有 4 个轮探通）；②补货期轮探不通的选定国节点每轮 2 个探索试连配额（排轮探通之后，失败照常冷却）；③档案复活率 0.63% 却先行占 4/8 名额——有主候选时档案降为 2 个/轮、预算 75→50 秒，主候选为空仍独占；④补货期档案连败修剪门槛 6→12，不自我消耗稀缺 US 档案（58→51）。排序双口径/择优/手动保护/注册语义/ipqc90 未动，E2 不加进程。测试 611 PASS（10/21/119/10/79/372，新增 W229-W232，W4/W42/W43/W155 按探索配额新口径更新），下发 3 个 script node --check 通过。回退恢复 .bak.v559。
