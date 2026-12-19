@@ -2281,6 +2281,12 @@ def _connect_node_impl(cfg, target, cc_hint="", track_switch=False, exclude_ip=N
                                   "active_dev": act.dev if act else dev,
                                   "standby_dev": TUNNEL.idle_slot().dev if TUNNEL.idle_slot() else None}
                 st["user_disconnected"] = False
+                # v5.61：切换/重连已成功，把 last_disconnect 中停留在“正在…”的进行态文案更新为已完成。
+                _ld = st.get("last_disconnect")
+                if isinstance(_ld, dict) and str(_ld.get("action") or "").startswith("正在"):
+                    _ld = dict(_ld)
+                    _ld["action"] = "已切到 %s" % n["ip"]
+                    st["last_disconnect"] = _ld
                 return True
 
         def _commit_after(n, info, ms, dev=None):
@@ -3084,6 +3090,7 @@ def reconcile_startup(cfg):
     except Exception:
         pass
     def _mut_bad(_st):
+        _old_cur_ip = (_st.get("current") or {}).get("ip") or cur.get("ip", "")
         close_session_in_state(_st, "restart_residual")
         _st["current"] = None
         _st["standby"] = None
@@ -3091,7 +3098,7 @@ def reconcile_startup(cfg):
                               "reason": "重启后隧道残影已清理"}
         # v5.57 重启清理也是断开，上次断开字段同步更新（此前停在旧节点）
         _st["last_disconnect"] = {"t": time.strftime("%H:%M:%S"),
-                                  "ip": (_st.get("current") or {}).get("ip") or cur.get("ip", ""),
+                                  "ip": _old_cur_ip,
                                   "why_text": "服务重启，隧道残影已清理",
                                   "action": "正在自动重连"}
         _st["health"] = {"status": "failed", "fail_count": 0,
@@ -3390,14 +3397,16 @@ def _health_reswitch(cfg, cur, mode, note, end_reason="health_fail", dead_why="n
         _action = "正在切到已验证节点"
         _detail = "（轻探仍通）" if _diag.get("node_alive") else ""
     _diag["action"] = _action
-    _st2 = get_state(); _st2["last_disconnect"] = _diag
-    # v5.36：回切排除期——自动切走的坏节点 30 分钟内不自动选回，防乒乓。
-    if mode in ("auto", "fixed-country") and cur.get("ip"):
-        _excl = _st2.get("excluded") if isinstance(_st2.get("excluded"), dict) else {}
-        _excl[cur["ip"]] = time.time() + EXIT_EXCLUDE_SEC
-        _st2["excluded"] = {k: v for k, v in _excl.items()
-                            if isinstance(v, (int, float)) and v > time.time()}
-    set_state(_st2)
+    def _mut_rs(_st2):
+        _st2["last_disconnect"] = _diag
+        # v5.36：回切排除期——自动切走的坏节点 30 分钟内不自动选回，防乒乓。
+        if mode in ("auto", "fixed-country") and cur.get("ip"):
+            _excl = _st2.get("excluded") if isinstance(_st2.get("excluded"), dict) else {}
+            _excl[cur["ip"]] = time.time() + EXIT_EXCLUDE_SEC
+            _st2["excluded"] = {k: v for k, v in _excl.items()
+                                if isinstance(v, (int, float)) and v > time.time()}
+        return True
+    gc_common.update_state(_mut_rs)
     # H10：判死同步摘徽标（手动模式等用户处理也摘——节点已判死，
     # 不能继续以新鲜徽标计冷备；fixed-ip 重连成功会重新写徽标）。
     _note_dead_badge(cur.get("ip"), dead_why)
@@ -3417,11 +3426,10 @@ def _health_reswitch(cfg, cur, mode, note, end_reason="health_fail", dead_why="n
         _ok_fb = connect_node(cfg, None, "", exclude_ip=cur.get("ip"),
                               expect_current_ip=cur.get("ip"), end_reason=end_reason)
         if _ok_fb is True:
-            _st3 = get_state()
-            _st3["fixed_fallback"] = {"fixed_ip": cur.get("ip"),
-                                      "t": time.strftime("%H:%M:%S"),
-                                      "last_try": time.time()}
-            set_state(_st3)
+            gc_common.update_state_fields(
+                fixed_fallback={"fixed_ip": cur.get("ip"),
+                                "t": time.strftime("%H:%M:%S"),
+                                "last_try": time.time()})
         return _ok_fb
     if mode in ("auto", "fixed-country"):
         # v5.34：自动重切排除当前节点（切到冷备，不原地重连）。
@@ -3853,17 +3861,18 @@ def _health_tick(cfg, ctx):
             if _mode != "manual":
                 _last = float(_st.get("last_drift_reswitch", 0) or 0)
                 if time.time() - _last >= 300:
-                    _st2 = get_state(); _st2["last_drift_reswitch"] = time.time(); set_state(_st2)
+                    gc_common.update_state_fields(last_drift_reswitch=time.time())
                     add_event("出口漂移：正在重新切换（主标记路由漏到 E2 直连）")
                     # M8：漂移重切带 exclude+排除期（fixed-ip 除外，
                     # 它本就要重连同一节点）——不再原地重连同一节点。
                     if _mode in ("auto", "fixed-country") and cur.get("ip"):
-                        _st_d = get_state()
-                        _excl_d = _st_d.get("excluded") if isinstance(_st_d.get("excluded"), dict) else {}
-                        _excl_d[cur["ip"]] = time.time() + EXIT_EXCLUDE_SEC
-                        _st_d["excluded"] = {k: v for k, v in _excl_d.items()
-                                             if isinstance(v, (int, float)) and v > time.time()}
-                        set_state(_st_d)
+                        def _mut_excl_d(_st_d):
+                            _excl_d = _st_d.get("excluded") if isinstance(_st_d.get("excluded"), dict) else {}
+                            _excl_d[cur["ip"]] = time.time() + EXIT_EXCLUDE_SEC
+                            _st_d["excluded"] = {k: v for k, v in _excl_d.items()
+                                                 if isinstance(v, (int, float)) and v > time.time()}
+                            return True
+                        gc_common.update_state(_mut_excl_d)
                     if _mode == "fixed-ip":
                         _nodes = enriched_pool()
                         _tgt = next((x for x in _nodes if x["ip"] == cur.get("ip")), None)
@@ -3897,16 +3906,17 @@ def _health_tick(cfg, ctx):
                 if _mode_u == "manual":
                     # 手动模式只记一次事件（unstable_noted 防刷屏，恢复后由 _stability_push 清掉）。
                     if not bool((_st_u.get("exit_stability") or {}).get("unstable_noted")):
-                        _st_u2 = get_state()
-                        _es2 = _st_u2.get("exit_stability") or {}
-                        _es2["unstable_noted"] = True
-                        _st_u2["exit_stability"] = _es2
-                        set_state(_st_u2)
+                        def _mut_un(_st_u2):
+                            _es2 = _st_u2.get("exit_stability") or {}
+                            _es2["unstable_noted"] = True
+                            _st_u2["exit_stability"] = _es2
+                            return True
+                        gc_common.update_state(_mut_un)
                         add_event("出口不稳定（%s），手动模式不自动切换" % _detail_u)
                 else:
                     _last_sw = float(_st_u.get("last_unstable_switch", 0) or 0)
                     if time.time() - _last_sw >= EXIT_STABILITY_COOLDOWN_SEC:
-                        _st_sw = get_state(); _st_sw["last_unstable_switch"] = time.time(); set_state(_st_sw)
+                        gc_common.update_state_fields(last_unstable_switch=time.time())
                         if _reason_u == "latency":
                             add_event("出口延迟过高（平均延迟 %dms，最近 %d 次检查），自动切换" % (_avg_u or 0, _n))
                         else:

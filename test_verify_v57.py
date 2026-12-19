@@ -995,7 +995,7 @@ gc._health_tick({}, _ctx)  # v5.36：失败 1 次（复查亦失败）立即切�
 _diag = e.state.get("last_disconnect") or {}
 results.append(check("W30 disconnect diagnosed as drop_ip_changed",
                      _diag.get("why") == "drop_ip_changed" and _diag.get("ip_changed") == "203.0.113.99"
-                     and _diag.get("action") == "正在跟过去新 IP", str(_diag)))
+                     and _diag.get("action") == "已切到 203.0.113.99", str(_diag)))  # v5.61: 切换完成更新进行态文案
 results.append(check("W30 reconnect follows the new IP",
                      e.state.get("current", {}).get("ip") == "203.0.113.99", str(e.state.get("current"))))
 results.append(check("W30 diagnosis event recorded",
@@ -1411,7 +1411,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.60" in _data53.get("ticker", "")
+                     and "v5.61" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -3220,7 +3220,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.60" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.61" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3253,7 +3253,7 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "已验证 1 个 · 当前未验证（ipqc 不合格，不计入已验证）+ 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.60" in _html123,
+                     and _block123 is True and "v5.61" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3299,7 +3299,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.60" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.61" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3392,7 +3392,7 @@ results.append(check("W129 queue: current pinned, then speed order before durati
                      and "上次连接 2小时0分" in (_rows129[2].get("conn_text") or "")
                      and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
                      and "已连接时长" in _html129 and "未实际连接过" in _html129
-                     and "v5.60" in _html129,
+                     and "v5.61" in _html129,
                      str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
 
 # ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
@@ -3509,7 +3509,7 @@ results.append(check("W133 layout: country+note folded, queue 3-line tags, stati
                      and "已连接 · 隧道已连接" in _html133
                      and "TUNNEL ACTIVE" not in _html133 and ">LIVE<" not in _html133
                      and "id=st-cause" in _html133 and "class=cause" in _html133
-                     and "v5.60" in _html133 and "v5.60" in _data133.get("ticker", ""),
+                     and "v5.61" in _html133 and "v5.61" in _data133.get("ticker", ""),
                      _html133[:800]))
 
 
@@ -3558,7 +3558,7 @@ results.append(check("W134 current card: head state+duration, meta line, 4 metri
                      and "class=cur-actions" in _card134 and "拉黑当前出口" in _card134
                      and "radar" not in _html134 and "m-livechip" not in _html134
                      and "当前隧道</span>" in _card134 and "备用隧道" not in _card134
-                     and "v5.60" in _html134,
+                     and "v5.61" in _html134,
                      _card134[:1200]))
 
 
@@ -3769,7 +3769,7 @@ results.append(check("W139 layout v5.52: stretch align, uniform gap, queue scrol
                      and ".qtag{display:inline-block" in _html138 and "font-size:13.5px" in _html138
                      and "qr.scrollTop=_qst" in _html138
                      and "margin-top:auto" not in _html138
-                     and "v5.60" in _html138
+                     and "v5.61" in _html138
                      and "健康时也会择优切换" in _html138,
                      _html138[:600]))
 
@@ -4030,7 +4030,7 @@ results.append(check("W148 actions beside current IP, no bottom actions row, gen
                      and "/disconnect" in _html138
                      and "padding:26px" in _html138
                      and "clamp(34px,5.6vw,48px)" in _html138
-                     and "v5.60" in _html138,
+                     and "v5.61" in _html138,
                      _html138[:600]))
 
 
@@ -4180,7 +4180,7 @@ if _html151:
     results.append(check("W151e panel emergency banner html itself (bad class)",
                          "id=m-emergency" in _html151 and "alert sw sw-bad' id=m-emergency" in _html151
                          and ("补货验证中" in _html151 or "等待重连，补货暂停" in _html151)
-                         and "冷却最早到期" in _html151 and "v5.60" in _html151))
+                         and "冷却最早到期" in _html151 and "v5.61" in _html151))
 # 择优保位：已验证 ≤2 时不择优（_upgrade_env 默认当前+队首共 2 个已验证）
 e = _upgrade_env()
 del e.state["verify_status"]["203.0.113.21"]  # 只剩当前+队首 2 个已验证
@@ -5557,7 +5557,7 @@ results.append(check("W209 system chip id + api system + ipqc banner element",
                      "id=sys-chip-txt" in _html209 and "异常" in _html209
                      and (_api209.get("system") or {}).get("text") == "异常"
                      and "id=m-ipqc-breaker" in _html209
-                     and "v5.60" in _html209,
+                     and "v5.61" in _html209,
                      str(_api209.get("system"))))
 # W210 补货横幅无活动隧道等待重连（API text 本身）
 _st210 = dict(_st151)
@@ -5811,6 +5811,76 @@ _src232 = _insp232.getsource(_gcp229.verify_round)
 results.append(check("W232 emergency explore quota for probe-false US, archive reserve 2",
                      "_explore[:2]" in _src232 and "_arc_reserve = 3 if" in _src232
                      and "budget_sec=50" in _src232, ""))
+
+# ---------------- W233-W236: v5.61 面板口径一致性 + 事务写修复 ----------------
+# W233 connect_node 提交后，last_disconnect.action 的“正在…”更新为“已切到 <IP>”（拷贝语义）。
+e = Env(pool=[US1, US2], dual=True); e.install()
+e.state["cc"] = "US"; e.state["mode"] = "auto"
+e.tun.ok_ips = {US2["ip"]}; e.tun.exit_ok_ips = {US2["ip"]}
+e.state["last_disconnect"] = {"t": "09:52:53", "ip": "70.189.147.129",
+                              "why_text": "空闲超时", "action": "正在切到已验证节点"}
+_store233 = {"state": _copy229.deepcopy(e.state)}
+gc.get_state = lambda: _copy229.deepcopy(_store233["state"])
+gc.set_state = lambda st: _store233.__setitem__("state", _copy229.deepcopy(st))
+e.state = _store233["state"]
+_ok233 = gc.connect_node({}, US2)
+_ld233 = _store233["state"].get("last_disconnect") or {}
+results.append(check("W233 commit updates stale last_disconnect action to completed IP",
+                     _ok233 is True and _ld233.get("action") == ("已切到 %s" % US2["ip"])
+                     and "正在" not in str(_ld233.get("action") or ""),
+                     str(_ld233)))
+# W234 轮探稳定 0%（以验证为准）三处同口径 + /api/state 断连文本全角逗号。
+e = Env(pool=[US1, US2], dual=True); e.install()
+e.state["cc"] = "US"; e.state["mode"] = "auto"
+e.set_current(US1)
+_now234 = time.time()
+e.state["verify_status"] = {
+    US1["ip"]: {"verified": True, "vt": _now234, "vexit": US1["ip"], "ipqc": {"status": "pass", "score": 100}},
+    US2["ip"]: {"verified": True, "vt": _now234, "vexit": US2["ip"], "ipqc": {"status": "pass", "score": 100}},
+}
+e.state["last_disconnect"] = {"t": "09:52:53", "ip": "70.189.147.129",
+                              "why_text": "空闲超时", "action": "已切到 " + US1["ip"]}
+gc.get_probe = lambda: {
+    US1["ip"]: {"ok": False, "up": 0.0, "t": _now234},
+    US2["ip"]: {"ok": True, "ms": 50, "up": 0.7, "t": _now234},
+}
+_html234 = render_panel(e.state, pool=[US1, US2])
+_data234 = render_api(e.state, pool=[US1, US2])
+_disc234 = ((_data234.get("current") or {}).get("disc") or {})
+results.append(check("W234 stability 0% qualified on verified/current nodes and disc comma unified",
+                     "轮探稳定 0%（以验证为准）" in _html234
+                     and "轮探稳定 70%（以验证为准）" not in _html234
+                     and "轮探稳定 70%" in _html234
+                     and "（以验证为准）" in _insp232.getsource(gc)
+                     and "空闲超时，已切到 " + US1["ip"] == _disc234.get("text"),
+                     str((_disc234, "轮探稳定 0%（以验证为准）" in _html234))))
+# W235 gc_tunnel / gc_probe / gatecore 事务写结构回归：不再整表 set_state 覆盖单字段。
+import gc_tunnel as _gt235
+_src_gt_rs = _insp232.getsource(_gt235._health_reswitch)
+_src_gt_ht = _insp232.getsource(_gt235._health_tick)
+_src_gp_pw = _insp232.getsource(_gcp229._prewarm_top)
+_src_gp_vr = _insp232.getsource(_gcp229.verify_round)
+_src_gc_post = _insp232.getsource(gc.Panel.do_POST)
+results.append(check("W235 single-field state writes use update_state transactions",
+                     "set_state(_st2)" not in _src_gt_rs
+                     and "set_state(_st3)" not in _src_gt_rs
+                     and "set_state(_st_d)" not in _src_gt_ht
+                     and "set_state(_st_sw)" not in _src_gt_ht
+                     and "set_state(_st_u2)" not in _src_gt_ht
+                     and "set_state(_st_f)" not in _src_gp_pw
+                     and "set_state(_st)" not in _src_gp_pw
+                     and "set_state(_st)" not in _src_gp_vr
+                     and "update_state(_mut_sp)" in _src_gc_post
+                     and "_cur_ip_sp" in _src_gc_post
+                     and "update_state(_mut_reg_on)" in _src_gc_post
+                     and "update_state(_mut_reg_off)" in _src_gc_post
+                     and "update_state(_mut_reg_ext)" in _src_gc_post,
+                     ""))
+# W236 gatecore.py POST 回调统一 return True（不再返回 st）。
+results.append(check("W236 panel update_state callbacks return True",
+                     "return st\n" not in _src_gc_post
+                     and "or True" in _src_gc_post,
+                     ""))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

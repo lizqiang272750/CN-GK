@@ -996,21 +996,22 @@ def _prewarm_top(cfg):
             except Exception:
                 pass
             try:
-                _st_f = get_state()
-                _sb_f = _st_f.get("standby")
-                if isinstance(_sb_f, dict) and _sb_f.get("status") == "已预热":
-                    _st_f["standby"] = None
-                    set_state(_st_f)
+                def _mut_pwf(_st_f):
+                    _sb_f = _st_f.get("standby")
+                    if isinstance(_sb_f, dict) and _sb_f.get("status") == "已预热":
+                        _st_f["standby"] = None
+                        return True
+                    return False
+                gc_common.update_state(_mut_pwf)
             except Exception:
                 pass
             return False
         if verified:
-            _st = get_state()
             _idle = TUNNEL.idle_slot()
-            _st["standby"] = {"dev": _idle.dev if _idle is not None else "",
-                              "ip": top["ip"], "cc": top["cc"], "status": "已预热",
-                              "since": time.time()}
-            set_state(_st)
+            gc_common.update_state_fields(
+                standby={"dev": _idle.dev if _idle is not None else "",
+                         "ip": top["ip"], "cc": top["cc"], "status": "已预热",
+                         "since": time.time()})
             print("[prewarm] 空闲槽已预热 %s（%s）" % (top["ip"], top["cc"]), flush=True)
             return True
         return False
@@ -1703,21 +1704,23 @@ def verify_round(cfg=None, limit=None):
                 _idle = TUNNEL.idle_slot()
                 if _idle is not None and getattr(_idle, "dev", None): _dev = _idle.dev
             except Exception: pass
-            _st = get_state()
-            _st["standby"] = {"dev": _dev, "ip": ip, "cc": cc or "", "status": "正在验证",
-                              "since": time.time(), "done": done + 1, "total": total}
-            set_state(_st)
+            gc_common.update_state_fields(
+                standby={"dev": _dev, "ip": ip, "cc": cc or "", "status": "正在验证",
+                         "since": time.time(), "done": done + 1, "total": total})
             _mine["ip"] = ip
         except Exception:
             pass
     def _clear_verifying():
         # 只清自己写的那条：切换流程也用 standby（status 是英文 verifying），绝不能抢。
         try:
-            _st = get_state()
-            _sb = _st.get("standby")
-            if isinstance(_sb, dict) and _sb.get("status") == "正在验证" and _sb.get("ip") == _mine["ip"]:
-                _st["standby"] = None
-                set_state(_st)
+            _mine_ip = _mine["ip"]
+            def _mut_cv(_st):
+                _sb = _st.get("standby")
+                if isinstance(_sb, dict) and _sb.get("status") == "正在验证" and _sb.get("ip") == _mine_ip:
+                    _st["standby"] = None
+                    return True
+                return False
+            gc_common.update_state(_mut_cv)
         except Exception:
             pass
         _mine["ip"] = None

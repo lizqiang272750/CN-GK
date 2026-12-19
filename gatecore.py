@@ -318,14 +318,14 @@ document.querySelectorAll("[data-count]").forEach(function(el){
     var dot=r.verifying?"<span class=pdot style='background:#ffb020'></span>":"<span class=pdot style='background:#00ffa3'></span>";
     var live,bts,meta="";
     var swf="<form method=post action='"+BASE+"/switch'><input type=hidden name=ip value='"+esc(r.ip)+"'><button class=sm>切换</button></form>";
-    if(r.is_cur){live="<span class='badge main'>主节点</span>";if(r.blacklisted)live+=" <span class='badge bad'>已拉黑</span>";else if(r.ipqc)meta+="<span class=qtag>"+esc(r.ipqc)+"</span>";if(r.mbps!=null)meta+="<span class=qtag>验证速度 "+r.mbps+" Mbps</span>";if(r.stability!=null)meta+="<span class=qtag>轮探稳定 "+Math.round(r.stability*100)+"%</span>";bts="<span class='badge idle'>当前连接</span>";}
+    if(r.is_cur){live="<span class='badge main'>主节点</span>";if(r.blacklisted)live+=" <span class='badge bad'>已拉黑</span>";else if(r.ipqc)meta+="<span class=qtag>"+esc(r.ipqc)+"</span>";if(r.mbps!=null)meta+="<span class=qtag>验证速度 "+r.mbps+" Mbps</span>";if(r.stability!=null){var _sp=Math.round(r.stability*100);meta+="<span class=qtag>轮探稳定 "+_sp+"%"+(_sp===0?"（以验证为准）":"")+"</span>";}bts="<span class='badge idle'>当前连接</span>";}
     else if(r.verifying){live="<span class='badge verifying'>验证中…</span>";bts=swf;}
     else{
       live="<span class='badge verified'>✓ 已验证可切换</span>";
       if(r.probe_ms!=null)meta+="<span class=qtag>轮探 "+r.probe_ms+" ms</span>";
       if(r.vms!=null)meta+="<span class=qtag>验证 "+r.vms+" ms</span>";
       if(r.mbps!=null)meta+="<span class=qtag>验证速度 "+r.mbps+" Mbps</span>";
-      if(r.stability!=null)meta+="<span class=qtag>轮探稳定 "+Math.round(r.stability*100)+"%</span>";
+      if(r.stability!=null){var _sp2=Math.round(r.stability*100);meta+="<span class=qtag>轮探稳定 "+_sp2+"%"+(_sp2===0?"（以验证为准）":"")+"</span>";}
       if(r.ipqc)meta+="<span class=qtag>"+esc(r.ipqc)+"</span>";
       bts=swf;
     }
@@ -770,7 +770,7 @@ def _ticker_text(st, tun_s, tick_cur, counts, cc_cfg, pool_n, cc_all):
     _label = ("%s已验证" % cc_cfg) if cc_cfg else "全池已验证"
     return ("● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; %s %d 个（冷备 %d 个可切换）"
             " &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; %s"
-            " &nbsp;·&nbsp; <b>CN-GK v5.60</b>") % (
+            " &nbsp;·&nbsp; <b>CN-GK v5.61</b>") % (
         esc(tun_s), tick_cur, _label, counts["selected"], counts["cold"],
         pool_n, cc_all, esc(next_probe_text(
             st, emergency=bool(cc_cfg and emergency_status(st, cc_cfg, counts["selected"])))))
@@ -949,7 +949,7 @@ def _api_state():
     _disc = st.get("last_disconnect") or {}
     _disc_txt = ""
     if _disc.get("ip"):
-        _disc_txt = _disc.get("why_text", "") + ("," + _disc.get("action", "") if _disc.get("action") else "")
+        _disc_txt = _disc.get("why_text", "") + ("，" + _disc.get("action", "") if _disc.get("action") else "")
         if _disc.get("ip_changed"):
             _disc_txt += "（新 IP %s）" % _disc["ip_changed"]
     # 冷备队列（v5.23：只认选定国，不再回落他国显示——切国家后立刻清空，验出一个进一个；
@@ -1408,7 +1408,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "注册模式 · " + mode_chip
         # v5.36：系统状态如实显示——健康失败/入口不通/连接失效时不写死“在线”。
         _sys_txt = _system_status(st)["text"]
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.60</div></div><div class=sys-right><span class=sys-chip>● 系统 <b id=sys-chip-txt>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.61</div></div><div class=sys-right><span class=sys-chip>● 系统 <b id=sys-chip-txt>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1714,7 +1714,8 @@ class Panel(BaseHTTPRequestHandler):
                         meta += "<span class=qtag>验证速度 %s Mbps</span>" % _mb_cur
                     _pe_cur = prb_q.get(ip)
                     if _pe_cur and isinstance(_pe_cur.get("up"), (int, float)):
-                        meta += "<span class=qtag>轮探稳定 %s%%</span>" % int(round(_pe_cur.get("up") * 100))
+                        _sp_cur = int(round(_pe_cur.get("up") * 100))
+                        meta += "<span class=qtag>轮探稳定 %s%%%s</span>" % (_sp_cur, "（以验证为准）" if _sp_cur == 0 else "")
                     btns = "<span class='badge idle'>当前连接</span>"
                     dot_html = "<span class=pdot style='background:#00ffa3'></span>"
                 elif _verifying_ip and ip == _verifying_ip:
@@ -1733,7 +1734,8 @@ class Panel(BaseHTTPRequestHandler):
                     if isinstance(_mb2, (int, float)):
                         meta += "<span class=qtag>验证速度 %s Mbps</span>" % _mb2
                     if _pe and isinstance(_pe.get("up"), (int, float)):
-                        meta += "<span class=qtag>轮探稳定 %s%%</span>" % int(round(_pe.get("up") * 100))
+                        _sp2 = int(round(_pe.get("up") * 100))
+                        meta += "<span class=qtag>轮探稳定 %s%%%s</span>" % (_sp2, "（以验证为准）" if _sp2 == 0 else "")
                     _iqt = _ipqc_text(_vrec(ip))
                     if _iqt:
                         meta += "<span class=qtag>%s</span>" % esc(_iqt)
@@ -1826,7 +1828,8 @@ class Panel(BaseHTTPRequestHandler):
                 if isinstance(_mb, (int, float)):
                     _vrest += " <span class=mut>验证速度 %s Mbps</span>" % _mb
                 if pe and isinstance(pe.get("up"), (int, float)):
-                    _vrest += " <span class=mut>轮探稳定 %s%%</span>" % int(round(pe.get("up") * 100))
+                    _sp3 = int(round(pe.get("up") * 100))
+                    _vrest += " <span class=mut>轮探稳定 %s%%%s</span>" % (_sp3, "（以验证为准）" if _sp3 == 0 else "")
                 if tot: _vrest += " / %s" % rate
             elif _verify_failed(n["ip"]):
                 _vb = "<span class='badge bad'>隧道验证失败</span>"
@@ -1943,7 +1946,7 @@ class Panel(BaseHTTPRequestHandler):
         <div class=frow><a href='%s/?cc=%s&meas=0'>全部节点</a> · <a href='%s/?cc=%s&ver=1&meas=0'>可切换</a></div></div></details>""" % (
             esc(_sel_cc or "未选"), "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
-        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.60</div>"
+        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.61</div>"
         self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + emergency_html + ipqc_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
 
     def do_POST(self):
@@ -2015,16 +2018,19 @@ class Panel(BaseHTTPRequestHandler):
                 pass  # v5.41：ipqc 不合格拒绝钉死，事件已在函数内记。
             else:
                 _now = time.time()
-                st["register_mode"] = {
+                _reg_new = {
                     "node_ip": cur.get("ip"), "exit_ip": _ex.get("ip"),
                     "cc": _ex.get("cc") or cur.get("cc", ""),
                     "started_at": _now, "started_t": time.strftime("%H:%M:%S"),
                     "expires_at": _now + REGISTER_MODE_TTL_SEC,
                     "prev_mode": st.get("mode", "manual"),
                     "status": "ok", "fail_reason": "", "fail_t": ""}
-                set_state(st)
+                def _mut_reg_on(_st):
+                    _st["register_mode"] = dict(_reg_new)
+                    return True
+                update_state(_mut_reg_on)
                 # H5：独立标记同步写（state 损坏时仍 fail-closed）。
-                try: register_marker_write(st["register_mode"])
+                try: register_marker_write(_reg_new)
                 except Exception as _ex_m: add_event("注册标记写入失败：%s" % _ex_m)
                 add_event("注册模式已开启：钉死出口 %s（%s），%d 小时后过期；期间不自动切换，失效则 fail-closed"
                           % (_ex.get("ip"), _ex.get("cc") or cur.get("cc", ""),
@@ -2037,30 +2043,44 @@ class Panel(BaseHTTPRequestHandler):
             _prev_mode = _reg.get("prev_mode")
             _was_failed = _reg.get("status") == "failed"
             _no_cur = not (st.get("current") or {}).get("ip")
-            st["register_mode"] = None
-            if _prev_mode in ("manual", "auto", "fixed-country", "fixed-ip"):
-                st["mode"] = _prev_mode
-            set_state(st)
+            _restored_mode = [st.get("mode", "manual")]
+            _restored_cc = [st.get("cc") or ""]
+            def _mut_reg_off(_st):
+                _st["register_mode"] = None
+                if _prev_mode in ("manual", "auto", "fixed-country", "fixed-ip"):
+                    _st["mode"] = _prev_mode
+                _restored_mode[0] = _st.get("mode", "manual")
+                _restored_cc[0] = _st.get("cc") or ""
+                return True
+            update_state(_mut_reg_off)
             register_marker_clear()  # H5：退出同步清独立标记
-            add_event("注册模式已退出，恢复%s" % st.get("mode", "manual"))
+            add_event("注册模式已退出，恢复%s" % _restored_mode[0])
             if _was_failed or _no_cur:
                 # 钉死节点已死：退出后按正常逻辑自动切已验证节点恢复上网。
                 add_event("钉死节点已失效，正在自动切换到已验证节点")
                 bg(lambda: connect_node(cfg, None,
-                   (st.get("cc") or "") if st.get("mode") == "fixed-country" else "",
+                   _restored_cc[0] if _restored_mode[0] == "fixed-country" else "",
                    end_reason="register_exit"))
             else:
                 _redir()
         elif action == "/register/extend":
-            st = get_state(); _reg = register_mode(st)
-            if _reg:
+            _ext_out = [None]
+            def _mut_reg_ext(_st):
+                _reg = register_mode(_st)
+                if not _reg:
+                    return False
+                _reg = dict(_reg)
                 _reg["expires_at"] = max(time.time(), float(_reg.get("expires_at") or 0)) \
                     + REGISTER_MODE_TTL_SEC
-                st["register_mode"] = _reg; set_state(st)
-                try: register_marker_write(_reg)
+                _st["register_mode"] = _reg
+                _ext_out[0] = _reg
+                return True
+            update_state(_mut_reg_ext)
+            if _ext_out[0]:
+                try: register_marker_write(_ext_out[0])
                 except Exception: pass
                 add_event("注册模式已延长 %d 小时（钉死 %s）"
-                          % (REGISTER_MODE_TTL_SEC // 3600, _reg.get("exit_ip", "")))
+                          % (REGISTER_MODE_TTL_SEC // 3600, _ext_out[0].get("exit_ip", "")))
             _redir()
         elif action == "/blacklist/add":
             st = get_state(); cur = st.get("current") or {}
@@ -2103,16 +2123,23 @@ class Panel(BaseHTTPRequestHandler):
         elif action == "/speed":
             # 手动测速：后台经隧道实测一次速度/网页延时，写进 state.current.exit（同 speed_loop）
             def _spd():
+                _cur_ip_sp = (get_state().get("current") or {}).get("ip")
+                if not _cur_ip_sp:
+                    return
                 r = measure_exit(cfg)
                 if r:
-                    st = get_state(); cur = st.get("current")
-                    if cur:
+                    def _mut_sp(_st):
+                        cur = _st.get("current")
+                        if not cur or cur.get("ip") != _cur_ip_sp:
+                            return False
                         ex = cur.get("exit") or {}
                         ex["web_ms"] = r["web_ms"]
                         if "speed_mbps" in r:
                             ex["speed_mbps"] = r["speed_mbps"]
                             ex["speed_t"] = time.strftime("%H:%M:%S")
-                        cur["exit"] = ex; st["current"] = cur; set_state(st)
+                        cur["exit"] = ex; _st["current"] = cur
+                        return True
+                    update_state(_mut_sp)
             bg(_spd)
         elif action == "/auto":
             _acc = val("cc").upper()
@@ -2158,10 +2185,12 @@ class Panel(BaseHTTPRequestHandler):
                 if _cc2:
                     _ch2 = [c for c in (st.get("chain") or []) if c and str(c).upper() != _cc2]
                     st["chain"] = [_cc2] + [str(c).upper() for c in _ch2]
-                return st
-            st = update_state(_mut_panel)
+                _mode_out[0] = (st["mode"], st["cc"])
+                return True
+            _mode_out = [(_mode, _mcc)]
+            update_state(_mut_panel)
             add_event("模式设为 %s（国家 %s）%s" % (
-                st["mode"], st["cc"] or "-",
+                _mode_out[0][0], _mode_out[0][1] or "-",
                 "，手动选择已解除，择优恢复" if _manual_cleared else ""))
             # v5.21：改国家/模式立刻叫醒验证循环，下一轮马上按新国家排队验，不用等间隔。
             try: wake_verify()
@@ -2171,9 +2200,8 @@ class Panel(BaseHTTPRequestHandler):
             codes = [c for c in re.split(r"[,，\s]+", val("watch").upper()) if re.fullmatch(r"[A-Z]{2}", c)]
             try: _wi = int(val("winterval") or 900)
             except Exception: _wi = 900
-            st = update_state(lambda _st: (_st.update(
-                {"watch": codes, "watch_interval": _wi}), _st)[1])
-            add_event("守候名单更新：%s（间隔 %d 分钟，仅通知不连接）" % (",".join(codes) or "空", st["watch_interval"] // 60))
+            update_state(lambda _st: _st.update({"watch": codes, "watch_interval": _wi}) or True)
+            add_event("守候名单更新：%s（间隔 %d 分钟，仅通知不连接）" % (",".join(codes) or "空", _wi // 60))
             self.send_response(303); self.send_header("Location", base + "/"); self.end_headers()
         elif action == "/chain":
             _invalidate_queued()
@@ -2197,8 +2225,8 @@ class Panel(BaseHTTPRequestHandler):
                 if (st.get("cc") or "").upper() and (st.get("cc") or "").upper() != _old_cc:
                     st["archive_cc_since"] = {"cc": (st.get("cc") or "").upper(),
                                               "since": time.time()}
-                return st
-            st = update_state(_mut_panel)
+                return True
+            update_state(_mut_panel)
             add_event("智能自动国家链更新：%s（第一位是主国家）%s" % (
                 "→".join(chain) if chain else "已清空（纯全局自动）",
                 "，手动选择已解除，择优恢复" if _manual_cleared else ""))
@@ -2223,8 +2251,8 @@ class Panel(BaseHTTPRequestHandler):
                     _manual_cleared = clear_manual_pick(st) if _cc != _old_cc else False
                     if _cc != _old_cc:
                         st["archive_cc_since"] = {"cc": _cc, "since": time.time()}
-                    return st
-                st = update_state(_mut_panel)
+                    return True
+                update_state(_mut_panel)
                 add_event("主国家切换为 %s（验证、队列、自动切换只认它）%s" % (
                     _cc, "，手动选择已解除，择优恢复" if _manual_cleared else ""))
                 try: wake_verify()
