@@ -113,6 +113,21 @@ TRANSIENT_TTL_SEC = 1800  # 暂时失败重验 TTL（30 分钟）
 GRACE_WHYS = EVICT_AFTER_2_WHYS | LOCAL_WHYS | {"exit_timeout", "exit_country_unknown"}  # v5.56 第二源无结果宽限保留徽标
 GRACE_RECHECK_SEC = 300
 
+# v5.64 正常模式探索名额：轮探不通但有成功历史的选定国节点（当前节点轮探稳定度 0.003 却验证成功 331 次）
+# 此前只有补货模式才能真试连，平时被“轮探通”硬门永久挡住，徽标过期后不再复验。
+# 只在没有常规候选（空闲槽本来闲着）时每轮最多 1 个、两次之间至少隔 120 秒，不加进程/线程。
+NORMAL_EXPLORE_GAP_SEC = 120
+NORMAL_EXPLORE_MIN_OK = 3          # 验证成功次数不少于 3 才算有成功历史（或真连接过）
+_NORMAL_EXPLORE_LAST = [0.0]       # 上次正常模式探索时刻（内存，重启归零即可）
+
+# v5.64：OpenVPN 日志里“已向节点发起连接”的证据（UDP/TCP link remote、TLS 首包、TCP 连接建立/失败）。
+# tun 设备要握手成功后才会创建，有这些证据却没有 tun 设备就是节点没响应。
+_REMOTE_TRY_MARKERS = ("link remote", "tls: initial packet",
+                       "attempting to establish tcp connection",
+                       "tcp connection established", "tcp: connect to",
+                       "preserving recently used remote address",
+                       "connection timed out")
+
 
 def _fail_counters(prev, verified, why, now=None):
     """失败计数统一口径（H7/H8/H9）：fails 只记节点侧连续失败；
@@ -265,7 +280,12 @@ def _build_why(slot, reason):
         if ("tls handshake failed" in low or "tls error" in low
                 or "ssl routines" in low or "handshake" in low and "failed" in low):
             return "node_tls"
-        if reason == "dev":
+        # v5.64：reason=dev 且没有任何关键字时，此前一律记 local_dev。但 OpenVPN 握手成功后才会
+        # 创建 tun 设备，节点不响应（死节点/静默丢包）时设备必然不存在。日志里已有“向节点发起连接”
+        # 的证据却没握上手，就是节点侧问题（暂时类）；没有任何发起连接的证据（日志空/读不到/
+        # 进程没跑起来）才保留 local_dev。误记本机类的后果：死节点不记节点账、不淘汰、只冷却最多 15 分钟，
+        # 还会连撞触发全局本机退避暂停整轮验证。
+        if reason == "dev" and not any(_m in low for _m in _REMOTE_TRY_MARKERS):
             return "local_dev"
         return "node_noresponse"
     except Exception:
@@ -1650,6 +1670,30 @@ def verify_round(cfg=None, limit=None):
         _explore.sort(key=lambda n: (_hist_tier(n), -_stability(n["ip"]),
                                      -float(n.get("rank", 0) or 0)))
         cands = cands + _explore[:2]
+    elif (cc_cfg and not _fallback_cc and not cands
+            and now - _NORMAL_EXPLORE_LAST[0] >= NORMAL_EXPLORE_GAP_SEC):
+        # v5.64 正常模式探索名额：没有常规候选（空闲槽本来闲着）时，给轮探不通但有成功历史
+        # 的选定国节点每轮最多 1 个真试连机会（两次之间至少 120 秒）。已验证过期的复验先于久未验证的；
+        # 失败按选定国暂时类冷却 5→15→30 分钟，不反复撞；拉黑/冷却中/当前节点不试。
+        _cs_ex = st.get("conn_stats") or {}
+        def _proven(n):
+            _e = _last_entry(n["ip"])
+            _cs = _cs_ex.get(n["ip"]) or {}
+            try:
+                return ((_e.get("ok_count") or 0) >= NORMAL_EXPLORE_MIN_OK
+                        or (_cs.get("n") or 0) >= 1)
+            except Exception:
+                return False
+        _ex_norm = [n for n in nodes
+                    if n["ip"] != cur_ip and _in_cc(n) and not _cand_ok(n)
+                    and _proven(n)
+                    and _stale(n["ip"], _ttl_for(n), True)
+                    and not is_blacklisted(n["ip"], _last_entry(n["ip"]).get("vexit"))]
+        if _ex_norm:
+            _ex_norm.sort(key=lambda n: (-_recheck(n["ip"]), _last_vt(n["ip"]),
+                                         -float(n.get("rank", 0) or 0)))
+            cands = [_ex_norm[0]]
+            _NORMAL_EXPLORE_LAST[0] = now
     targets = [(n["ip"], n) for n in cands]
     if not targets:
         print("[verify] 本轮跳过：无过期候选（轮探通过 %d 个）" % len(probe_ok), flush=True)

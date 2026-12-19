@@ -1411,7 +1411,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.63" in _data53.get("ticker", "")
+                     and "v5.64" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -3220,7 +3220,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.63" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.64" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3253,7 +3253,7 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "已验证 1 个 · 当前未验证（ipqc 不合格，不计入已验证）+ 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.63" in _html123,
+                     and _block123 is True and "v5.64" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3299,7 +3299,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.63" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.64" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3392,7 +3392,7 @@ results.append(check("W129 queue: current pinned, then speed order before durati
                      and "上次连接 2小时0分" in (_rows129[2].get("conn_text") or "")
                      and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
                      and "已连接时长" in _html129 and "未实际连接过" in _html129
-                     and "v5.63" in _html129,
+                     and "v5.64" in _html129,
                      str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
 
 # ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
@@ -3509,7 +3509,7 @@ results.append(check("W133 layout: country+note folded, queue 3-line tags, stati
                      and "已连接 · 隧道已连接" in _html133
                      and "TUNNEL ACTIVE" not in _html133 and ">LIVE<" not in _html133
                      and "id=st-cause" in _html133 and "class=cause" in _html133
-                     and "v5.63" in _html133 and "v5.63" in _data133.get("ticker", ""),
+                     and "v5.64" in _html133 and "v5.64" in _data133.get("ticker", ""),
                      _html133[:800]))
 
 
@@ -3558,7 +3558,7 @@ results.append(check("W134 current card: head state+duration, meta line, 4 metri
                      and "class=cur-actions" in _card134 and "拉黑当前出口" in _card134
                      and "radar" not in _html134 and "m-livechip" not in _html134
                      and "当前隧道</span>" in _card134 and "备用隧道" not in _card134
-                     and "v5.63" in _html134,
+                     and "v5.64" in _html134,
                      _card134[:1200]))
 
 
@@ -3769,7 +3769,7 @@ results.append(check("W139 layout v5.52: stretch align, uniform gap, queue scrol
                      and ".qtag{display:inline-block" in _html138 and "font-size:13.5px" in _html138
                      and "qr.scrollTop=_qst" in _html138
                      and "margin-top:auto" not in _html138
-                     and "v5.63" in _html138
+                     and "v5.64" in _html138
                      and "健康时也会择优切换" in _html138,
                      _html138[:600]))
 
@@ -4030,7 +4030,7 @@ results.append(check("W148 actions beside current IP, no bottom actions row, gen
                      and "/disconnect" in _html138
                      and "padding:26px" in _html138
                      and "clamp(34px,5.6vw,48px)" in _html138
-                     and "v5.63" in _html138,
+                     and "v5.64" in _html138,
                      _html138[:600]))
 
 
@@ -4180,7 +4180,7 @@ if _html151:
     results.append(check("W151e panel emergency banner html itself (bad class)",
                          "id=m-emergency" in _html151 and "alert sw sw-bad' id=m-emergency" in _html151
                          and ("补货验证中" in _html151 or "等待重连，补货暂停" in _html151)
-                         and "冷却最早到期" in _html151 and "v5.63" in _html151))
+                         and "冷却最早到期" in _html151 and "v5.64" in _html151))
 # 择优保位：已验证 ≤2 时不择优（_upgrade_env 默认当前+队首共 2 个已验证）
 e = _upgrade_env()
 del e.state["verify_status"]["203.0.113.21"]  # 只剩当前+队首 2 个已验证
@@ -5557,7 +5557,7 @@ results.append(check("W209 system chip id + api system + ipqc banner element",
                      "id=sys-chip-txt" in _html209 and "异常" in _html209
                      and (_api209.get("system") or {}).get("text") == "异常"
                      and "id=m-ipqc-breaker" in _html209
-                     and "v5.63" in _html209,
+                     and "v5.64" in _html209,
                      str(_api209.get("system"))))
 # W210 补货横幅无活动隧道等待重连（API text 本身）
 _st210 = dict(_st151)
@@ -6021,6 +6021,154 @@ results.append(check("W242 SSR and /api/state format stale disc action as comple
                      and ("空闲超时，已切到 %s" % US1["ip"]) in _html242
                      and ((_data242.get("current") or {}).get("disc") or {}).get("text") == _disc_ok_txt,
                      str((_disc_ok_txt, _disc_fail_txt, (_data242.get("current") or {}).get("disc")))))
+
+# ---------------- W243-W248: v5.64 死节点不再记本机问题 + 正常模式探索名额 ----------------
+# W243 _build_why：reason=dev 且日志有“已向节点发起连接”证据 → node_noresponse；
+# 无证据（日志空/只有版本横幅/读不到）保留 local_dev；真本机症状与认证类优先级不变。
+class _Slot243:
+    log_name = "openvpn2.log"
+_cases243 = [
+    ("UDP link local: (not bound)\nUDP link remote: [AF_INET]1.2.3.4:1194\n", "dev", "node_noresponse"),
+    ("UDPv4 link remote: [AF_INET]1.2.3.4:1194\n", "dev", "node_noresponse"),
+    ("Attempting to establish TCP connection with [AF_INET]1.2.3.4:443 [nonblock]\n", "dev", "node_noresponse"),
+    ("TCP: connect to [AF_INET]1.2.3.4:443 failed: Connection timed out\n", "dev", "node_noresponse"),
+    ("TLS: Initial packet from [AF_INET]1.2.3.4:1194, sid=abc\n", "dev", "node_noresponse"),
+    ("OpenVPN 2.5.11 x86_64\nlibrary versions: OpenSSL 3.0.2\n", "dev", "local_dev"),
+    ("", "dev", "local_dev"),
+    ("UDP link remote: [AF_INET]1.2.3.4:1194\n", "node", "node_noresponse"),
+    ("ERROR: Cannot open TUN/TAP dev: Permission denied\nUDP link remote: x\n", "dev", "local_perm"),
+    ("UDP link remote: x\nAUTH_FAILED\n", "dev", "node_auth"),
+]
+_got243 = []
+for _txt243, _reason243, _want243 in _cases243:
+    with open(os.path.join(DATA, "openvpn2.log"), "w") as _f243:
+        _f243.write(_txt243)
+    _got243.append(_gcp229._build_why(_Slot243(), _reason243) == _want243)
+try: os.remove(os.path.join(DATA, "openvpn2.log"))
+except Exception: pass
+results.append(check("W243 dev+remote-try log → node_noresponse; no evidence stays local_dev",
+                     all(_got243)
+                     and _gcp229._build_why(_Slot243(), "busy") == "local_dev"
+                     and _gcp229._build_why(None, "dev") == "local_dev",
+                     str(_got243)))
+
+# W244 verify_round 端到端：两个不响应的节点（日志有发起连接证据）记节点账、
+# 不触发全局本机退避，两个都验到；对照 W38（日志无证据）仍是 local_dev。
+e = Env(dual=True); e.install()
+e.set_current(JP)
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
+_probe_ok("203.0.113.21", "203.0.113.22")
+e.tun.dev_fail_ips = {"203.0.113.21", "203.0.113.22"}
+_log244 = os.path.join(DATA, "openvpn2.log")
+open(_log244, "w", encoding="utf-8").write(
+    "2026-12-19 15:00:00 UDP link local: (not bound)\n"
+    "2026-12-19 15:00:00 UDP link remote: [AF_INET]203.0.113.21:1194\n")
+try:
+    gc.verify_round({})
+finally:
+    try: os.remove(_log244)
+    except Exception: pass
+_vs244a = e.state["verify_status"].get("203.0.113.21", {})
+_vs244b = e.state["verify_status"].get("203.0.113.22", {})
+_starts244 = [ev[2] for ev in e.tun.log if ev[0] == "start_idle"]
+_pool244 = json.load(open(os.path.join(DATA, "nodes.json"), encoding="utf-8"))
+results.append(check("W244 unresponsive nodes recorded as node_noresponse (fails counted)",
+                     _vs244a.get("why") == "node_noresponse" and _vs244b.get("why") == "node_noresponse"
+                     and _vs244a.get("fails") == 1 and _vs244b.get("fails") == 1,
+                     str((_vs244a, _vs244b))))
+results.append(check("W244 no global local backoff, both nodes tried, not evicted on first failure",
+                     not e.state.get("local_verify_backoff")
+                     and "203.0.113.21" in _starts244 and "203.0.113.22" in _starts244
+                     and {"203.0.113.21", "203.0.113.22"} <= {x["ip"] for x in _pool244},
+                     str((e.state.get("local_verify_backoff"), _starts244))))
+
+# W245 connect_node 双隧道：reason=dev 且日志有发起连接证据 → 节点失败、不回落单隧道
+# （不停旧健康隧道）；日志无证据仍走原有单隧道回落兜底。
+def _w245(log_text):
+    _e = Env(pool=[JP, US1], dual=True); _e.install()
+    _e.set_current(JP)
+    _e.state["cc"] = "US"; _e.state["mode"] = "auto"
+    _e.tun.dev_fail_ips = {US1["ip"]}
+    _lp = os.path.join(DATA, "openvpn2.log")
+    open(_lp, "w", encoding="utf-8").write(log_text)
+    try:
+        _r = gc.connect_node({}, US1)
+    finally:
+        try: os.remove(_lp)
+        except Exception: pass
+    return _e, _r
+_e245a, _r245a = _w245("UDP link remote: [AF_INET]203.0.113.21:1194\n")
+_e245b, _r245b = _w245("OpenVPN 2.5.11 x86_64\n")
+_single245a = [ev for ev in _e245a.tun.log if ev[0] == "start"]
+_single245b = [ev for ev in _e245b.tun.log if ev[0] == "start"]
+results.append(check("W245 unresponsive node: no single-tunnel fallback, current kept",
+                     _r245a is not True and not _single245a
+                     and (_e245a.state.get("current") or {}).get("ip") == JP["ip"],
+                     str((_r245a, _single245a, _e245a.state.get("current")))))
+results.append(check("W245 no-evidence dev failure still falls back to single tunnel (safety net)",
+                     bool(_single245b), str((_r245b, _single245b))))
+
+# W246-W248 正常模式探索名额：轮探不通但有成功历史的选定国节点
+US4 = node("203.0.113.24", "US", "United States", rank=80)
+US5 = node("203.0.113.25", "US", "United States", rank=70)   # 无历史
+US6 = node("203.0.113.26", "US", "United States", rank=60)   # 冷却中
+US7 = node("203.0.113.27", "US", "United States", rank=50)   # 轮探通的常规候选
+def _env_explore():
+    _now = time.time()
+    _e = Env(pool=[JP, US1, US2, US3, US4, US5, US6, US7], dual=True); _e.install()
+    _e.set_current(JP)
+    _e.state["cc"] = "US"; _e.state["mode"] = "auto"
+    _fresh = lambda ip: {"verified": True, "vt": _now - 60, "vms": 50, "vexit": ip,
+                         "ok_count": 5, "ipqc": {"status": "pass", "score": 100}}
+    _e.state["verify_status"] = {
+        US1["ip"]: _fresh(US1["ip"]), US2["ip"]: _fresh(US2["ip"]), US3["ip"]: _fresh(US3["ip"]),
+        US4["ip"]: {"verified": True, "vt": _now - 3 * 3600, "vms": 50, "vexit": US4["ip"],
+                    "ok_count": 5, "ipqc": {"status": "pass", "score": 100}},
+        US6["ip"]: {"verified": False, "vt": _now - 60, "why": "node_noresponse",
+                    "why_text": "节点无响应", "fails": 1, "ok_count": 8},
+    }
+    write_json("nodes.json", [dict(n) for n in _e.pool]); write_json("dead.json", {})
+    write_json("probe.json", {})
+    write_json("nodes_archive.json", {})
+    _e.tun.ok_ips = {US4["ip"], US7["ip"]}; _e.tun.exit_ok_ips = {US4["ip"], US7["ip"]}
+    _gcp229._NORMAL_EXPLORE_LAST[0] = 0.0
+    return _e
+def _us_starts(_e):
+    return [ev[2] for ev in _e.tun.log if ev[0] == "start_idle" and str(ev[2]).startswith("203.0.113.2")]
+e = _env_explore()
+gc.verify_round({})
+_s246a = _us_starts(e)
+gc.verify_round({})  # 120 秒节流内不再探索
+_s246b = _us_starts(e)
+_gcp229._NORMAL_EXPLORE_LAST[0] = 0.0
+gc.verify_round({})  # US4 已新鲜、US5 无历史、US6 冷却中 → 无可探索
+_s246c = _us_starts(e)
+results.append(check("W246 normal mode explores exactly one proven probe-silent node (US4)",
+                     _s246a == [US4["ip"]]
+                     and (e.state["verify_status"].get(US4["ip"]) or {}).get("verified") is True
+                     and not e.state.get("emergency"),
+                     str((_s246a, e.state.get("emergency")))))
+results.append(check("W246 explore throttled (120s gap); unproven and cooling nodes never explored",
+                     _s246b == _s246a and _s246c == _s246a
+                     and US5["ip"] not in _s246c and US6["ip"] not in _s246c,
+                     str((_s246b, _s246c))))
+# W247 有常规候选（轮探通且过期）时不加探索名额；探索名额只在空闲时用。
+e = _env_explore()
+write_json("probe.json", {US7["ip"]: {"ok": True, "ms": 40, "t": int(time.time())}})
+gc.verify_round({})
+_s247 = _us_starts(e)
+results.append(check("W247 regular candidate present → no explore slot added",
+                     _s247 == [US7["ip"]], str(_s247)))
+# W248 补货模式（已验证 ≤2）仍走原有 v5.60 探索配额，不受正常探索节流影响。
+e = _env_explore()
+e.state["verify_status"].pop(US2["ip"], None); e.state["verify_status"].pop(US3["ip"], None)
+_gcp229._NORMAL_EXPLORE_LAST[0] = time.time()  # 正常探索节流中
+gc.verify_round({})
+_s248 = _us_starts(e)
+results.append(check("W248 emergency mode keeps its own explore quota",
+                     US4["ip"] in _s248 and bool(e.state.get("emergency")),
+                     str((_s248, e.state.get("emergency")))))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))
