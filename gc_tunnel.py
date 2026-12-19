@@ -3076,6 +3076,12 @@ def reconcile_startup(cfg):
             _st["conn_failed"] = None
             if isinstance(_st.get("dual"), dict):
                 _st["dual"]["active_dev"] = _dev
+            # v5.63：重启认领存活隧道成功，把残留的“正在…”进行态文案收口为已完成。
+            _ld = _st.get("last_disconnect")
+            if isinstance(_ld, dict) and str(_ld.get("action") or "").startswith("正在") and _c.get("ip"):
+                _ld = dict(_ld)
+                _ld["action"] = "已切到 %s" % _c["ip"]
+                _st["last_disconnect"] = _ld
             return True
         gc_common.update_state(_mut_ok)
         add_event("启动对账：隧道 %s 已认领恢复活动槽（%s；%s）"

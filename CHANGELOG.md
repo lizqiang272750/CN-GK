@@ -2,6 +2,10 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## v5.63 — 2026-12-19
+
+**重启认领收口 `last_disconnect` 进行态 + 展示层同口径兜底**。起因：v5.61 仅在 `_commit_apply` 切换提交路径改写了 `last_disconnect.action`，部署重启认领存活隧道（`_mut_ok`）没走 `_commit_apply`，且 SSR / `/api/state` 原样透传旧记录，导致面板仍显示“正在切到已验证节点”。修法：①`gc_tunnel._mut_ok` 重启认领成功事务里把残留“正在…”改写为“已切到 `<IP>`”（回调恒 `return True`）；②`gatecore.py` 抽公用函数 `_disc_text_for(st, cur)` 给 SSR 和 `/api/state` 共用：已连接且健康非 `failing/failed` 时，把残留“正在…”兜底显示为“已切到 `<当前IP>`”，异常/断开时保留原进行态。不改隧道逻辑与定版规则，E2 不加进程/线程。测试 621 PASS（10/21/119/10/79/382，新增 W241–W242；Windows 本地 618 通过，余 3 个 Linux 专项交 CI），下发 3 个 `<script>` `node --check` 通过。回退恢复 `.bak.v562`。
+
 ## v5.62 — 2026-12-19
 
 **健康检查 ipqc 与错国出口两块事务化（防并发覆写 + 防切走新节点/注册钉死出口）**。起因：巡查发现 `gc_tunnel._health_tick` 里两处网络请求前后共用旧快照整表写回：①ipqc 当前出口检查块在 `ipqc_check()` 前读 `_st_q`，返回后 3 处 `set_state(_st_q)` 写 `last_ipqc_switch`/`ipqc_cur_noted`，且未复核 `current.ip`/`mode`/`register_mode`；②错国出口检查块在 `exit_check_second()` 前读 `_st_w`，返回后 5 处 `set_state(_st_w*)`（含递增 `exit_country_streak`），同样未复核。修法：①两块在网络请求返回后统一经 `update_state` 事务（回调恒 `return True`）重读最新 state 再判断与落盘；②事务内复核 `current.ip`、`exit.ip`、`mode` 均未变且未进入 `register_mode`，任一项变了就放弃本次自动切换与备注；③冷备就绪状态改用最新 `verify_status` 现算；④所有单字段写全部改为 `update_state` 事务。排序双口径/择优/手动保护/注册语义/补货滞回/ipqc90 未动，E2 不加进程/线程。测试 619 PASS（10/21/119/10/79/380，新增 W237–W240 拷贝语义回归断言；Windows 本地 616 通过，余 3 个 Linux 专项交 CI），下发 3 个 `<script>` `node --check` 通过。回退恢复 `.bak.v561`。

@@ -770,10 +770,27 @@ def _ticker_text(st, tun_s, tick_cur, counts, cc_cfg, pool_n, cc_all):
     _label = ("%s已验证" % cc_cfg) if cc_cfg else "全池已验证"
     return ("● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; %s %d 个（冷备 %d 个可切换）"
             " &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; %s"
-            " &nbsp;·&nbsp; <b>CN-GK v5.62</b>") % (
+            " &nbsp;·&nbsp; <b>CN-GK v5.63</b>") % (
         esc(tun_s), tick_cur, _label, counts["selected"], counts["cold"],
         pool_n, cc_all, esc(next_probe_text(
             st, emergency=bool(cc_cfg and emergency_status(st, cc_cfg, counts["selected"])))))
+
+
+def _disc_text_for(st, cur):
+    """v5.63：SSR 与 /api/state 同口径格式化上次断开文本；
+    已连接且健康正常时，把残留“正在…”进行态兜底显示为“已切到 <当前IP>”。"""
+    _disc = (st or {}).get("last_disconnect") or {}
+    if not _disc.get("ip"):
+        return ""
+    _action = str(_disc.get("action") or "")
+    _cur_ip = (cur or {}).get("ip") if isinstance(cur, dict) else None
+    _hst = ((st or {}).get("health") or {}).get("status")
+    if _cur_ip and _hst not in ("failing", "failed") and _action.startswith("正在"):
+        _action = "已切到 %s" % _cur_ip
+    _txt = str(_disc.get("why_text") or "") + ("，" + _action if _action else "")
+    if _disc.get("ip_changed"):
+        _txt += "（新 IP %s）" % _disc["ip_changed"]
+    return _txt
 
 
 def _ipqc_text(rec):
@@ -947,11 +964,7 @@ def _api_state():
     # 当前节点。
     ex = (cur or {}).get("exit") or {} if cur else {}
     _disc = st.get("last_disconnect") or {}
-    _disc_txt = ""
-    if _disc.get("ip"):
-        _disc_txt = _disc.get("why_text", "") + ("，" + _disc.get("action", "") if _disc.get("action") else "")
-        if _disc.get("ip_changed"):
-            _disc_txt += "（新 IP %s）" % _disc["ip_changed"]
+    _disc_txt = _disc_text_for(st, cur)
     # 冷备队列（v5.23：只认选定国，不再回落他国显示——切国家后立刻清空，验出一个进一个；
     # 回落只留在自动切换内部（connect_node 选候选时仍先选定国、再他国已验证兜底），不断网）。
     _verified_nodes = [n for n in nodes if _verified(n["ip"])]
@@ -1408,7 +1421,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "注册模式 · " + mode_chip
         # v5.36：系统状态如实显示——健康失败/入口不通/连接失效时不写死“在线”。
         _sys_txt = _system_status(st)["text"]
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.62</div></div><div class=sys-right><span class=sys-chip>● 系统 <b id=sys-chip-txt>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.63</div></div><div class=sys-right><span class=sys-chip>● 系统 <b id=sys-chip-txt>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1510,9 +1523,7 @@ class Panel(BaseHTTPRequestHandler):
             # v5.14：始终渲染（没有时隐藏），实时轮询才能在断开后把它填出来。
             _disc = st.get("last_disconnect") or {}
             if _disc.get("ip"):
-                _disc_text = _disc.get("why_text", "") + ("，" + _disc.get("action", "") if _disc.get("action") else "")
-                if _disc.get("ip_changed"):
-                    _disc_text += "（新 IP %s）" % _disc["ip_changed"]
+                _disc_text = _disc_text_for(st, cur)
                 _disc_html = "<div class=disc id=m-disc>上次断开 <b>%s</b> · %s · %s</div>" % (
                     esc(_disc.get("t", "")), esc(_disc.get("ip", "")), esc(_disc_text))
             else:
@@ -1946,7 +1957,7 @@ class Panel(BaseHTTPRequestHandler):
         <div class=frow><a href='%s/?cc=%s&meas=0'>全部节点</a> · <a href='%s/?cc=%s&ver=1&meas=0'>可切换</a></div></div></details>""" % (
             esc(_sel_cc or "未选"), "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
-        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.62</div>"
+        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.63</div>"
         self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + emergency_html + ipqc_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
 
     def do_POST(self):
