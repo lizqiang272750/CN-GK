@@ -3988,32 +3988,61 @@ def _health_tick(cfg, ctx):
             _st_q = get_state(); _cur_q = _st_q.get("current") or {}
             _cc_q = (_st_q.get("cc") or "").upper()
             _ex_q = _cur_q.get("exit") or {}
+            _orig_ip_q = _cur_q.get("ip")
+            _orig_ex_q = _ex_q.get("ip")
+            _orig_mode_q = _st_q.get("mode", "manual")
+            _orig_reg_q = bool(register_mode(_st_q))
             if (_cc_q and (_ex_q.get("cc") or "").upper() == _cc_q
-                    and _cur_q.get("ip") == cur.get("ip") and _ex_q.get("ip")
+                    and _orig_ip_q == cur.get("ip") and _orig_ex_q
+                    and not _orig_reg_q
                     and time.time() - float(_st_q.get("last_ipqc_switch", 0) or 0) >= 600):
-                _iq_q = ipqc_check(_ex_q.get("ip"), _cc_q)
+                _iq_q = ipqc_check(_orig_ex_q, _cc_q)
                 if _iq_q.get("status") == "fail":
-                    _vs_q = _st_q.get("verify_status", {}) or {}
-                    _has_ready = any(
-                        isinstance(v, dict) and v.get("verified") is True
-                        and ip != _cur_q.get("ip")
-                        and not is_blacklisted(ip, v.get("vexit") if isinstance(v, dict) else None)
-                        and time.time() - float(v.get("vt", 0) or 0) < VERIFY_TTL_SEC
-                        for ip, v in _vs_q.items())
-                    _mode_q = _st_q.get("mode", "manual")
-                    if _has_ready and _mode_q not in ("manual", "fixed-ip"):
-                        _st_q["last_ipqc_switch"] = time.time(); set_state(_st_q)
+                    _act_q = [None]
+                    def _mut_iq_fail(_st_n):
+                        _cur_n = _st_n.get("current") or {}
+                        _ex_n = _cur_n.get("exit") or {}
+                        _mode_n = _st_n.get("mode", "manual")
+                        # v5.62：ipqc 请求期间若已切节点、改模式或进入注册模式，放弃本次自动切换/备注。
+                        if (_cur_n.get("ip") != _orig_ip_q
+                                or _ex_n.get("ip") != _orig_ex_q
+                                or _mode_n != _orig_mode_q
+                                or bool(register_mode(_st_n))):
+                            return True
+                        _vs_n = _st_n.get("verify_status", {}) or {}
+                        _has_ready = any(
+                            isinstance(v, dict) and v.get("verified") is True
+                            and ip != _orig_ip_q
+                            and not is_blacklisted(ip, v.get("vexit") if isinstance(v, dict) else None)
+                            and time.time() - float(v.get("vt", 0) or 0) < VERIFY_TTL_SEC
+                            for ip, v in _vs_n.items())
+                        if _has_ready and _mode_n not in ("manual", "fixed-ip"):
+                            _st_n["last_ipqc_switch"] = time.time()
+                            _act_q[0] = ("switch", dict(_cur_n), _mode_n)
+                        elif not _st_n.get("ipqc_cur_noted"):
+                            _st_n["ipqc_cur_noted"] = _orig_ex_q
+                            _act_q[0] = ("note", dict(_cur_n), _mode_n)
+                        return True
+                    gc_common.update_state(_mut_iq_fail)
+                    if _act_q[0] and _act_q[0][0] == "switch":
+                        _, _cur_sw, _mode_sw = _act_q[0]
                         add_event("当前出口 %s ipqc 不合格（%s），自动切到冷备合格节点"
-                                  % (_ex_q.get("ip"), _iq_q.get("why_text") or "不合格"))
-                        _health_reswitch(cfg, _cur_q, _mode_q, "ipqc 不合格", end_reason="ipqc_fail", dead_why=(_iq_q.get("why") or "ipqc_lowscore"))
-                    elif not _st_q.get("ipqc_cur_noted"):
-                        _st_q["ipqc_cur_noted"] = _ex_q.get("ip"); set_state(_st_q)
+                                  % (_orig_ex_q, _iq_q.get("why_text") or "不合格"))
+                        _health_reswitch(cfg, _cur_sw, _mode_sw, "ipqc 不合格", end_reason="ipqc_fail", dead_why=(_iq_q.get("why") or "ipqc_lowscore"))
+                    elif _act_q[0] and _act_q[0][0] == "note":
+                        _, _, _mode_sw = _act_q[0]
                         add_event("当前出口 %s ipqc 不合格（%s），%s"
-                                  % (_ex_q.get("ip"), _iq_q.get("why_text") or "不合格",
-                                     "手动模式不自动切换" if _mode_q in ("manual", "fixed-ip")
+                                  % (_orig_ex_q, _iq_q.get("why_text") or "不合格",
+                                     "手动模式不自动切换" if _mode_sw in ("manual", "fixed-ip")
                                      else "暂无合格冷备，保网不切"))
-                elif _st_q.get("ipqc_cur_noted"):
-                    _st_q["ipqc_cur_noted"] = None; set_state(_st_q)
+                else:
+                    def _mut_iq_clr(_st_n):
+                        _cur_n = _st_n.get("current") or {}
+                        if (_cur_n.get("ip") == _orig_ip_q
+                                and _st_n.get("ipqc_cur_noted")):
+                            _st_n["ipqc_cur_noted"] = None
+                        return True
+                    gc_common.update_state(_mut_iq_clr)
         except Exception as _ex_qq:
             print("[health] ipqc current check error:", _ex_qq, flush=True)
     # H6 错国出口发现：当前节点国家与实测出口国家不一致（此前 ipqc
@@ -4026,20 +4055,31 @@ def _health_tick(cfg, ctx):
         try:
             _st_w = get_state(); _cur_w = _st_w.get("current") or {}
             _ex_w = _cur_w.get("exit") or {}
-            if _cur_w.get("ip") == cur.get("ip") and _ex_w.get("ip") \
-                    and exit_country_mismatch(_cur_w.get("cc"), info):
-                _streak_w = _st_w.get("exit_country_streak") or {}
-                if _streak_w.get("ip") == _ex_w.get("ip") \
-                        and _streak_w.get("cc") == info.get("countryCode"):
-                    _n_w = int(_streak_w.get("n") or 0) + 1
-                else:
-                    _n_w = 1
-                _st_w["exit_country_streak"] = {"ip": _ex_w.get("ip"),
-                                                "cc": info.get("countryCode"),
-                                                "n": _n_w}
-                set_state(_st_w)
-                if _n_w >= 2 and time.time() - float(
-                        _st_w.get("last_exit_country_switch", 0) or 0) >= 600:
+            _orig_ip_w = _cur_w.get("ip")
+            _orig_ex_w = _ex_w.get("ip")
+            _orig_cc_w = _cur_w.get("cc")
+            _orig_mode_w = _st_w.get("mode", "manual")
+            _orig_reg_w = bool(register_mode(_st_w))
+            if _orig_ip_w == cur.get("ip") and _orig_ex_w \
+                    and exit_country_mismatch(_orig_cc_w, info):
+                _nw_box = [0]
+                _last_sw_w_box = [0.0]
+                def _mut_w_inc(_st_n):
+                    _streak_n = _st_n.get("exit_country_streak") or {}
+                    if _streak_n.get("ip") == _orig_ex_w \
+                            and _streak_n.get("cc") == info.get("countryCode"):
+                        _n_n = int(_streak_n.get("n") or 0) + 1
+                    else:
+                        _n_n = 1
+                    _st_n["exit_country_streak"] = {"ip": _orig_ex_w,
+                                                    "cc": info.get("countryCode"),
+                                                    "n": _n_n}
+                    _nw_box[0] = _n_n
+                    _last_sw_w_box[0] = float(_st_n.get("last_exit_country_switch", 0) or 0)
+                    return True
+                gc_common.update_state(_mut_w_inc)
+                if _nw_box[0] >= 2 and not _orig_reg_w \
+                        and time.time() - _last_sw_w_box[0] >= 600:
                     # 第二源交叉确认：说国家对得上=ip-api 地理错判，不切。
                     try:
                         _second_w, = gc_common._bind("exit_check_second")
@@ -4049,55 +4089,80 @@ def _health_tick(cfg, ctx):
                     if not (_info_w2 and _info_w2.get("status") == "success"):
                         # v5.56：第二源无结果≠确认错国，只降级不切换
                         # （此前无结果也走切换，ipinfo 限流会误杀当前）。
-                        if _st_w.get("exit_country_noted") != _ex_w.get("ip"):
-                            _st_w6 = get_state()
-                            _st_w6["exit_country_noted"] = _ex_w.get("ip")
-                            set_state(_st_w6)
+                        _noted_w6 = [False]
+                        def _mut_w6(_st_n):
+                            _cur_n = _st_n.get("current") or {}
+                            if (_cur_n.get("ip") == _orig_ip_w
+                                    and _st_n.get("exit_country_noted") != _orig_ex_w):
+                                _st_n["exit_country_noted"] = _orig_ex_w
+                                _noted_w6[0] = True
+                            return True
+                        gc_common.update_state(_mut_w6)
+                        if _noted_w6[0]:
                             add_event("出口国家未确认（ip-api %s，第二源无结果），"
                                       "只降级不切换" % info.get("countryCode"))
-                    elif not exit_country_mismatch(_cur_w.get("cc"), _info_w2):
-                        _st_w2 = get_state()
-                        _st_w2["exit_country_streak"] = None
-                        set_state(_st_w2)
+                    elif not exit_country_mismatch(_orig_cc_w, _info_w2):
+                        def _mut_w2(_st_n):
+                            _cur_n = _st_n.get("current") or {}
+                            if _cur_n.get("ip") == _orig_ip_w:
+                                _st_n["exit_country_streak"] = None
+                            return True
+                        gc_common.update_state(_mut_w2)
                         add_event("出口国家两源不一致（ip-api %s / 第二源 %s），"
                                   "以第二源为准不切换"
                                   % (info.get("countryCode"),
                                      _info_w2.get("countryCode")))
                     else:
-                        _vs_w = _st_w.get("verify_status", {}) or {}
-                        _ready_w = any(
-                            isinstance(v, dict) and v.get("verified") is True
-                            and ip != _cur_w.get("ip")
-                            and not is_blacklisted(ip, v.get("vexit"))
-                            and time.time() - float(v.get("vt", 0) or 0) < VERIFY_TTL_SEC
-                            for ip, v in _vs_w.items())
-                        _mode_w = _st_w.get("mode", "manual")
-                        if _ready_w and _mode_w not in ("manual", "fixed-ip"):
-                            _st_w3 = get_state()
-                            _st_w3["last_exit_country_switch"] = time.time()
-                            _st_w3["exit_country_streak"] = None
-                            set_state(_st_w3)
+                        _act_w = [None]
+                        def _mut_w_dec(_st_n):
+                            _cur_n = _st_n.get("current") or {}
+                            _ex_n = _cur_n.get("exit") or {}
+                            _mode_n = _st_n.get("mode", "manual")
+                            # v5.62：第二源请求期间若已切节点、改模式或进入注册模式，放弃本次切换。
+                            if (_cur_n.get("ip") != _orig_ip_w
+                                    or _ex_n.get("ip") != _orig_ex_w
+                                    or _mode_n != _orig_mode_w
+                                    or bool(register_mode(_st_n))):
+                                return True
+                            _vs_n = _st_n.get("verify_status", {}) or {}
+                            _ready_w = any(
+                                isinstance(v, dict) and v.get("verified") is True
+                                and ip != _orig_ip_w
+                                and not is_blacklisted(ip, v.get("vexit"))
+                                and time.time() - float(v.get("vt", 0) or 0) < VERIFY_TTL_SEC
+                                for ip, v in _vs_n.items())
+                            if _ready_w and _mode_n not in ("manual", "fixed-ip"):
+                                _st_n["last_exit_country_switch"] = time.time()
+                                _st_n["exit_country_streak"] = None
+                                _act_w[0] = ("switch", dict(_cur_n), _mode_n)
+                            elif _st_n.get("exit_country_noted") != _orig_ex_w:
+                                _st_n["exit_country_noted"] = _orig_ex_w
+                                _act_w[0] = ("note", dict(_cur_n), _mode_n)
+                            return True
+                        gc_common.update_state(_mut_w_dec)
+                        if _act_w[0] and _act_w[0][0] == "switch":
+                            _, _cur_sw_w, _mode_sw_w = _act_w[0]
                             add_event("当前出口 %s 国家 %s 与节点国家 %s 不一致，"
                                       "自动切到冷备合格节点"
-                                      % (_ex_w.get("ip"), info.get("countryCode"),
-                                         _cur_w.get("cc")))
-                            _health_reswitch(cfg, _cur_w, _mode_w, "出口国家不一致",
+                                      % (_orig_ex_w, info.get("countryCode"),
+                                         _orig_cc_w))
+                            _health_reswitch(cfg, _cur_sw_w, _mode_sw_w, "出口国家不一致",
                                              end_reason="exit_country",
                                              dead_why="exit_country")
-                        elif _st_w.get("exit_country_noted") != _ex_w.get("ip"):
-                            _st_w4 = get_state()
-                            _st_w4["exit_country_noted"] = _ex_w.get("ip")
-                            set_state(_st_w4)
+                        elif _act_w[0] and _act_w[0][0] == "note":
+                            _, _, _mode_sw_w = _act_w[0]
                             add_event("当前出口 %s 国家 %s 与节点国家 %s 不一致，%s"
-                                      % (_ex_w.get("ip"), info.get("countryCode"),
-                                         _cur_w.get("cc"),
-                                         "手动模式不自动切换" if _mode_w in ("manual", "fixed-ip")
+                                      % (_orig_ex_w, info.get("countryCode"),
+                                         _orig_cc_w,
+                                         "手动模式不自动切换" if _mode_sw_w in ("manual", "fixed-ip")
                                          else "暂无合格冷备，保网不切"))
             elif _st_w.get("exit_country_streak"):
-                _st_w5 = get_state()
-                _st_w5["exit_country_streak"] = None
-                _st_w5["exit_country_noted"] = None
-                set_state(_st_w5)
+                def _mut_w5(_st_n):
+                    if _st_n.get("exit_country_streak"):
+                        _st_n["exit_country_streak"] = None
+                        _st_n["exit_country_noted"] = None
+                    return True
+                gc_common.update_state(_mut_w5)
         except Exception as _ex_ww:
             print("[health] exit country check error:", _ex_ww, flush=True)
     # v5.36：fixed-ip 临时回落后自动切回——回落保网期间每 5 分钟试一次

@@ -2,6 +2,10 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## v5.62 — 2026-12-19
+
+**健康检查 ipqc 与错国出口两块事务化（防并发覆写 + 防切走新节点/注册钉死出口）**。起因：巡查发现 `gc_tunnel._health_tick` 里两处网络请求前后共用旧快照整表写回：①ipqc 当前出口检查块在 `ipqc_check()` 前读 `_st_q`，返回后 3 处 `set_state(_st_q)` 写 `last_ipqc_switch`/`ipqc_cur_noted`，且未复核 `current.ip`/`mode`/`register_mode`；②错国出口检查块在 `exit_check_second()` 前读 `_st_w`，返回后 5 处 `set_state(_st_w*)`（含递增 `exit_country_streak`），同样未复核。修法：①两块在网络请求返回后统一经 `update_state` 事务（回调恒 `return True`）重读最新 state 再判断与落盘；②事务内复核 `current.ip`、`exit.ip`、`mode` 均未变且未进入 `register_mode`，任一项变了就放弃本次自动切换与备注；③冷备就绪状态改用最新 `verify_status` 现算；④所有单字段写全部改为 `update_state` 事务。排序双口径/择优/手动保护/注册语义/补货滞回/ipqc90 未动，E2 不加进程/线程。测试 619 PASS（10/21/119/10/79/380，新增 W237–W240 拷贝语义回归断言；Windows 本地 616 通过，余 3 个 Linux 专项交 CI），下发 3 个 `<script>` `node --check` 通过。回退恢复 `.bak.v561`。
+
 ## v5.61 — 2026-12-19
 
 **面板显示口径修正 + 并发整表覆写事务化**。起因：2026-12-19 面板核对发现两处显示口径问题（切换早已成功 1 小时半，「上次断开」仍显示“正在切到已验证节点”；已验证/当前节点显示“轮探稳定 0%”易误导），并在全代码巡检中查出多处单字段写入仍走 `get_state()/set_state()` 整表覆写（含手动测速 `/speed` 不核对当前节点）。修法：①`gc_tunnel._commit_apply` 提交成功时把 `last_disconnect.action` 中以“正在”开头的进行态文案更新为“已切到 <新节点 IP>”；`/api/state` 断连文本半角逗号统一为服务端渲染的全角逗号“，”；②服务端冷备队列、轮询 JS、节点表已验证行三处同口径：已验证/当前节点轮探稳定 0% 时标为“轮探稳定 0%（以验证为准）”，不隐藏真实数据；③`/speed` 对齐 `speed_loop`，测速前记 `_cur_ip_sp`，写回走 `update_state` 且节点已变则放弃写入，防串写和整表覆写；④`gc_probe` 4 处 `standby` 写入、`/register/on|off|extend`、`gc_tunnel` 健康/重切中 6 处单字段写入（`last_disconnect`/`excluded`/`fixed_fallback`/`last_drift_reswitch`/`unstable_noted`/`last_unstable_switch`）全部改为 `update_state` / `update_state_fields` 事务写；⑤顺手清理 `gc_tunnel` 重启残影清理先读旧 `current.ip`、`gatecore` 4 处 POST 事务回调改为恒 `return True`。排序双口径/择优/手动保护/注册语义/补货滞回/ipqc90 未动，E2 不加进程/线程。测试 615 PASS（10/21/119/10/79/376，新增 W233–W236，W30 按完成态文案更新；Windows 本地 612 通过，余 3 个 Linux 专项交 CI），下发 3 个 `<script>` `node --check` 通过。回退恢复 `.bak.v560`。
