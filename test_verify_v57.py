@@ -1411,7 +1411,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.64" in _data53.get("ticker", "")
+                     and "v5.65" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -3220,7 +3220,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.64" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.65" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3253,7 +3253,7 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "已验证 1 个 · 当前未验证（ipqc 不合格，不计入已验证）+ 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.64" in _html123,
+                     and _block123 is True and "v5.65" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3299,7 +3299,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.64" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.65" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3392,7 +3392,7 @@ results.append(check("W129 queue: current pinned, then speed order before durati
                      and "上次连接 2小时0分" in (_rows129[2].get("conn_text") or "")
                      and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
                      and "已连接时长" in _html129 and "未实际连接过" in _html129
-                     and "v5.64" in _html129,
+                     and "v5.65" in _html129,
                      str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
 
 # ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
@@ -3509,7 +3509,7 @@ results.append(check("W133 layout: country+note folded, queue 3-line tags, stati
                      and "已连接 · 隧道已连接" in _html133
                      and "TUNNEL ACTIVE" not in _html133 and ">LIVE<" not in _html133
                      and "id=st-cause" in _html133 and "class=cause" in _html133
-                     and "v5.64" in _html133 and "v5.64" in _data133.get("ticker", ""),
+                     and "v5.65" in _html133 and "v5.65" in _data133.get("ticker", ""),
                      _html133[:800]))
 
 
@@ -3558,7 +3558,7 @@ results.append(check("W134 current card: head state+duration, meta line, 4 metri
                      and "class=cur-actions" in _card134 and "拉黑当前出口" in _card134
                      and "radar" not in _html134 and "m-livechip" not in _html134
                      and "当前隧道</span>" in _card134 and "备用隧道" not in _card134
-                     and "v5.64" in _html134,
+                     and "v5.65" in _html134,
                      _card134[:1200]))
 
 
@@ -3769,7 +3769,7 @@ results.append(check("W139 layout v5.52: stretch align, uniform gap, queue scrol
                      and ".qtag{display:inline-block" in _html138 and "font-size:13.5px" in _html138
                      and "qr.scrollTop=_qst" in _html138
                      and "margin-top:auto" not in _html138
-                     and "v5.64" in _html138
+                     and "v5.65" in _html138
                      and "健康时也会择优切换" in _html138,
                      _html138[:600]))
 
@@ -4030,7 +4030,7 @@ results.append(check("W148 actions beside current IP, no bottom actions row, gen
                      and "/disconnect" in _html138
                      and "padding:26px" in _html138
                      and "clamp(34px,5.6vw,48px)" in _html138
-                     and "v5.64" in _html138,
+                     and "v5.65" in _html138,
                      _html138[:600]))
 
 
@@ -4180,7 +4180,7 @@ if _html151:
     results.append(check("W151e panel emergency banner html itself (bad class)",
                          "id=m-emergency" in _html151 and "alert sw sw-bad' id=m-emergency" in _html151
                          and ("补货验证中" in _html151 or "等待重连，补货暂停" in _html151)
-                         and "冷却最早到期" in _html151 and "v5.64" in _html151))
+                         and "冷却最早到期" in _html151 and "v5.65" in _html151))
 # 择优保位：已验证 ≤2 时不择优（_upgrade_env 默认当前+队首共 2 个已验证）
 e = _upgrade_env()
 del e.state["verify_status"]["203.0.113.21"]  # 只剩当前+队首 2 个已验证
@@ -5557,7 +5557,7 @@ results.append(check("W209 system chip id + api system + ipqc banner element",
                      "id=sys-chip-txt" in _html209 and "异常" in _html209
                      and (_api209.get("system") or {}).get("text") == "异常"
                      and "id=m-ipqc-breaker" in _html209
-                     and "v5.64" in _html209,
+                     and "v5.65" in _html209,
                      str(_api209.get("system"))))
 # W210 补货横幅无活动隧道等待重连（API text 本身）
 _st210 = dict(_st151)
@@ -6169,6 +6169,42 @@ _s248 = _us_starts(e)
 results.append(check("W248 emergency mode keeps its own explore quota",
                      US4["ip"] in _s248 and bool(e.state.get("emergency")),
                      str((_s248, e.state.get("emergency")))))
+
+# ---------------- W249: v5.65 No route to host → node_noresponse（不触发全局本机退避） ----------------
+_cases249 = [
+    ("TCP: connect to [AF_INET]47.152.34.147:1350 failed: No route to host\n", "dev", "node_noresponse"),
+    ("TCP: connect to [AF_INET]47.152.34.147:1350 failed: No route to host\n", "node", "node_noresponse"),
+    ("write UDP: Network is unreachable\n", "node", "local_net"),
+    ("TCP: connect failed: Cannot assign requested address\n", "node", "local_net"),
+]
+_got249 = []
+for _txt249, _reason249, _want249 in _cases249:
+    with open(os.path.join(DATA, "openvpn2.log"), "w") as _f249:
+        _f249.write(_txt249)
+    _got249.append(_gcp229._build_why(_Slot243(), _reason249) == _want249)
+# 端到端：连续两个 No route to host 不触发 local_verify_backoff。
+e = Env(dual=True); e.install()
+e.set_current(JP)
+write_json("nodes.json", [dict(n) for n in POOL])
+write_json("dead.json", {})
+_probe_ok("203.0.113.21", "203.0.113.22")
+e.tun.dev_fail_ips = {"203.0.113.21", "203.0.113.22"}
+open(os.path.join(DATA, "openvpn2.log"), "w", encoding="utf-8").write(
+    "Attempting to establish TCP connection with [AF_INET]203.0.113.21:1350 [nonblock]\n"
+    "TCP: connect to [AF_INET]203.0.113.21:1350 failed: No route to host\n")
+try:
+    gc.verify_round({})
+finally:
+    try: os.remove(os.path.join(DATA, "openvpn2.log"))
+    except Exception: pass
+_vs249a = e.state["verify_status"].get("203.0.113.21", {})
+_vs249b = e.state["verify_status"].get("203.0.113.22", {})
+results.append(check("W249 No route to host classified as node_noresponse without global backoff",
+                     all(_got249)
+                     and _vs249a.get("why") == "node_noresponse"
+                     and _vs249b.get("why") == "node_noresponse"
+                     and not e.state.get("local_verify_backoff"),
+                     str((_got249, _vs249a, _vs249b, e.state.get("local_verify_backoff")))))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

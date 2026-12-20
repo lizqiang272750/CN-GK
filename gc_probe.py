@@ -271,7 +271,10 @@ def _build_why(slot, reason):
                 or "cannot open tun" in low or "failed to open tun" in low
                 or "cannot ioctl" in low or "tuntap" in low and "error" in low):
             return "local_perm"
-        if ("no route to host" in low or "network is unreachable" in low
+        # v5.65："no route to host"（EHOSTUNREACH）是远端/上游返回 ICMP 不可达或拒绝，
+        # 不是 E2 本机网卡/路由故障（此前 14 个美国死节点全被误判 local_net，
+        # 反复触发全局本机退避卡死整轮验证）；仅保留真正本机网络/地址错误为 local_net。
+        if ("network is unreachable" in low
                 or "cannot assign requested address" in low):
             return "local_net"
         if ("address already in use" in low or "cannot allocate" in low

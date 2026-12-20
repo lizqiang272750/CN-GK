@@ -2,6 +2,10 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## v5.65 — 2026-12-20
+
+**`No route to host` 不再误判 `local_net`（打破全局本机退避死循环）**。起因：2026-12-20 19:40 US 已验证降到 `1/30`，池内 14 个 `探ok=False` 的 US 节点全报 `local_net`，日志显示每刚退出全局退避就被档案重测再次打回（`19:29`→`19:31`→`19:36`→`19:41`→`19:46`）；`ip route show` 完全正常（`geotun0` 稳定 100%），而 `openvpn2.log` 原文为 `TCP: connect to [AF_INET]47.152.34.147:1350 failed: No route to host`（远端/上游 ICMP 不可达）。修法：`gc_probe._build_why` 把 `"no route to host"` 从 `local_net` 移出，自然落入 `node_noresponse`（走正常节点冷却与淘汰，不触发全局本机退避）；`"network is unreachable"` 与 `"cannot assign requested address"` 仍保留为 `local_net`。排序双口径/择优/手动保护/注册语义/补货滞回/ipqc90 未动，E2 不加进程/线程。测试 631 PASS（10/21/119/10/79/392，新增 W249；Windows 本地 628 通过，余 3 个 Linux 专项交 CI），下发 3 个 `<script>` `node --check` 通过。回退恢复 `.bak.v564`。
+
 ## v5.64 — 2026-12-19
 
 **死节点不再误记 `local_dev` + 正常模式探索名额**。起因：2026-12-19 排查“US 已验证常停在 3/40”且日志每约 6 分钟触发一次“本机类全局退避”：11 个 `local_dev` 全部是轮探不通节点，OpenVPN 握手成功后才创建 tun 设备，节点无响应时设备必然不存在、日志又无关键字，此前兜底记成 `local_dev`，导致死节点不记节点账、不长冷却、还连撞暂停整轮验证；同时轮探不通但有成功历史的节点（如当前节点轮探稳定度 0.003 却验证成功 331 次）平时被硬门永久挡住、只有补货模式才会试连。修法：**A**）`gc_probe._build_why` 在 `reason=dev` 且日志无本机关键字时，若日志已有向节点发起连接的证据（`_REMOTE_TRY_MARKERS`）则判 `node_noresponse`（走正常节点账与退避、不触发全局本机退避），无证据/日志空/权限/资源/`busy` 仍保留 `local_dev`；**B**）`gc_probe.verify_round` 正常模式（非补货、无常规候选、空闲槽闲着）给选定国“轮探不通但有成功历史（`ok_count≥3` 或真连过）”节点留最多 1 个探索名额（120 秒节流，已验证过期复验优先，失败按暂时类冷却，不加进程/线程）。排序双口径/择优/手动保护/注册语义/补货滞回/ipqc90 未动。测试 630 PASS（10/21/119/10/79/391，新增 W243–W248；Windows 本地 627 通过，余 3 个 Linux 专项交 CI），下发 3 个 `<script>` `node --check` 通过。回退恢复 `.bak.v563`。
