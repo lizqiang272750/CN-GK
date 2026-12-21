@@ -5,7 +5,7 @@ import base64, csv, hashlib, io, ipaddress, json, math, os, random, re
 import signal, socket, ssl, struct, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import gc_common
-from gc_common import emergency_live, switch_wanted, heartbeat, file_lock, FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, PROBE_CC_INTERVAL_SEC, EMERGENCY_PROBE_CC_INTERVAL_SEC, EMERGENCY_TRANSIENT_TTL_SEC, EMERGENCY_DEAD_TTL_SEC, emergency_status, PROBE_UP_ALPHA, PROBE_MSA_ALPHA, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json, is_oracle_exit, register_mode, is_blacklisted, IPQC_MIN_SCORE, IPQC_CACHE_TTL_SEC, IPQC_FAIL_CACHE_SEC, IPQC_TIMEOUT_SEC, IPQC_MAX_BYTES, IPQC_CACHE_MAX, conn_stats_score, stability_score, stable_long_score, node_priority_key, single_conn_sec, cooldown_sec_for_why, local_global_cooldown_sec, verified_counts, PROBE_OK_FRESH_SEC, VERIFY_TLS_PER_ROUND, VERIFY_TLS_MIN, VERIFY_NEW_MIN, SPEED_RETEST_SEC, exit_country_mismatch, IPQC_UNKNOWN_MAX_RENEW
+from gc_common import emergency_live, switch_wanted, heartbeat, file_lock, FW_MARK_A, FW_MARK_B, PROBE_BATCH, PROBE_INTERVAL_SEC, PROBE_CC_INTERVAL_SEC, EMERGENCY_PROBE_CC_INTERVAL_SEC, EMERGENCY_TRANSIENT_TTL_SEC, EMERGENCY_DEAD_TTL_SEC, PROVEN_DEAD_TTL_SEC, emergency_status, PROBE_UP_ALPHA, PROBE_MSA_ALPHA, TABLE_A, TABLE_B, TUN_DEV_A, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, VERIFY_RECHECK_SEC, VERIFY_PER_ROUND, VERIFY_INTERVAL_SEC, VERIFY_GAP_SEC, VERIFY_EMPTY_GAP_SEC, VERIFY_ROUND_BUDGET_SEC, load_json, p, save_json, is_oracle_exit, register_mode, is_blacklisted, IPQC_MIN_SCORE, IPQC_CACHE_TTL_SEC, IPQC_FAIL_CACHE_SEC, IPQC_TIMEOUT_SEC, IPQC_MAX_BYTES, IPQC_CACHE_MAX, conn_stats_score, stability_score, stable_long_score, node_priority_key, single_conn_sec, cooldown_sec_for_why, local_global_cooldown_sec, verified_counts, PROBE_OK_FRESH_SEC, VERIFY_TLS_PER_ROUND, VERIFY_TLS_MIN, VERIFY_NEW_MIN, SPEED_RETEST_SEC, exit_country_mismatch, IPQC_UNKNOWN_MAX_RENEW
 try:
     from gc_archive import ARCHIVE_BATCH, ARCHIVE_BATCH_DOWN, ARCHIVE_STEP_GAP_SEC, ARCHIVE_BATCH_EMERGENCY, ARCHIVE_STEP_GAP_EMERGENCY_SEC
 except Exception:
@@ -1883,8 +1883,8 @@ def verify_round(cfg=None, limit=None):
                     _evict = False  # H3 未知原因默认不淘汰，冷却后重验看清
                 if _evict:
                     try:
-                        # v5.54：选定国 dead 6 小时（他国仍 48 小时）。
-                        _dt = EMERGENCY_DEAD_TTL_SEC if _in else None
+                        # v5.54/v5.66：选定国 dead 6 小时（老主力复用 _evict_threshold>=4 长连口径缩为 2 小时），他国仍 48 小时。
+                        _dt = (PROVEN_DEAD_TTL_SEC if _thr >= 4 else EMERGENCY_DEAD_TTL_SEC) if _in else None
                         if evict_node(_fip, dead_ttl=_dt): _evicted.append(_fip)
                     except Exception: pass
             if _evicted:

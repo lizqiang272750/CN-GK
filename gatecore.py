@@ -376,6 +376,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
       setText("st-res",s.res.toLocaleString());
       setText("st-cc",s.countries.toLocaleString());
       setText("st-ver",s.verified_n+" / "+s.cc_n);
+      if(s.ver_label)setText("st-ver-sub",s.ver_label);
       setText("st-cause","池子验证：全池已验证 "+s.cause[0]+" · 节点无响应 "+s.cause[1]+" · 出口不通 "+s.cause[2]+" · 连接被拒/认证 "+s.cause[3]+" · 本机问题 "+s.cause[4]+" · ipqc 不合格 "+(s.cause[6]||0)+" · 已拉黑 "+(s.cause[7]||0)+" · 待验证 "+s.cause[5]+(s.harvest?" · "+s.harvest:"")+(s.archive?" · "+s.archive:""));
     }
     var tk=document.getElementById("ticker-track");
@@ -580,6 +581,24 @@ def _system_status(st):
     return {"bad": bool(_bad), "text": "异常" if _bad else "在线"}
 
 
+def _cc_dead_count(cc_cfg):
+    """v5.66：池外 dead 中选定国计数（顶卡与补货横幅共用）。"""
+    if not cc_cfg:
+        return 0
+    _cc = cc_cfg.upper()
+    try:
+        return sum(1 for _e in (get_dead() or {}).values()
+                   if isinstance(_e, dict) and (_e.get("cc") or "").upper() == _cc)
+    except Exception:
+        return 0
+
+
+def _ver_label_text(cc_cfg, dead_n):
+    """v5.66：顶卡第 4 格标签（SSR / /api/state / JS 共用）。"""
+    _base = ("%s已验证 / 池内%s总数" % (cc_cfg, cc_cfg)) if cc_cfg else "全池已验证 / 池内总数"
+    return ("%s · 池外 dead %d" % (_base, dead_n)) if (cc_cfg and dead_n > 0) else _base
+
+
 def _emergency_panel(st, nodes, cc_cfg, verified_n, vrec, probe):
     """v5.54：补货模式面板数据（_api_state 与服务端渲染共用）。
     构成口径：已验证=新鲜徽标（统一计数）；轮探通=选定国池内轮探 ok；
@@ -618,11 +637,7 @@ def _emergency_panel(st, nodes, cc_cfg, verified_n, vrec, probe):
         if _until > _now:
             _cooling += 1
             _next = _until if _next is None else min(_next, _until)
-    try:
-        _dead_n = sum(1 for _e in (get_dead() or {}).values()
-                      if isinstance(_e, dict) and (_e.get("cc") or "").upper() == cc_cfg)
-    except Exception:
-        _dead_n = 0
+    _dead_n = _cc_dead_count(cc_cfg)
     _arc_n = _archive_cc_count(cc_cfg)
     _elapsed = _em["elapsed_sec"]
     _dur = ("%d 小时 %d 分" % (_elapsed // 3600, (_elapsed % 3600) // 60)) if _elapsed >= 3600 else ("%d 分钟" % max(1, _elapsed // 60))
@@ -770,7 +785,7 @@ def _ticker_text(st, tun_s, tick_cur, counts, cc_cfg, pool_n, cc_all):
     _label = ("%s已验证" % cc_cfg) if cc_cfg else "全池已验证"
     return ("● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; %s %d 个（冷备 %d 个可切换）"
             " &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; %s"
-            " &nbsp;·&nbsp; <b>CN-GK v5.65</b>") % (
+            " &nbsp;·&nbsp; <b>CN-GK v5.66</b>") % (
         esc(tun_s), tick_cur, _label, counts["selected"], counts["cold"],
         pool_n, cc_all, esc(next_probe_text(
             st, emergency=bool(cc_cfg and emergency_status(st, cc_cfg, counts["selected"])))))
@@ -1193,6 +1208,8 @@ def _api_state():
                   "label": ("主国家 %s" % _cc_cfg) if _cc_cfg else "全局"},
         "stats": {"pool": len(nodes), "res": res_all, "countries": cc_all,
                   "verified_n": _verified_n, "cc_n": _counts["cc_total"],
+                  "cc_dead": _cc_dead_count(_cc_cfg),
+                  "ver_label": _ver_label_text(_cc_cfg, _cc_dead_count(_cc_cfg)),
                   "total_verified_n": _counts["total"], "cold_n": _counts["cold"],
                   "harvest": _harvest_txt,
                   "archive": _arc_txt,
@@ -1421,7 +1438,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "注册模式 · " + mode_chip
         # v5.36：系统状态如实显示——健康失败/入口不通/连接失效时不写死“在线”。
         _sys_txt = _system_status(st)["text"]
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.65</div></div><div class=sys-right><span class=sys-chip>● 系统 <b id=sys-chip-txt>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.66</div></div><div class=sys-right><span class=sys-chip>● 系统 <b id=sys-chip-txt>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1604,8 +1621,8 @@ class Panel(BaseHTTPRequestHandler):
             _e["total"] += 1
             if _verified(_n["ip"]):
                 _e["verified"] += 1
-        _ver_label = ("%s已验证 / 池内%s总数" % (_cc_cfg, _cc_cfg)) if _cc_cfg else "全池已验证 / 池内总数"
-        stats = """<div class=stats><div class=stat><b id=st-pool>%d</b><span>节点池</span></div><div class=stat><b class=g id=st-res>%d</b><span>家宽节点</span></div><div class=stat><b class=c id=st-cc>%d</b><span>覆盖国家</span></div><div class=stat><b class=g id=st-ver>%d / %d</b><span>%s</span></div></div>""" % (
+        _ver_label = _ver_label_text(_cc_cfg, _cc_dead_count(_cc_cfg))
+        stats = """<div class=stats><div class=stat><b id=st-pool>%d</b><span>节点池</span></div><div class=stat><b class=g id=st-res>%d</b><span>家宽节点</span></div><div class=stat><b class=c id=st-cc>%d</b><span>覆盖国家</span></div><div class=stat><b class=g id=st-ver>%d / %d</b><span id=st-ver-sub>%s</span></div></div>""" % (
             len(nodes), res_all, cc_all, _verified_n, _cc_n, esc(_ver_label))
         # v5.10：池子按原因统计（已验证 / 节点无响应 / 出口不通 / 连接被拒·认证 / 本机问题 / 待验证）。
         _cause_n = _cause_counts(nodes, _records, _cc_cfg)
@@ -1957,7 +1974,7 @@ class Panel(BaseHTTPRequestHandler):
         <div class=frow><a href='%s/?cc=%s&meas=0'>全部节点</a> · <a href='%s/?cc=%s&ver=1&meas=0'>可切换</a></div></div></details>""" % (
             esc(_sel_cc or "未选"), "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
-        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.65</div>"
+        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.66</div>"
         self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + emergency_html + ipqc_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
 
     def do_POST(self):

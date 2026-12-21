@@ -2,6 +2,10 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## v5.66 — 2026-12-21
+
+**老主力 US 节点淘汰冷却缩短为 2 小时 + 顶卡显示 `池外 dead X`**。起因：2026-12-21 面板顶卡显示 `3 / 6`（`US已验证 / 池内US总数`），实查 `nodes.json` 内 US 仅 6 个、`dead.json` 内 17 个全是 US（`6+17=23`，含 `98.113.157.118`、`98.188.162.135`、`47.229.129.14` 等曾长期稳定的老主力），退出补货后顶卡不显示池外 `dead` 容易误以为节点丢失，且老主力统一关 6 小时小黑屋偏久。修法：①`gc_common.py` 新增 `PROVEN_DEAD_TTL_SEC = 7200`（2 小时）；`gc_probe.py` 直接复用现有 `_evict_threshold(rec, conn_ent) >= 4` 长连定义，选定国老主力淘汰冷却缩为 2 小时，其他选定国仍 6 小时、他国仍 48 小时；②`gatecore.py` 抽 `_cc_dead_count` 与 `_ver_label_text` 给 SSR（`id=st-ver-sub`）、`/api/state`（`stats.cc_dead`/`stats.ver_label`）与轮询 JS 三处同口径共用：`dead > 0` 时显示 `US已验证 / 池内US总数 · 池外 dead X`，`dead == 0` 保持原标签。排序双口径/择优/手动保护/注册语义/补货滞回/ipqc90 未动，E2 不加进程/线程。测试 633 PASS（10/21/119/10/79/394，新增 W250–W251；Windows 本地 630 通过，余 3 个 Linux 专项交 CI），下发 3 个 `<script>` `node --check` 通过。回退恢复 `.bak.v565`。
+
 ## v5.65 — 2026-12-20
 
 **`No route to host` 不再误判 `local_net`（打破全局本机退避死循环）**。起因：2026-12-20 19:40 US 已验证降到 `1/30`，池内 14 个 `探ok=False` 的 US 节点全报 `local_net`，日志显示每刚退出全局退避就被档案重测再次打回（`19:29`→`19:31`→`19:36`→`19:41`→`19:46`）；`ip route show` 完全正常（`geotun0` 稳定 100%），而 `openvpn2.log` 原文为 `TCP: connect to [AF_INET]47.152.34.147:1350 failed: No route to host`（远端/上游 ICMP 不可达）。修法：`gc_probe._build_why` 把 `"no route to host"` 从 `local_net` 移出，自然落入 `node_noresponse`（走正常节点冷却与淘汰，不触发全局本机退避）；`"network is unreachable"` 与 `"cannot assign requested address"` 仍保留为 `local_net`。排序双口径/择优/手动保护/注册语义/补货滞回/ipqc90 未动，E2 不加进程/线程。测试 631 PASS（10/21/119/10/79/392，新增 W249；Windows 本地 628 通过，余 3 个 Linux 专项交 CI），下发 3 个 `<script>` `node --check` 通过。回退恢复 `.bak.v564`。

@@ -65,6 +65,7 @@ EMERGENCY_EXIT_VERIFIED = 3      # ≥3 个退出补货
 EMERGENCY_PROBE_CC_INTERVAL_SEC = 120  # 补货期间选定国重探间隔（2 分钟）
 EMERGENCY_TRANSIENT_TTL_SEC = 300      # 选定国暂时/被拒失败重验冷却（5 分钟）
 EMERGENCY_DEAD_TTL_SEC = 21600         # 选定国淘汰名单时长（6 小时，非 48 小时）
+PROVEN_DEAD_TTL_SEC = 7200             # v5.66：选定国老主力（复用 _evict_threshold>=4 长连定义）淘汰冷却 2 小时
 
 # 第一批止血（H7/H8/H9）：失败后多久才准重验的统一口径（验证候选、
 # 补货构成“冷却中/下次重试”、档案冷却共用同一份，不再各算各的）。
