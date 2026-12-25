@@ -328,12 +328,24 @@ try:
 
     _valid_files = {
         "data/state.json": json.dumps({"mode": "auto", "verify_status": {}, "events": []}),
-        "data/archive.json": json.dumps({"k1": {"ip": "1.2.3.4"}}),
+        "data/nodes_archive.json": json.dumps({"k1": {"ip": "1.2.3.4"}}),
         "data/blacklist.json": json.dumps([]),
     }
     _make_tar("bk_ok.tar.gz", _valid_files, age_hours=2.0)
     _ok1, _rep1 = verify_backup.verify_backup_dir(_bk_dir, max_age_hours=26.0)
-    check("fresh valid backup passes", _ok1 is True and _rep1["checks"]["sha256"] == "matched", str(_rep1))
+    check("fresh valid backup passes", _ok1 is True and _rep1["checks"]["sha256"] == "matched" and _rep1["checks"]["archive_file"] == "nodes_archive.json", str(_rep1))
+
+    # Optional absent blacklist.json also passes
+    _bk_nobl = tempfile.mkdtemp(prefix="gc_bk_nobl_")
+    _tp_nb = os.path.join(_bk_nobl, "nobl.tar.gz")
+    with tarfile.open(_tp_nb, "w:gz") as _tf:
+        for _fn, _ct in {"data/state.json": json.dumps({"mode": "auto"}), "data/nodes_archive.json": json.dumps({})}.items():
+            _raw = _ct.encode("utf-8")
+            _ti = tarfile.TarInfo(name=_fn); _ti.size = len(_raw)
+            _tf.addfile(_ti, io.BytesIO(_raw))
+    _ok_nb, _rep_nb = verify_backup.verify_backup_dir(_bk_nobl, max_age_hours=26.0)
+    check("backup without blacklist.json passes", _ok_nb is True and _rep_nb["checks"]["blacklist_status"] == "absent_none_blacklisted", str(_rep_nb))
+    shutil.rmtree(_bk_nobl, ignore_errors=True)
 
     # Stale backup (>26h)
     _bk_stale = tempfile.mkdtemp(prefix="gc_bk_stale_")

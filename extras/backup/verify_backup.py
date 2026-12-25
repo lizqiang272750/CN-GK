@@ -140,23 +140,28 @@ def verify_backup_dir(backup_dir, max_age_hours=26.0, now=None, alert_env=None, 
             raise ValueError("state.json 顶层必须是 dict")
         report["checks"]["state_keys"] = sorted(list(st.keys()))[:20]
 
-        arc_path = _locate_json(tmp_dir, "archive.json")
+        arc_path = _locate_json(tmp_dir, "nodes_archive.json") or _locate_json(tmp_dir, "archive.json")
         if not arc_path:
-            raise ValueError("备份包缺少 archive.json")
+            raise ValueError("备份包缺少 nodes_archive.json")
         with open(arc_path, "r", encoding="utf-8") as f:
             arc = json.load(f)
         if not isinstance(arc, dict):
-            raise ValueError("archive.json 顶层必须是 dict")
+            raise ValueError("nodes_archive.json 顶层必须是 dict")
+        report["checks"]["archive_file"] = os.path.basename(arc_path)
         report["checks"]["archive_count"] = len(arc)
 
         bl_path = _locate_json(tmp_dir, "blacklist.json")
-        if not bl_path:
-            raise ValueError("备份包缺少 blacklist.json")
-        with open(bl_path, "r", encoding="utf-8") as f:
-            bl = json.load(f)
-        if not isinstance(bl, (list, dict)):
-            raise ValueError("blacklist.json 顶层必须是 list 或 dict")
-        report["checks"]["blacklist_count"] = len(bl)
+        if bl_path:
+            with open(bl_path, "r", encoding="utf-8") as f:
+                bl = json.load(f)
+            if not isinstance(bl, (list, dict)):
+                raise ValueError("blacklist.json 顶层必须是 list 或 dict")
+            report["checks"]["blacklist_count"] = len(bl)
+            report["checks"]["blacklist_status"] = "ok"
+        else:
+            bl = []
+            report["checks"]["blacklist_count"] = 0
+            report["checks"]["blacklist_status"] = "absent_none_blacklisted"
 
         # 5. 合理性边界（模拟加载）
         if len(arc) < 0 or len(bl) < 0:
