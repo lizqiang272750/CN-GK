@@ -133,6 +133,7 @@ body{font-size:15.5px;background:var(--bg);color:var(--txt);font-family:"SF Mono
 .chip.green{background:rgba(0,255,163,.07);border-color:rgba(0,255,163,.32);color:var(--green)}
 .ccgrid{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
 .ccgrid form{margin:0}
+#m-speed{word-break:keep-all}
 .ccchip{background:rgba(0,229,255,.06);border:1px solid rgba(0,229,255,.25);color:var(--cyan);border-radius:999px;padding:6px 13px;font-size:13px;cursor:pointer}
 .ccchip b{color:#fff}
 .ccchip.sel{background:rgba(0,255,163,.14);border-color:rgba(0,255,163,.55);color:var(--green)}
@@ -377,7 +378,18 @@ document.querySelectorAll("[data-count]").forEach(function(el){
       setText("st-cc",s.countries.toLocaleString());
       setText("st-ver",s.verified_n+" / "+s.cc_n);
       if(s.ver_label)setText("st-ver-sub",s.ver_label);
-      setText("st-cause","池子验证：全池已验证 "+s.cause[0]+" · 节点无响应 "+s.cause[1]+" · 出口不通 "+s.cause[2]+" · 连接被拒/认证 "+s.cause[3]+" · 本机问题 "+s.cause[4]+" · ipqc 不合格 "+(s.cause[6]||0)+" · 已拉黑 "+(s.cause[7]||0)+" · 待验证 "+s.cause[5]+(s.harvest?" · "+s.harvest:"")+(s.archive?" · "+s.archive:""));
+      setText("st-cause","池子验证：全池已验证 "+s.cause[0]+" · 节点无响应 "+s.cause[1]+" · 出口不通 "+s.cause[2]+" · 连接被拒/认证 "+s.cause[3]+" · 本机问题 "+s.cause[4]+" · ipqc 不合格 "+(s.cause[6]||0)+" · 已拉黑 "+(s.cause[7]||0)+" · 待验证 "+s.cause[5]+(d.cc?"（含他国）":"")+(s.harvest?" · "+s.harvest:"")+(s.archive?" · "+s.archive:""));
+      var cg=document.getElementById("cc-grid");
+      if(cg&&s.cc_list){
+        var _sig=(d.cc||"")+"|"+s.cc_list.map(function(x){return x.cc+":"+x.verified+"/"+x.total;}).join(",");
+        if(cg.getAttribute("data-sig")!==_sig){
+          cg.innerHTML=s.cc_list.map(function(x){
+            var _sel=(d.cc&&x.cc===d.cc)?" sel":"";
+            return "<form method=post action='"+BASE+"/country'><input type=hidden name=cc value='"+esc(x.cc)+"'><button class='ccchip"+_sel+"' title='"+esc(x.cc)+"：共 "+x.total+" 个，可切换 "+x.verified+" 个'>"+esc(x.flag||"")+" "+esc(x.cc)+" <b>"+x.verified+" / "+x.total+"</b></button></form>";
+          }).join("");
+          cg.setAttribute("data-sig",_sig);
+        }
+      }
     }
     var tk=document.getElementById("ticker-track");
     if(tk&&d.ticker)tk.innerHTML=d.ticker;
@@ -396,6 +408,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
     if(sd){
       if(d.source_down&&d.source_down.down){
         sd.style.display="";
+        sd.className="alert sw sw-bad";
         sd.innerHTML="⚠ VPN Gate 源头中断，正在用档案节点维持"+(d.source_down.since?"（自 "+esc(d.source_down.since)+"）":"");
       }else{sd.style.display="none";}
     }
@@ -404,6 +417,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
     if(ib){
       if(d.inbound&&d.inbound.ok===false){
         ib.style.display="";
+        ib.className="alert sw sw-bad";
         ib.innerHTML="⚠ 入口不通（"+esc(d.inbound.detail_text||"")+"），代理暂不可用";
       }else{ib.style.display="none";}
     }
@@ -785,7 +799,7 @@ def _ticker_text(st, tun_s, tick_cur, counts, cc_cfg, pool_n, cc_all):
     _label = ("%s已验证" % cc_cfg) if cc_cfg else "全池已验证"
     return ("● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; %s %d 个（冷备 %d 个可切换）"
             " &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; %s"
-            " &nbsp;·&nbsp; <b>CN-GK v5.66</b>") % (
+            " &nbsp;·&nbsp; <b>CN-GK v5.67</b>") % (
         esc(tun_s), tick_cur, _label, counts["selected"], counts["cold"],
         pool_n, cc_all, esc(next_probe_text(
             st, emergency=bool(cc_cfg and emergency_status(st, cc_cfg, counts["selected"])))))
@@ -1051,6 +1065,13 @@ def _api_state():
     # 统计 + 原因统计（与 do_GET 同口径）。
     res_all = sum(1 for n in nodes if n.get("residential") is True)
     cc_all = len(set(n["cc"] for n in nodes))
+    _cc_stats_api = {}
+    for _n in nodes:
+        _c = (_n.get("cc") or "").upper()
+        _e = _cc_stats_api.setdefault(_c, {"total": 0, "verified": 0})
+        _e["total"] += 1
+        if _verified(_n["ip"]):
+            _e["verified"] += 1
     _cause_n = _cause_counts(nodes, _records, _cc_cfg)
     # 切换横幅（与 do_GET 同样的状态判定：已是目标即成功，超 15 秒即超时）。
     sw = st.get("switch") or {}
@@ -1210,6 +1231,12 @@ def _api_state():
                   "verified_n": _verified_n, "cc_n": _counts["cc_total"],
                   "cc_dead": _cc_dead_count(_cc_cfg),
                   "ver_label": _ver_label_text(_cc_cfg, _cc_dead_count(_cc_cfg)),
+                  "cc_list": [
+                      {"cc": _c, "flag": flag(_c), "verified": _e["verified"], "total": _e["total"]}
+                      for _c, _e in sorted(
+                          _cc_stats_api.items(),
+                          key=lambda kv: (-kv[1]["total"], kv[0]))
+                  ],
                   "total_verified_n": _counts["total"], "cold_n": _counts["cold"],
                   "harvest": _harvest_txt,
                   "archive": _arc_txt,
@@ -1438,7 +1465,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "注册模式 · " + mode_chip
         # v5.36：系统状态如实显示——健康失败/入口不通/连接失效时不写死“在线”。
         _sys_txt = _system_status(st)["text"]
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.66</div></div><div class=sys-right><span class=sys-chip>● 系统 <b id=sys-chip-txt>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.67</div></div><div class=sys-right><span class=sys-chip>● 系统 <b id=sys-chip-txt>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1634,10 +1661,10 @@ class Panel(BaseHTTPRequestHandler):
             _harvest_txt = "抓取 %s 新增 %d 移出 %d" % (_hv.get("t", ""), _hv.get("added", 0) or 0, _hv.get("removed", 0) or 0)
         if _ev.get("t"):
             _harvest_txt += (" · " if _harvest_txt else "") + "最近淘汰 %d 个（%s）" % (_ev.get("n", 0) or 0, _ev.get("t", ""))
-        _cause_txt = "池子验证：全池已验证 %d · 节点无响应 %d · 出口不通 %d · 连接被拒/认证 %d · 本机问题 %d · ipqc 不合格 %d · 已拉黑 %d · 待验证 %d" % (
+        _cause_txt = "池子验证：全池已验证 %d · 节点无响应 %d · 出口不通 %d · 连接被拒/认证 %d · 本机问题 %d · ipqc 不合格 %d · 已拉黑 %d · 待验证 %d%s" % (
             _cause_n["verified"], _cause_n["noresponse"], _cause_n["exit"],
             _cause_n["refused"], _cause_n["local"], _cause_n["ipqc"],
-            _cause_n["blacklisted"], _cause_n["pending"])
+            _cause_n["blacklisted"], _cause_n["pending"], "（含他国）" if _cc_cfg else "")
         if _harvest_txt:
             _cause_txt += " · " + _harvest_txt
         # v5.33：档案摘要（与 _api_state 同口径，只读内存计数器，不读档案文件）。
@@ -1939,7 +1966,7 @@ class Panel(BaseHTTPRequestHandler):
                 _sd_txt += "（自 %s）" % _arc_sd["source_since"]
             srcdown_html = "<div class='alert sw sw-bad' id=m-srcdown>⚠ %s</div>" % esc(_sd_txt)
         else:
-            srcdown_html = "<div id=m-srcdown style='display:none'></div>"
+            srcdown_html = "<div class='alert sw sw-bad' id=m-srcdown style='display:none'></div>"
         # v5.34：入站不通横幅（入站探测失败时显示，恢复后清除）。
         # 始终渲染（没有时隐藏），实时轮询才能在不通/恢复后把它填出来（v5.14 同理）。
         _inb_b = st.get("inbound") or {}
@@ -1947,7 +1974,7 @@ class Panel(BaseHTTPRequestHandler):
             _inb_txt = "入口不通（%s），代理暂不可用" % INBOUND_DETAIL_TEXT.get(_inb_b.get("detail") or "", _inb_b.get("detail") or "")
             inbounddown_html = "<div class='alert sw sw-bad' id=m-inbound-down>⚠ %s</div>" % esc(_inb_txt)
         else:
-            inbounddown_html = "<div id=m-inbound-down style='display:none'></div>"
+            inbounddown_html = "<div class='alert sw sw-bad' id=m-inbound-down style='display:none'></div>"
         # v5.38：注册模式横幅（始终渲染，轮询同步显隐/时长/失效报警；
         # 开启按钮在控制卡，退出/延长按钮随横幅渲染）。
         _reg_api = _register_api(st)
@@ -1970,11 +1997,13 @@ class Panel(BaseHTTPRequestHandler):
         _sel_cc = _cc_cfg or ""
         country_card = """<details class='card fold'><summary><span class=fold-title>国家选择器</span><span class=tag>只验选定国家 · 当前 %s · 点开切换</span></summary>
         <div class=fold-body><div class=mut>点选国家即切换主国家：验证、冷备队列、自动切换都只认它。选定国没有可用节点时，自动回落验证有可用节点的国家（可用节点多、质量好的优先），队列也一样回落。</div>
-        <div class=ccgrid>%s</div>
+        <div class=ccgrid id=cc-grid data-sig='%s'>%s</div>
         <div class=frow><a href='%s/?cc=%s&meas=0'>全部节点</a> · <a href='%s/?cc=%s&ver=1&meas=0'>可切换</a></div></div></details>""" % (
-            esc(_sel_cc or "未选"), "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
+            esc(_sel_cc or "未选"),
+            esc(_sel_cc + "|" + ",".join("%s:%d/%d" % (_c, _e["verified"], _e["total"]) for _c, _e in _cc_list)),
+            "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
-        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.66</div>"
+        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.67</div>"
         self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + emergency_html + ipqc_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
 
     def do_POST(self):

@@ -2,6 +2,10 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## v5.67 — 2026-12-25
+
+**面板 4 处显示修复（不动连接/切换/验证逻辑）**。起因：巡查发现 4 处面板显示小问题（国家选择器数字不自动更新；源头中断/入口不通横幅在轮询触发时丢失红色警告框样式；选定国模式下“待验证 X”易被误读为选定国积压；测速格 `（HH:MM测）` 偶现拆行）。修法：①`/api/state` 的 `stats` 增加按总数降序、国码升序排列的 `cc_list`（含 `cc`/`flag`/`verified`/`total`），SSR 的 `.ccgrid` 加 `id=cc-grid data-sig=...`，轮询 JS 按 `data-sig` 变化整块重建按钮（同时处理页面打开后新增/消失/变动国家）；②`m-srcdown` 与 `m-inbound-down` 隐藏占位及轮询 JS 显示分支补齐 `alert sw sw-bad` class；③有选定国时 SSR 和轮询 JS 的“待验证 X”统一标为 `待验证 X（含他国）`，全球模式保持原样；④CSS 加 `#m-speed{word-break:keep-all}`，`/api/state` 的 `current.speed` 保持纯文本不含 HTML 标签。连接/切换/排序/择优/注册/补货/ipqc90 未动，E2 不加进程/线程。测试 637 PASS（10/21/119/10/79/398，新增 W252–W255；Windows 本地 634 通过，余 3 个 Linux 专项交 CI），下发 3 个 `<script>` `node --check` 通过。回退恢复 `.bak.v566`。
+
 ## v5.66 — 2026-12-21
 
 **老主力 US 节点淘汰冷却缩短为 2 小时 + 顶卡显示 `池外 dead X`**。起因：2026-12-21 面板顶卡显示 `3 / 6`（`US已验证 / 池内US总数`），实查 `nodes.json` 内 US 仅 6 个、`dead.json` 内 17 个全是 US（`6+17=23`，含 `98.113.157.118`、`98.188.162.135`、`47.229.129.14` 等曾长期稳定的老主力），退出补货后顶卡不显示池外 `dead` 容易误以为节点丢失，且老主力统一关 6 小时小黑屋偏久。修法：①`gc_common.py` 新增 `PROVEN_DEAD_TTL_SEC = 7200`（2 小时）；`gc_probe.py` 直接复用现有 `_evict_threshold(rec, conn_ent) >= 4` 长连定义，选定国老主力淘汰冷却缩为 2 小时，其他选定国仍 6 小时、他国仍 48 小时；②`gatecore.py` 抽 `_cc_dead_count` 与 `_ver_label_text` 给 SSR（`id=st-ver-sub`）、`/api/state`（`stats.cc_dead`/`stats.ver_label`）与轮询 JS 三处同口径共用：`dead > 0` 时显示 `US已验证 / 池内US总数 · 池外 dead X`，`dead == 0` 保持原标签。排序双口径/择优/手动保护/注册语义/补货滞回/ipqc90 未动，E2 不加进程/线程。测试 633 PASS（10/21/119/10/79/394，新增 W250–W251；Windows 本地 630 通过，余 3 个 Linux 专项交 CI），下发 3 个 `<script>` `node --check` 通过。回退恢复 `.bak.v565`。
