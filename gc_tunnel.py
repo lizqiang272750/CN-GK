@@ -6,7 +6,8 @@ import select, signal, socket, ssl, struct, subprocess, sys, threading, time, ur
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
 import gc_common
-from gc_common import switch_priority_begin, switch_priority_end, panel_action_stale, heartbeat, emergency_live, FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, node_priority_key, upgrade_priority_key, single_conn_sec, session_elapsed_sec, fmt_duration, UPGRADE_CHECK_INTERVAL_SEC, UPGRADE_COOLDOWN_SEC, UPGRADE_MIN_SESSION_SEC, UPGRADE_MIN_SINGLE_SEC, UPGRADE_SINGLE_RATIO, UPGRADE_SINGLE_MIN_GAP_SEC, manual_pick_ip, is_manual_pick, set_manual_pick, clear_manual_pick, emergency_status, cooldown_sec_for_why, exit_country_mismatch, register_fail_closed, register_marker_sync, register_marker_write, register_marker_clear
+import gc_alert
+from gc_common import switch_priority_begin, switch_priority_end, panel_action_stale, heartbeat, emergency_live, FW_MARK_A, FW_MARK_B, FW_MARK_MAIN, TABLE_A, TABLE_B, TUN_DEV, TUN_DEV_A, TUN_DEV_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, SWITCH_BUDGET_SEC, SPEED_TEST_SIZE, SPEED_TEST_TIMEOUT_SEC, SPEED_TEST_URL_HOST, SPEED_TEST_URL_PATH, EXIT_STABILITY_WINDOW, EXIT_STABILITY_MIN_SAMPLES, EXIT_STABILITY_MIN_RATE, EXIT_STABILITY_COOLDOWN_SEC, EXIT_STABILITY_MAX_AVG_LATENCY_MS, EXIT_EXCLUDE_SEC, INBOUND_PROBE_TIMEOUT_SEC, INBOUND_PROBE_URL_KEY, INBOUND_XRAY_PORTS, INBOUND_DETAIL_TEXT, load_json, p, save_json, set_switch, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, node_priority_key, upgrade_priority_key, single_conn_sec, session_elapsed_sec, fmt_duration, UPGRADE_CHECK_INTERVAL_SEC, UPGRADE_COOLDOWN_SEC, UPGRADE_MIN_SESSION_SEC, UPGRADE_MIN_SINGLE_SEC, UPGRADE_SINGLE_RATIO, UPGRADE_SINGLE_MIN_GAP_SEC, manual_pick_ip, is_manual_pick, set_manual_pick, clear_manual_pick, emergency_status, cooldown_sec_for_why, exit_country_mismatch, register_fail_closed, register_marker_sync, register_marker_write, register_marker_clear, IPQC_CURRENT_DAILY_TTL_SEC, STATE_ABORT, verified_counts, merged_verify_records
 from gc_nodes import rank_score, hist_get
 from gc_probe import _dev_mark, _dev_table, _verify_write, fav_verify, WHY_TEXT, ipqc_check, get_probe, _ipqc_gate, _build_why
 
@@ -1577,7 +1578,7 @@ def speed_loop(cfg):
                     def _mut_sp(st):
                         cur = st.get("current")
                         if not cur or cur.get("ip") != _cur_ip_sp:
-                            return False
+                            return STATE_ABORT
                         ex = cur.get("exit") or {}
                         ex["web_ms"] = r["web_ms"]
                         if "speed_mbps" in r:
@@ -2920,7 +2921,7 @@ def _badge_restart_grace():
         def _mut(_st):
             vs = _st.get("verify_status")
             if not isinstance(vs, dict):
-                return False
+                return STATE_ABORT
             for ip, rec in vs.items():
                 if not isinstance(rec, dict) or rec.get("verified") is not True:
                     continue
@@ -2934,7 +2935,7 @@ def _badge_restart_grace():
                 if FAV_VERIFY_TTL_SEC <= age < FAV_VERIFY_TTL_SEC + 7200:
                     rec["vt"] = now - FAV_VERIFY_TTL_SEC + 600
                     _extended.append(ip)
-            return bool(_extended)
+            return True if _extended else STATE_ABORT
         gc_common.update_state(_mut)
         if _extended:
             add_event = gc_common._bind("add_event")[0]
@@ -3479,6 +3480,113 @@ def _register_health_tick(cfg, st):
         close_all_gateway_conns(reason)
         if not _was:
             add_event("⚠ 注册模式出口已失效（%s），未自动切换，网关已拒绝转发（fail-closed）" % reason)
+            try:
+                gc_alert.alert_trigger("register_failed", "注册模式出口已失效（%s），钉死 %s，网关已 fail-closed" % (reason, reg.get("exit_ip", "")))
+            except Exception:
+                pass
+
+    def _register_ipqc_recheck(info):
+        """v5.68：注册模式专用低频 ipqc 复检（绝不自动切换）。
+        - 每 24h 强检一次，或此前超时时按 2m→5m 退避强检（均传 force_refresh=True 绕开 1h 失败缓存）；
+        - fail → 直接复用 _fail() 走 fail-closed 路径；
+        - unknown/超时 → 保持钉住，第 1 次起面板提示，连续超时 3 次升级告警（命中全局熔断不白打）；
+        - pass → 清零超时计数与提示，若曾告警则发 1 条恢复。"""
+        _st_i = get_state()
+        _reg_i = register_mode(_st_i)
+        _cur_i = _st_i.get("current") or {}
+        if not _reg_i or not _cur_i or _cur_i.get("ip") != reg.get("node_ip"):
+            return
+        _now = time.time()
+        _exit_ip = info.get("query") or _reg_i.get("exit_ip")
+        if not _exit_ip:
+            return
+        _to_n = int(_reg_i.get("ipqc_timeout_n") or 0)
+        _retry_at = float(_reg_i.get("ipqc_retry_at") or 0)
+        _vrec_i = (_st_i.get("verify_status") or {}).get(_cur_i.get("ip")) or {}
+        _iq_rec_i = _vrec_i.get("ipqc") if isinstance(_vrec_i.get("ipqc"), dict) else {}
+        _last_iq_ts = float(_reg_i.get("ipqc_last_ok_ts") or _iq_rec_i.get("ts") or _reg_i.get("started_at") or 0)
+        _due_daily = (_now - _last_iq_ts) >= IPQC_CURRENT_DAILY_TTL_SEC
+        if _to_n > 0:
+            if _now < _retry_at:
+                return
+        elif not _due_daily:
+            return
+        _target_cc = (_st_i.get("cc") or "").upper() or (info.get("countryCode") or "").upper()
+        try:
+            _iq = ipqc_check(_exit_ip, _target_cc, force_refresh=True)
+        except TypeError:
+            _iq = ipqc_check(_exit_ip, _target_cc)
+        except Exception:
+            _iq = {"status": "unknown", "ts": _now}
+        _status = (_iq or {}).get("status")
+        if _status == "fail":
+            _fail("ipqc 不合格：%s" % ((_iq or {}).get("why_text") or "不合格"))
+            return
+        if _status == "pass":
+            _had_warn = bool(_reg_i.get("ipqc_warn") or _to_n > 0)
+            def _mut_iq_ok(_st2):
+                _r2 = register_mode(_st2)
+                if not _r2 or _r2.get("node_ip") != reg.get("node_ip"):
+                    return STATE_ABORT
+                _r2 = dict(_r2)
+                _r2["ipqc_timeout_n"] = 0
+                _r2["ipqc_retry_at"] = 0
+                _r2["ipqc_warn"] = ""
+                _r2["ipqc_last_ok_ts"] = _now
+                _st2["register_mode"] = _r2
+                _vs2 = _st2.get("verify_status") or {}
+                if isinstance(_vs2.get(_cur_i.get("ip")), dict):
+                    _vs2[_cur_i["ip"]]["ipqc"] = dict(_iq)
+                    _st2["verify_status"] = _vs2
+                return True
+            gc_common.update_state(_mut_iq_ok)
+            try:
+                _r_sync = register_mode(get_state())
+                if _r_sync:
+                    register_marker_write(_r_sync)
+            except Exception:
+                pass
+            if _had_warn:
+                add_event("注册模式出口 ipqc 核验已恢复正常（%s）" % _exit_ip)
+                try:
+                    gc_alert.alert_recover("register_failed", "注册模式出口 %s ipqc 核验已恢复通过" % _exit_ip)
+                except Exception:
+                    pass
+            return
+        _new_n = _to_n + 1
+        _backoff = 120 if _new_n == 1 else 300
+        _is_breaker = bool((_iq or {}).get("breaker"))
+        if _is_breaker:
+            _warn = "⚠ ipqc 全局熔断中，当前出口暂不可核验（保持钉住，第 %d 次）" % _new_n
+        else:
+            _warn = "⚠ 当前出口暂不可核验（保持钉住，第 %d 次超时）" % _new_n
+        def _mut_iq_to(_st2):
+            _r2 = register_mode(_st2)
+            if not _r2 or _r2.get("node_ip") != reg.get("node_ip"):
+                return STATE_ABORT
+            _r2 = dict(_r2)
+            _r2["ipqc_timeout_n"] = _new_n
+            _r2["ipqc_retry_at"] = _now + _backoff
+            _r2["ipqc_warn"] = _warn
+            _st2["register_mode"] = _r2
+            return True
+        gc_common.update_state(_mut_iq_to)
+        try:
+            _r_sync = register_mode(get_state())
+            if _r_sync:
+                register_marker_write(_r_sync)
+        except Exception:
+            pass
+        if _new_n == 1:
+            add_event(_warn)
+        elif _new_n >= 3:
+            _esc_msg = "当前出口 %s 长时间无法核验（连续超时 %d 次%s，保持钉住）" % (
+                _exit_ip, _new_n, "，含全局熔断" if _is_breaker else "")
+            add_event("⚠ " + _esc_msg)
+            try:
+                gc_alert.alert_trigger("register_failed", _esc_msg, escalate=True)
+            except Exception:
+                pass
 
     def _ok(info, lat_ms):
         _st = get_state(); _reg = register_mode(_st); _cur = _st.get("current")
@@ -3515,6 +3623,11 @@ def _register_health_tick(cfg, st):
                                   (get_state().get("cc") or "").upper())
         if _was:
             add_event("注册模式出口已恢复（钉死 %s），网关恢复转发" % reg.get("exit_ip", ""))
+            try:
+                gc_alert.alert_recover("register_failed", "注册模式出口已恢复（钉死 %s）" % reg.get("exit_ip", ""))
+            except Exception:
+                pass
+        _register_ipqc_recheck(info)
 
     if not cur or cur.get("ip") != reg.get("node_ip"):
         _fail("钉死节点无连接")
@@ -3985,6 +4098,34 @@ def _health_tick(cfg, ctx):
                             # 全部候选失败——停隧道清状态，面板与流量一致。
                             _mark_conn_failed("全部候选失败")
                             add_event("全部候选失败，当前连接已失效（面板显示未连接）")
+                            try:
+                                gc_alert.alert_trigger("exit_disconnected", "当前出口已断开且全部候选失败，请检查面板")
+                            except Exception:
+                                pass
+    if info and info.get("status") == "success":
+        try:
+            gc_alert.alert_recover("exit_disconnected", "当前出口已恢复连接（%s）" % (info.get("query") or cur.get("ip")))
+        except Exception:
+            pass
+    try:
+        _st_al = get_state() or {}
+        if _st_al.get("source_down") and _st_al.get("source_since"):
+            if time.time() - float(_st_al.get("source_since") or 0) >= 3600:
+                gc_alert.alert_trigger("source_down_1h", "VPN Gate 源头已中断超过 1 小时，正在用档案节点维持")
+        else:
+            gc_alert.alert_recover("source_down_1h", "VPN Gate 源头已恢复正常")
+        _cc_al = (_st_al.get("cc") or "").upper()
+        if _cc_al:
+            _ep_al, = gc_common._bind("enriched_pool")
+            _nodes_al = _ep_al()
+            _recs_al = merged_verify_records(_st_al)
+            _cnt_al = verified_counts(_nodes_al, _recs_al, _cc_al, _st_al.get("current"))
+            if _cnt_al.get("selected", 0) == 0:
+                gc_alert.alert_trigger("us_verified_zero", "主国家 %s 已验证节点归零，请留意补货" % _cc_al)
+            else:
+                gc_alert.alert_recover("us_verified_zero", "主国家 %s 已验证节点恢复至 %d 个" % (_cc_al, _cnt_al.get("selected", 0)))
+    except Exception:
+        pass
     # v5.41：当前出口 ipqc 不合格（未确认家宽/机房/广播/低分）且冷备里有
     # 已验证合格节点时，自动切过去——ipqc 关不能只拦新徽标、放任已连上的
     # 不合格节点一直坐着。走 7 天缓存不增加请求；10 分钟冷却防反复切；

@@ -512,6 +512,22 @@ def _fetch_nodes_impl(force=False):
             return pool
         raise RuntimeError("API 返回异常（全部源失败）")
     _note_fetch_outcome(_official_ok)
+    # v5.68：A1 推送镜像（推模式，本地 file:// 零网络阻塞，默认关闭 A1_FEED_ENABLED=0）。
+    # 仅合并美国节点（rank=2 最低优先级补缺），文件缺失/损坏时只打日志不影响 E2 抓取。
+    try:
+        if gc_common.a1_feed_enabled():
+            _a1_path = os.environ.get("GATECORE_A1_MIRROR_FILE", gc_common.A1_MIRROR_FILE)
+            if _a1_path and os.path.isfile(_a1_path):
+                _a1_rows = _fetch_one("file://" + _a1_path)
+                for _ar in _a1_rows:
+                    if isinstance(_ar, dict) and (_ar.get("cc") or "").upper() == "US":
+                        _ar = dict(_ar)
+                        _ar["_src_rank"] = 2
+                        fresh.append(_ar)
+            else:
+                print("[fetch] A1 推送文件缺失，跳过: %s" % _a1_path, flush=True)
+    except Exception as _ex_a1:
+        print("[fetch] A1 推送文件读取失败，跳过: %s" % _ex_a1, flush=True)
     # 同 IP 多行（多端口/多源）先选最优 endpoint 一行。
     def _row_key(row):
         return (row.get("_src_rank", 1), -float(row.get("score") or 0),
@@ -586,9 +602,34 @@ def _fetch_nodes_impl(force=False):
                     if _hn and _hn not in by_host:
                         by_host[_hn] = row
         _cc0 = _selected_cc()
+        # v5.68：POOL_MAX 截断淘汰保护——排除保护三类节点：
+        # 当前连接节点、注册模式钉住节点、未过期的已验证节点。
+        _prot_ips = set()
+        try:
+            _gs_p, = gc_common._bind("get_state")
+            _st_p = _gs_p() or {}
+            _cur_p = _st_p.get("current") or {}
+            if _cur_p.get("ip"):
+                _prot_ips.add(_cur_p["ip"])
+            _reg_p = _st_p.get("register_mode") if isinstance(_st_p.get("register_mode"), dict) else None
+            if _reg_p and _reg_p.get("node_ip"):
+                _prot_ips.add(_reg_p["node_ip"])
+            _vs_p = _st_p.get("verify_status") or {}
+            for _vip, _vrec in _vs_p.items():
+                if not isinstance(_vrec, dict) or _vrec.get("verified") is not True:
+                    continue
+                try:
+                    if now - float(_vrec.get("vt", 0) or 0) <= VERIFY_TTL_SEC:
+                        _prot_ips.add(_vip)
+                except Exception:
+                    pass
+        except Exception:
+            pass
         merged = [n for n in by_ip.values()
-                  if now - n.get("last_seen", now) <= (POOL_TTL * 2 if _cc0 and (n.get("cc") or "").upper() == _cc0 else POOL_TTL)]
-        merged.sort(key=lambda n: (0 if _cc0 and (n.get("cc") or "").upper() == _cc0 else 1,
+                  if n.get("ip") in _prot_ips
+                  or now - n.get("last_seen", now) <= (POOL_TTL * 2 if _cc0 and (n.get("cc") or "").upper() == _cc0 else POOL_TTL)]
+        merged.sort(key=lambda n: (-1 if n.get("ip") in _prot_ips
+                                   else (0 if _cc0 and (n.get("cc") or "").upper() == _cc0 else 1),
                                    -n.get("last_seen", now)))
         merged = merged[:POOL_MAX]
         _merged_ips = {m.get("ip") for m in merged}

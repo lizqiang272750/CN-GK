@@ -12,9 +12,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
       - name: Compile all Python files
-        run: python3 -m py_compile gatecore.py gc_common.py gc_nodes.py gc_probe.py gc_archive.py gc_tunnel.py gc_panel.py fetch-mirror.py test_udp.py test_country_fix.py test_switch-v5.2.py test_v52_direct.py test_probe_e2.py test_verified_switch.py test_verify_v57.py
-      - name: Run all 6 test suites (637 assertions)
+        run: python3 -m py_compile gatecore.py gc_common.py gc_nodes.py gc_probe.py gc_archive.py gc_tunnel.py gc_panel.py gc_alert.py fetch-mirror.py extras/backup/verify_backup.py test_udp.py test_country_fix.py test_switch-v5.2.py test_v52_direct.py test_probe_e2.py test_verified_switch.py test_verify_v57.py test_v568_hardening.py test_render_js.py
+      - name: Run all test suites + rendered JS check
         run: |
           python3 test_country_fix.py
           python3 test_probe_e2.py
@@ -22,3 +25,5 @@ jobs:
           python3 test_v52_direct.py
           python3 test_verified_switch.py
           python3 test_verify_v57.py
+          python3 test_v568_hardening.py
+          python3 test_render_js.py

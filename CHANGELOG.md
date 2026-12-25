@@ -2,6 +2,21 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## v5.68 — 2026-12-26
+
+**全链路闭环加固（不碰 `local_dns` 分类，不改 `deploy.sh` 装机向导）**：
+- **P0 注册模式 ipqc 门禁与复检闭环**：
+  - `gatecore.py` `_ipqc_register_block()`：选定国下出口国不符拒绝开启；全局模式（`cc=""`）按出口国 `_ecc` 验 `ipqc`；开启前 `force_refresh=True` 实时真检；`status != "pass"`（含 `unknown`/超时/熔断）一律 `fail-closed` 拒绝开启。
+  - `gc_probe.py` `ipqc_check(exit_ip, cc, force_refresh=False)`：支持绕开 7 天成功缓存和 1 小时失败缓存，仍受全局熔断器 `IPQC_BREAKER` 保护；降级（`unknown`）节点优先排队补检，每轮最多 2 个 live `ipqc`。
+  - `gc_tunnel.py` `_register_health_tick()`：新增注册期低频 `ipqc` 复检分支——每 24h 强检或超时后按 2m→5m 退避强检（均带 `force_refresh=True`）；`fail` 直接走 `_fail()` `fail-closed`；`unknown`/超时保持钉住并设 `ipqc_warn` 提示，连超 3 次升级告警；`pass` 清零并恢复。
+  - 面板复用现有 `verify_status[ip]["ipqc"]` 与 `_ipqc_text()`，把 `ipqc 未核验` 突出为黄色警示徽标（`.badge.warn`），并新增 `POST /ipqc/recheck`（仅允许当前出口或冷备队首，60 秒冷却）。
+- **P1 A1 备份干跑校验**：新增 `extras/backup/verify_backup.py`，强制校验最新备份 `mtime <= 26h`、安全解包防路径穿越、可选 `.sha256` 伴随文件、`state.json`/`archive.json`/`blacklist.json` 完整性与合理性，`finally` 清理临时目录，失败可选发 Telegram 告警。
+- **P2 热升级与自动回滚**：新增 `upgrade.sh`（独立于 `deploy.sh`），强制 `root`、非注册模式、commit hash 与 `VERSION` 校验；`.bak.<ts>` 保留 5 份；`.tmp` + `py_compile` + 原子 `mv`；健康检查（`is-active` + loopback HTTP 200 + 含预期版本号 + 无 Traceback + `</script>` 闭合）；失败自动回滚并复验旧版本号。
+- **P3 短命 Telegram 告警**：新增 `gc_alert.py`（纯标准库 `urllib`，5 秒超时，无常驻线程，触发时短命发送，`BoundedSemaphore(2)` 并发上限，失败不重试，30 分钟冷却、边沿触发、恢复发 1 条、`alert_state.json` 持久化）。覆盖 5 类事件：`us_verified_zero`、`exit_disconnected`、`source_down_1h`、`register_failed`、`backup_verify_failed`。
+- **P4 `update_state` 显式哨兵**：`gc_common.py` 新增 `STATE_ABORT = object()` 根治 `return bool(...)` 误丢写（保留 `return False` 向后兼容）。
+- **A1 推模式节点源 + `POOL_MAX=1200` 淘汰保护**：`gc_nodes.py` 在 `A1_FEED_ENABLED=1` 时本地 `file://` 零阻塞读取 `a1_us.csv`（仅合并 US，缺失/损坏跳过）；`a1_feed_status()` 在 `mtime > 2h` 时于面板显示淡提醒；`merged[:POOL_MAX]` 截断前显式保护当前连接、注册钉住与未过期已验证节点。
+- **CI 守卫**：新增 `test_render_js.py`（mock 数据真渲染面板 HTML → 抽 `<script>` → `node --check`）与 `test_v568_hardening.py`，并入 `.github/workflows/ci.yml`。
+
 ## v5.67 — 2026-12-25
 
 **面板 4 处显示修复（不动连接/切换/验证逻辑）**。起因：巡查发现 4 处面板显示小问题（国家选择器数字不自动更新；源头中断/入口不通横幅在轮询触发时丢失红色警告框样式；选定国模式下“待验证 X”易被误读为选定国积压；测速格 `（HH:MM测）` 偶现拆行）。修法：①`/api/state` 的 `stats` 增加按总数降序、国码升序排列的 `cc_list`（含 `cc`/`flag`/`verified`/`total`），SSR 的 `.ccgrid` 加 `id=cc-grid data-sig=...`，轮询 JS 按 `data-sig` 变化整块重建按钮（同时处理页面打开后新增/消失/变动国家）；②`m-srcdown` 与 `m-inbound-down` 隐藏占位及轮询 JS 显示分支补齐 `alert sw sw-bad` class；③有选定国时 SSR 和轮询 JS 的“待验证 X”统一标为 `待验证 X（含他国）`，全球模式保持原样；④CSS 加 `#m-speed{word-break:keep-all}`，`/api/state` 的 `current.speed` 保持纯文本不含 HTML 标签。连接/切换/排序/择优/注册/补货/ipqc90 未动，E2 不加进程/线程。测试 637 PASS（10/21/119/10/79/398，新增 W252–W255；Windows 本地 634 通过，余 3 个 Linux 专项交 CI），下发 3 个 `<script>` `node --check` 通过。回退恢复 `.bak.v566`。

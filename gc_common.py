@@ -447,6 +447,7 @@ REGISTER_MODE_TTL_SEC = 7200  # 注册模式默认时长（秒）：2 小时，�
 # 不让第三方网站变成单点故障（失败短缓存 1 小时防重试风暴）。
 IPQC_MIN_SCORE = 90            # 纯净度门槛（满分 100）
 IPQC_CACHE_TTL_SEC = 7 * 86400 # 核验结果缓存（秒）：7 天，同一出口 IP 不重复查
+IPQC_CURRENT_DAILY_TTL_SEC = 86400  # 当前出口每日强制重检（秒）：24 小时
 IPQC_FAIL_CACHE_SEC = 3600     # 请求/解析失败的短缓存（秒）：1 小时后才重试
 IPQC_TIMEOUT_SEC = 8           # 单次请求超时（秒）
 IPQC_MAX_BYTES = 256 * 1024    # 响应读取封顶（字节）：超限判失败降级
@@ -1472,11 +1473,15 @@ def set_state(st):
         save_json(p("state.json"), _heal_state(st) if isinstance(st, dict) else st)
 
 
+STATE_ABORT = object()
+
+
 def update_state(mutator):
     """H11 state 事务：读-改-写在同一把 _STATE_LOCK 内完成。
     此前长操作（验出口/切换/抓取）先 get_state 拿快照、几十秒后
     set_state 写回旧快照，覆盖期间面板操作/current/manual_pick。
-    mutator(st) 原地改 st；返回 False 表示放弃本次写（条件不满足），
+    mutator(st) 原地改 st；返回 STATE_ABORT（推荐显式哨兵，避免
+    return bool(...) 误触发丢写）或 False 表示放弃本次写，
     其余返回值透传给调用方。mutator 内不要再调 add_event/set_switch
     （嵌套写会被外层覆盖）；要记事件在事务外调。
     经 _bind 取 get/set，测试桩（内存 state）同样走事务锁。"""
@@ -1494,12 +1499,43 @@ def update_state(mutator):
                 st["events"] = []
             st["events"].append({"t": time.strftime("%H:%M:%S"), "msg": _msg})
         result = mutator(st)
-        if result is False:
+        if result is STATE_ABORT or result is False:
             return False
         if isinstance(st.get("events"), list):
             st["events"] = st["events"][-50:]
         _set(st)
         return result
+
+
+# v5.68：A1 推送镜像开关与新鲜度（推模式：A1 写 .tmp→mv 原子推到 E2 本地文件，
+# E2 只读本地 file://，零网络阻塞）。
+A1_MIRROR_FILE = os.environ.get("GATECORE_A1_MIRROR_FILE", "/opt/gatecore/mirror/a1_us.csv")
+A1_STALE_SEC = 7200  # 超过 2 小时无新数据则在面板显示淡提醒
+
+
+def a1_feed_enabled():
+    """读取 A1 推送源开关（默认 0 关）。支持运行时环境变量覆盖。"""
+    return str(os.environ.get("A1_FEED_ENABLED", "0")).strip() in ("1", "true", "TRUE", "yes", "YES")
+
+
+def a1_feed_status(now=None):
+    """检查 E2 本地 A1 推送文件新鲜度，纯本地 stat 零网络阻塞。"""
+    now = time.time() if now is None else float(now)
+    enabled = a1_feed_enabled()
+    path = os.environ.get("GATECORE_A1_MIRROR_FILE", A1_MIRROR_FILE)
+    exists = bool(path and os.path.isfile(path))
+    if not exists:
+        return {"enabled": enabled, "exists": False, "path": path,
+                "mtime": None, "age_sec": None, "stale": enabled}
+    try:
+        mt = float(os.path.getmtime(path))
+        age = max(0.0, now - mt)
+        return {"enabled": enabled, "exists": True, "path": path,
+                "mtime": mt, "age_sec": int(age),
+                "stale": bool(enabled and age > A1_STALE_SEC)}
+    except Exception:
+        return {"enabled": enabled, "exists": False, "path": path,
+                "mtime": None, "age_sec": None, "stale": enabled}
 
 
 def update_state_fields(**fields):

@@ -23,7 +23,10 @@ import gc_probe
 import gc_tunnel
 import gc_panel
 import gc_archive
-from gc_common import update_state, emergency_live, emergency_live_from_disk, merged_verify_records, panel_action_begin, panel_action_end, panel_action_stale, panel_action_active, switch_wanted, heartbeat, heartbeat_stale, file_lock, atomic_multi_write, recover_pending_txn, BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, register_marker_write, register_marker_clear, register_marker_sync, register_fail_closed, exit_country_mismatch, IPQC_MIN_SCORE, blacklist_entries, blacklist_add, blacklist_remove, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, node_priority_key, upgrade_priority_key, single_conn_sec, ipqc_sort_score, speed_sort_mbps, conn_stats_text, fmt_duration, session_elapsed_sec, is_manual_pick, clear_manual_pick, emergency_status, cooldown_sec_for_why, verified_counts, next_probe_text, PROBE_OK_FRESH_SEC
+VERSION = "v5.68"
+
+from gc_common import update_state, emergency_live, emergency_live_from_disk, merged_verify_records, panel_action_begin, panel_action_end, panel_action_stale, panel_action_active, switch_wanted, heartbeat, heartbeat_stale, file_lock, atomic_multi_write, recover_pending_txn, BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, register_marker_write, register_marker_clear, register_marker_sync, register_fail_closed, exit_country_mismatch, IPQC_MIN_SCORE, blacklist_entries, blacklist_add, blacklist_remove, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, node_priority_key, upgrade_priority_key, single_conn_sec, ipqc_sort_score, speed_sort_mbps, conn_stats_text, fmt_duration, session_elapsed_sec, is_manual_pick, clear_manual_pick, emergency_status, cooldown_sec_for_why, verified_counts, next_probe_text, PROBE_OK_FRESH_SEC, STATE_ABORT, a1_feed_status, IPQC_CURRENT_DAILY_TTL_SEC
+import gc_alert
 from gc_nodes import _fetch_one, fetch_nodes, evict_node, get_dead, pool_add, parse_remote, node_key, hist_get, enrich, enriched_pool, DC_KEYWORDS, PREFER_RES, _isp_lookup, classify_nodes, sync_residential, get_history, hist_update, hist_latency, rank_score, rank
 from gc_probe import ipqc_breaker_status, probe_node, _dev_table, _dev_mark, fav_verify, verify_round, verify_loop, wake_verify, _prewarm_top, get_probe, probe_sweep, probe_loop, _ipqc_fetch, _ipqc_parse, ipqc_check
 from gc_tunnel import _connect_node_impl, recover_no_active, reconcile_startup, _find_node_anywhere, Router, ROUTER, TunnelSlot, DualTunnel, TUNNEL, _SO_MARK, _set_egress, dns_query_a, _dns_cache, _dns_lock, resolve, bound_socket, _is_ip, relay, _recv_exact, handle_udp_associate, handle_socks, handle_http, gateway_loop, exit_check, exit_check_second, slot_exit_check, slot_second_exit_check, close_all_gateway_conns, _socks_open, measure_exit, speed_loop, _preprobe, connect_node, disconnect, watch_check, health_loop, _health_tick, _upgrade_check, auto_chain, inbound_probe
@@ -193,6 +196,7 @@ button.sm{padding:7px 15px;font-size:13px;border-radius:8px}
 .badge{display:inline-block;border-radius:999px;padding:4px 11px;font-size:12.5px;font-weight:700;letter-spacing:1px;white-space:nowrap;background:rgba(0,255,163,.1);color:var(--green);border:1px solid rgba(0,255,163,.35)}
 .badge.ok{background:rgba(0,255,163,.1);color:var(--green);border:1px solid rgba(0,255,163,.35);box-shadow:0 0 10px rgba(0,255,163,.18)}
 .badge.bad{background:rgba(255,59,92,.1);color:var(--red);border:1px solid rgba(255,59,92,.35)}
+.badge.warn{background:rgba(255,176,32,.14);color:var(--amber);border:1px solid rgba(255,176,32,.55)}
 .badge.idle{background:rgba(139,161,199,.08);color:var(--mut2);border:1px solid var(--line2)}
 .badge.verified{background:rgba(0,229,255,.12);color:var(--cyan);border:1px solid rgba(0,229,255,.45);box-shadow:0 0 10px rgba(0,229,255,.22)}
 .badge.verifying{background:rgba(255,176,32,.12);color:var(--amber);border:1px solid rgba(255,176,32,.45);animation:vpulse 1.6s infinite}
@@ -303,7 +307,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
   var swLbl={"connecting":"切换中","success":"切换成功","failed":"切换失败","refused":"未切换","timeout":"切换超时"};
   function badge(v){
     if(!v)return "";
-    if(v.s==="ok"){var h="<span class='badge verified'>✓ 已验证可切换</span>";if(v.ipqc)h+=" <span class=mut>"+esc(v.ipqc)+"</span>";return h;}
+    if(v.s==="ok"){var h="<span class='badge verified'>✓ 已验证可切换</span>";if(v.ipqc){var _iqc=(v.ipqc.indexOf("未核验")>=0)?"badge warn":"mut";h+=" <span class='"+_iqc+"'>"+esc(v.ipqc)+"</span>";}return h;}
     if(v.s==="blacklisted")return "<span class='badge bad'>已拉黑</span>";
     if(v.s==="verifying")return "<span class='badge verifying'>验证中…</span>";
     if(v.s==="bad"){
@@ -319,7 +323,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
     var dot=r.verifying?"<span class=pdot style='background:#ffb020'></span>":"<span class=pdot style='background:#00ffa3'></span>";
     var live,bts,meta="";
     var swf="<form method=post action='"+BASE+"/switch'><input type=hidden name=ip value='"+esc(r.ip)+"'><button class=sm>切换</button></form>";
-    if(r.is_cur){live="<span class='badge main'>主节点</span>";if(r.blacklisted)live+=" <span class='badge bad'>已拉黑</span>";else if(r.ipqc)meta+="<span class=qtag>"+esc(r.ipqc)+"</span>";if(r.mbps!=null)meta+="<span class=qtag>验证速度 "+r.mbps+" Mbps</span>";if(r.stability!=null){var _sp=Math.round(r.stability*100);meta+="<span class=qtag>轮探稳定 "+_sp+"%"+(_sp===0?"（以验证为准）":"")+"</span>";}bts="<span class='badge idle'>当前连接</span>";}
+    if(r.is_cur){live="<span class='badge main'>主节点</span>";if(r.blacklisted)live+=" <span class='badge bad'>已拉黑</span>";else if(r.ipqc)meta+="<span class='"+((r.ipqc.indexOf("未核验")>=0)?"badge warn":"qtag")+"'>"+esc(r.ipqc)+"</span>";if(r.mbps!=null)meta+="<span class=qtag>验证速度 "+r.mbps+" Mbps</span>";if(r.stability!=null){var _sp=Math.round(r.stability*100);meta+="<span class=qtag>轮探稳定 "+_sp+"%"+(_sp===0?"（以验证为准）":"")+"</span>";}bts="<form method=post action='"+BASE+"/ipqc/recheck'><input type=hidden name=ip value='"+esc(r.ip)+"'><button class='sm gray'>重检ipqc</button></form><span class='badge idle'>当前连接</span>";}
     else if(r.verifying){live="<span class='badge verifying'>验证中…</span>";bts=swf;}
     else{
       live="<span class='badge verified'>✓ 已验证可切换</span>";
@@ -327,8 +331,8 @@ document.querySelectorAll("[data-count]").forEach(function(el){
       if(r.vms!=null)meta+="<span class=qtag>验证 "+r.vms+" ms</span>";
       if(r.mbps!=null)meta+="<span class=qtag>验证速度 "+r.mbps+" Mbps</span>";
       if(r.stability!=null){var _sp2=Math.round(r.stability*100);meta+="<span class=qtag>轮探稳定 "+_sp2+"%"+(_sp2===0?"（以验证为准）":"")+"</span>";}
-      if(r.ipqc)meta+="<span class=qtag>"+esc(r.ipqc)+"</span>";
-      bts=swf;
+      if(r.ipqc)meta+="<span class='"+((r.ipqc.indexOf("未核验")>=0)?"badge warn":"qtag")+"'>"+esc(r.ipqc)+"</span>";
+      bts=(r.role==="冷备 1"?"<form method=post action='"+BASE+"/ipqc/recheck'><input type=hidden name=ip value='"+esc(r.ip)+"'><button class='sm gray'>重检ipqc</button></form>":"")+swf;
     }
     if(r.conn_text)meta+="<span class='qtag dur'>"+esc(r.conn_text)+"</span>";
     return "<div class='qrow"+(r.is_cur?" cur":"")+"'><div class=qhead>"+dot+"<span class=qip>"+esc(r.ip)+"</span>"+live+"<span class=qbtns>"+bts+"</span></div><div class=qsub>"+sub+"</div>"+(meta?"<div class=qmeta>"+meta+"</div>":"")+"</div>";
@@ -524,6 +528,8 @@ def _register_api(st):
     return {"node_ip": reg.get("node_ip", ""), "exit_ip": reg.get("exit_ip", ""),
             "cc": reg.get("cc", ""), "status": reg.get("status", "ok"),
             "fail_reason": reg.get("fail_reason", ""),
+            "ipqc_warn": reg.get("ipqc_warn", ""),
+            "ipqc_timeout_n": int(reg.get("ipqc_timeout_n") or 0),
             "started_at": reg.get("started_at", 0),
             "expires_at": reg.get("expires_at", 0),
             "elapsed_sec": max(0, int(_now - float(reg.get("started_at") or _now))),
@@ -531,15 +537,18 @@ def _register_api(st):
 
 
 def _register_banner_text(r):
-    """v5.38：注册模式横幅一行文本（服务端渲染，与轮询 JS 同文案）。"""
+    """v5.38/v5.68：注册模式横幅一行文本（服务端渲染，与轮询 JS 同文案）。"""
     if r.get("status") == "failed":
         return ("⚠ 注册模式出口已失效，未自动切换（fail-closed）· 钉死 %s（%s）%s"
                 % (r.get("exit_ip", ""), r.get("cc", ""),
                    (" · " + r["fail_reason"]) if r.get("fail_reason") else ""))
-    return ("注册模式中 · 钉死 %s（%s）· 已持续 %d 分钟 · 剩余 %d 分钟"
-            % (r.get("exit_ip", ""), r.get("cc", ""),
-               int(r.get("elapsed_sec", 0)) // 60,
-               -(-int(r.get("remain_sec", 0)) // 60)))
+    _base = ("注册模式中 · 钉死 %s（%s）· 已持续 %d 分钟 · 剩余 %d 分钟"
+             % (r.get("exit_ip", ""), r.get("cc", ""),
+                int(r.get("elapsed_sec", 0)) // 60,
+                -(-int(r.get("remain_sec", 0)) // 60)))
+    if r.get("ipqc_warn"):
+        _base += " · " + r["ipqc_warn"]
+    return _base
 
 
 def _standby_live(sb):
@@ -799,10 +808,11 @@ def _ticker_text(st, tun_s, tick_cur, counts, cc_cfg, pool_n, cc_all):
     _label = ("%s已验证" % cc_cfg) if cc_cfg else "全池已验证"
     return ("● 隧道 %s &nbsp;·&nbsp; %s &nbsp;·&nbsp; %s %d 个（冷备 %d 个可切换）"
             " &nbsp;·&nbsp; 池子 %s 节点 · %s 国 &nbsp;·&nbsp; %s"
-            " &nbsp;·&nbsp; <b>CN-GK v5.67</b>") % (
+            " &nbsp;·&nbsp; <b>CN-GK %s</b>") % (
         esc(tun_s), tick_cur, _label, counts["selected"], counts["cold"],
         pool_n, cc_all, esc(next_probe_text(
-            st, emergency=bool(cc_cfg and emergency_status(st, cc_cfg, counts["selected"])))))
+            st, emergency=bool(cc_cfg and emergency_status(st, cc_cfg, counts["selected"])))),
+        VERSION)
 
 
 def _disc_text_for(st, cur):
@@ -874,23 +884,45 @@ def _queue_with_current(queue_nodes, nodes, cur, cc_cfg=""):
     return [_curn] + _rest
 
 
+_IPQC_RECHECK_TS = {}
+_IPQC_RECHECK_LOCK = threading.Lock()
+IPQC_RECHECK_COOLDOWN_SEC = 60
+
+
 def _ipqc_register_block(st, ex):
-    """v5.41：注册模式开启前 ipqc 必须通过。选定国出口不合格→拒绝并记事件；
-    未核验（ipqc 不可用降级）→允许但记事件注明；非选定国不拦。"""
+    """v5.41/v5.68：注册模式开启前 ipqc 必须实时真检通过（fail-closed）。
+    - 拉黑出口 → 拒绝；
+    - 选定国模式下出口国 ≠ 选定国 → 拒绝（绝不跳过 ipqc）；
+    - 全局模式（_cc == ""）→ 按出口自身国家 _ecc 调 ipqc_check(ip, _ecc, force_refresh=True)；
+    - 开启前强制 force_refresh=True 绕开 7 天成功缓存和 1 小时失败缓存；
+    - 返回 status != "pass"（含 fail / unknown / 超时 / 熔断）一律拒绝并记事件。"""
     if is_blacklisted((st.get("current") or {}).get("ip"), ex.get("ip")):
         add_event("注册模式开启失败：当前出口 %s 已拉黑，先切到冷备队列合格节点再开" % ex.get("ip"))
         return True
     _cc = (st.get("cc") or "").upper()
     _ecc = (ex.get("cc") or "").upper()
-    if not _cc or _ecc != _cc:
-        return False
-    _iq = ipqc_check(ex.get("ip"), _cc)
-    if _iq.get("status") == "fail":
-        add_event("注册模式开启失败：当前出口 %s ipqc 不合格（%s），先切到冷备队列 ipqc 通过的节点再开"
-                  % (ex.get("ip"), _iq.get("why_text") or "不合格"))
+    if _cc and _ecc != _cc:
+        add_event("注册模式开启失败：当前出口国家（%s）与选定国（%s）不一致" % (_ecc or "未知", _cc))
         return True
-    if _iq.get("status") == "unknown":
-        add_event("注册模式：当前出口 ipqc 未核验（ipqc 不可用降级），照常开启，请自行确认出口质量")
+    _target_cc = _cc or _ecc
+    if not _target_cc:
+        add_event("注册模式开启失败：出口国家未知，无法完成 ipqc 核验")
+        return True
+    try:
+        _iq = ipqc_check(ex.get("ip"), _target_cc, force_refresh=True)
+    except TypeError:
+        _iq = ipqc_check(ex.get("ip"), _target_cc)
+    except Exception:
+        _iq = {"status": "unknown", "why_text": "核验异常"}
+    if (_iq or {}).get("status") != "pass":
+        if (_iq or {}).get("status") == "fail":
+            add_event("注册模式开启失败：当前出口 %s ipqc 不合格（%s），先切到冷备队列 ipqc 通过的节点再开"
+                      % (ex.get("ip"), _iq.get("why_text") or "不合格"))
+        else:
+            _rsn = "ipqc 全局熔断中" if (_iq or {}).get("breaker") else "ipqc 暂不可用/超时"
+            add_event("注册模式开启失败：当前出口 %s %s，为防脏 IP 混入已拒绝开启（fail-closed）"
+                      % (ex.get("ip"), _rsn))
+        return True
     return False
 
 
@@ -1180,6 +1212,7 @@ def _api_state():
         # v5.56：ipqc 熔断 open 永远现算（state 里的 open 会过期说谎），
         # 面板有专门横幅，熔断期开注册钉未核验出口能看见。
         "ipqc_breaker": ipqc_breaker_status(),
+        "a1_feed": a1_feed_status(),
         "system": _system_status(st),
         "blacklist_meta": {"count": len(_bl_entries), "max": 200,
                            "full": len(_bl_entries) >= 200},
@@ -1465,7 +1498,7 @@ class Panel(BaseHTTPRequestHandler):
             mode_chip = "注册模式 · " + mode_chip
         # v5.36：系统状态如实显示——健康失败/入口不通/连接失效时不写死“在线”。
         _sys_txt = _system_status(st)["text"]
-        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · v5.67</div></div><div class=sys-right><span class=sys-chip>● 系统 <b id=sys-chip-txt>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (_sys_txt, esc(mode_chip))
+        top = """<div class=sysbar><div class=logo-wrap><div class=logo-ring></div><div class=logo>C</div></div><div><h1>CN-GK</h1><div class=ver>家宽出口核心 · VPN GATE · %s</div></div><div class=sys-right><span class=sys-chip>● 系统 <b id=sys-chip-txt>%s</b></span><span class='sys-chip c'>模式 <b id=mode-chip>%s</b></span><span class=sys-chip id=clock>--:--:--</span></div></div>""" % (VERSION, _sys_txt, esc(mode_chip))
         uname = self.cfg["panel_user"]
         usermenu = """<div class=usermenu><button type=button class=avatar id=avatarBtn title='账号菜单'>%s</button>
         <div class=menu id=userMenu>
@@ -1542,14 +1575,14 @@ class Panel(BaseHTTPRequestHandler):
             _cur_meta = "<span class=sep>·</span>".join(_meta_parts)
             status = """<div class='hud ring'><div class=inner><span class=c3></span><span class=c4></span>
             <div class=cur-head><h2>当前出口节点</h2><div class=cur-state><div class=dot id=m-dot></div><div class=live-txt id=m-live>已连接 · 隧道已连接</div></div><div class=cur-dur><span>已连接时长</span><b id=m-conn>%s</b></div></div>
-            <div class=cur-iprow><div class=exitip id=m-exitip>%s</div><div class=cur-actions><form method=post action='%s/speed'><button>测速</button></form><form method=post action='%s/blacklist/add'><button class=red>拉黑当前出口</button></form><form method=post action='%s/disconnect'><button class=red>断开</button></form></div></div>
+            <div class=cur-iprow><div class=exitip id=m-exitip>%s</div><div class=cur-actions><form method=post action='%s/speed'><button>测速</button></form><form method=post action='%s/ipqc/recheck'><button class=gray>手动重检</button></form><form method=post action='%s/blacklist/add'><button class=red>拉黑当前出口</button></form><form method=post action='%s/disconnect'><button class=red>断开</button></form></div></div>
             <div class=cur-meta>%s</div>
             <div class=metrics4><div class=metric><span>连接自</span><b class=since id=m-since>%s</b></div><div class=metric><span>当前节点最近验证</span><b id=m-verified>%s</b></div><div class=metric><span>当前实测速度</span><b class=c id=m-speed>%s</b></div><div class=metric><span>网页延时</span><b class=c id=m-web>%s</b></div></div>
             <div class=tunband><span class=lbl>当前隧道</span><b id=m-tun>%s</b><span class=sep>·</span><span class=lbl>备用</span><span id=m-standby>%s</span></div>
             <div class=cur-status-slot></div>
             </div></div>""" % (
                 esc(fmt_duration(session_elapsed_sec(cur)) if session_elapsed_sec(cur) is not None else "—"),
-                esc(ex.get("ip", "—")), base, base, base, _cur_meta,
+                esc(ex.get("ip", "—")), base, base, base, base, _cur_meta,
                 esc(cur.get("since", "")),
                 esc(time.strftime("%H:%M:%S", time.localtime(float(_vrec(cur.get("ip", "")).get("vt") or 0)))
                     if float(_vrec(cur.get("ip", "")).get("vt") or 0) else "—"),
@@ -1827,6 +1860,13 @@ class Panel(BaseHTTPRequestHandler):
                          "注册前请等恢复</div>" % int(_iqb.get("fails") or 0))
         else:
             ipqc_html = "<div id=m-ipqc-breaker style='display:none'></div>"
+        _a1s = a1_feed_status()
+        if _a1s.get("stale"):
+            _a1_age = ("%.1f 小时" % (_a1s["age_sec"] / 3600.0)) if _a1s.get("age_sec") is not None else "文件缺失"
+            ipqc_html += ("<div class='alert sw sw-ing' id=m-a1-stale>"
+                          "A1 推送节点源已超过 2 小时未更新（%s），当前仅靠其他源维持</div>" % esc(_a1_age))
+        else:
+            ipqc_html += "<div id=m-a1-stale style='display:none'></div>"
         hist = get_history()
         likeset = set(st.get("likes", []))
 
@@ -2003,7 +2043,7 @@ class Panel(BaseHTTPRequestHandler):
             esc(_sel_cc + "|" + ",".join("%s:%d/%d" % (_c, _e["verified"], _e["total"]) for _c, _e in _cc_list)),
             "".join(_chips), base, esc(_sel_cc), base, esc(_sel_cc))
         grid = "<div class=grid>" + status + queue_card + "</div>"
-        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> v5.67</div>"
+        foot = "<div class=foot>CN-GK <span>//</span> 家宽出口核心 <span>//</span> %s</div>" % VERSION
         self._send(self._page("<canvas id=particles></canvas><div class=wrap>" + top + "<div id=sw-wrap>" + sw_html + "</div>" + regmode_html + emergency_html + ipqc_html + srcdown_html + inbounddown_html + stats + ticker + country_card + grid + err_html + ctrl + blacklist_card + table + log + foot + "</div>" + "<script>window.GC_BASE='%s';window.GC_INIT={connected:%s,ip:'%s',reg:%s};</script>" % (base, "true" if cur else "false", esc((cur or {}).get("ip", "")), "true" if _reg_api else "false") + SCRIPTS, head_extra))
 
     def do_POST(self):
@@ -2125,7 +2165,7 @@ class Panel(BaseHTTPRequestHandler):
             def _mut_reg_ext(_st):
                 _reg = register_mode(_st)
                 if not _reg:
-                    return False
+                    return STATE_ABORT
                 _reg = dict(_reg)
                 _reg["expires_at"] = max(time.time(), float(_reg.get("expires_at") or 0)) \
                     + REGISTER_MODE_TTL_SEC
@@ -2176,6 +2216,68 @@ class Panel(BaseHTTPRequestHandler):
                 add_event("已解除拉黑：出口 %s（节点 %s）" % (val("exit_ip"), val("node_ip")))
             _redir()
         elif action == "/disconnect": bg_panel(lambda _gen: disconnect(panel_gen=_gen))
+        elif action == "/ipqc/recheck":
+            # v5.68：手动重检 ipqc（仅允许当前出口或冷备队首，60 秒冷却防连点打爆 ipqc）
+            _req_ip = val("ip").strip()
+            _st_rc = get_state()
+            _cur_rc = _st_rc.get("current") or {}
+            _allowed_ips = set()
+            if _cur_rc.get("ip"):
+                _allowed_ips.add(_cur_rc["ip"])
+            try:
+                _nodes_rc = enriched_pool()
+                _cc_rc = (_st_rc.get("cc") or "").upper()
+                _vs_rc = _st_rc.get("verify_status") or {}
+                _cand_rc = [n for n in _nodes_rc
+                            if (not _cc_rc or (n.get("cc") or "").upper() == _cc_rc)
+                            and isinstance(_vs_rc.get(n["ip"]), dict)
+                            and _vs_rc[n["ip"]].get("verified") is True
+                            and n["ip"] != _cur_rc.get("ip")]
+                if _cand_rc:
+                    _allowed_ips.add(_cand_rc[0]["ip"])
+            except Exception:
+                pass
+            _target_ip = _req_ip or _cur_rc.get("ip") or ""
+            if not _target_ip or _target_ip not in _allowed_ips:
+                add_event("手动重检已拒绝：仅允许重检当前出口或冷备队首")
+            else:
+                _now_rc = time.time()
+                with _IPQC_RECHECK_LOCK:
+                    _last_rc = float(_IPQC_RECHECK_TS.get(_target_ip, 0) or 0)
+                    _wait_rc = int(IPQC_RECHECK_COOLDOWN_SEC - (_now_rc - _last_rc))
+                    if _wait_rc > 0:
+                        add_event("手动重检冷却中：请 %d 秒后再试（%s）" % (_wait_rc, _target_ip))
+                        _do_rc = False
+                    else:
+                        _IPQC_RECHECK_TS[_target_ip] = _now_rc
+                        _do_rc = True
+                if _do_rc:
+                    def _run_rc(_tip=_target_ip):
+                        _s2 = get_state()
+                        _c2 = _s2.get("current") or {}
+                        _v2 = (_s2.get("verify_status") or {}).get(_tip) or {}
+                        if _tip == _c2.get("ip"):
+                            _ex_ip = ((_c2.get("exit") or {}).get("ip")) or _tip
+                            _tcc = (_s2.get("cc") or "").upper() or ((_c2.get("exit") or {}).get("cc") or "").upper()
+                        else:
+                            _ex_ip = _v2.get("vexit") or _tip
+                            _tcc = (_s2.get("cc") or "").upper() or (_v2.get("cc") or "").upper()
+                        try:
+                            _iq = ipqc_check(_ex_ip, _tcc, force_refresh=True)
+                        except TypeError:
+                            _iq = ipqc_check(_ex_ip, _tcc)
+                        except Exception:
+                            _iq = {"status": "unknown"}
+                        def _mut_rc(_st2):
+                            _vs2 = _st2.get("verify_status") or {}
+                            if isinstance(_vs2.get(_tip), dict):
+                                _vs2[_tip]["ipqc"] = dict(_iq)
+                                _st2["verify_status"] = _vs2
+                            return True
+                        update_state(_mut_rc)
+                        add_event("手动重检 ipqc 完成（%s → %s）" % (_ex_ip, (_iq or {}).get("status", "unknown")))
+                    bg(_run_rc)
+            _redir()
         elif action == "/refresh": bg(lambda: fetch_nodes(force=True));
         elif action == "/speed":
             # 手动测速：后台经隧道实测一次速度/网页延时，写进 state.current.exit（同 speed_loop）
@@ -2188,7 +2290,7 @@ class Panel(BaseHTTPRequestHandler):
                     def _mut_sp(_st):
                         cur = _st.get("current")
                         if not cur or cur.get("ip") != _cur_ip_sp:
-                            return False
+                            return STATE_ABORT
                         ex = cur.get("exit") or {}
                         ex["web_ms"] = r["web_ms"]
                         if "speed_mbps" in r:

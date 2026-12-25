@@ -437,18 +437,19 @@ def _ipqc_breaker_note(ok):
             pass
 
 
-def ipqc_check(exit_ip, cc):
-    """v5.39：核验一个出口 IP（选定国 cc）。返回 info dict：
+def ipqc_check(exit_ip, cc, force_refresh=False):
+    """v5.39/v5.68：核验一个出口 IP（选定国 cc）。返回 info dict：
     {status: pass/fail/unknown, score, why, why_text, net_type, reg_cc,
      loc_cc, exit_ip, ts, cached}。
     缓存命中（7 天内）不重复请求；换选定国时用缓存的原始字段重新判定，
-    同样不发请求。请求/解析失败：status=unknown（降级未核验、照常给徽标），
-    短缓存 1 小时防重试风暴——ipqc 挂了不能拖垮验证。"""
+    同样不发请求。force_refresh=True 时绕开 7 天成功缓存和 1 小时失败缓存
+    （用于开启注册模式前真检、注册期超时退避重试、手动重检），但仍受全局
+    熔断器 IPQC_BREAKER 保护（熔断期内直接返回 unknown + breaker=True）。"""
     cc = (cc or "").upper()
     now = time.time()
     cache = _ipqc_cache_load(now)
     ent = cache.get(exit_ip)
-    if isinstance(ent, dict) and ent.get("status") in ("pass", "fail"):
+    if not force_refresh and isinstance(ent, dict) and ent.get("status") in ("pass", "fail"):
         # 原始字段齐全：按当前选定国重新判定（缓存的是事实，判定随 cc 变）。
         if ent.get("net_type") and ent.get("reg_cc") and ent.get("loc_cc")                 and isinstance(ent.get("score"), int):
             status, why = _ipqc_evaluate(ent, cc)
@@ -457,7 +458,7 @@ def ipqc_check(exit_ip, cc):
                     "net_type": ent.get("net_type"), "reg_cc": ent.get("reg_cc"),
                     "loc_cc": ent.get("loc_cc"), "exit_ip": exit_ip,
                     "ts": ent.get("ts"), "cached": True}
-    if isinstance(ent, dict) and ent.get("status") == "unknown":
+    if not force_refresh and isinstance(ent, dict) and ent.get("status") == "unknown":
         return {"status": "unknown", "score": None, "why": None, "why_text": None,
                 "net_type": None, "reg_cc": None, "loc_cc": None,
                 "exit_ip": exit_ip, "ts": ent.get("ts"), "cached": True}
@@ -1024,7 +1025,7 @@ def _prewarm_top(cfg):
                     if isinstance(_sb_f, dict) and _sb_f.get("status") == "已预热":
                         _st_f["standby"] = None
                         return True
-                    return False
+                    return gc_common.STATE_ABORT
                 gc_common.update_state(_mut_pwf)
             except Exception:
                 pass
@@ -1613,8 +1614,12 @@ def verify_round(cfg=None, limit=None):
             except Exception:
                 pass
             return (2, 0.0)
+        def _is_degraded(ip):
+            _iq_r = (_last_entry(ip) or {}).get("ipqc")
+            return isinstance(_iq_r, dict) and _iq_r.get("status") == "unknown"
         cands.sort(key=lambda n: (0 if _in_cc(n) else 1,
                                   0 if n["ip"] in likes else 1,
+                                  0 if _is_degraded(n["ip"]) else 1,
                                   -_recheck(n["ip"]),
                                   _hist_tier(n),
                                   -_no_why(n["ip"]),
@@ -1766,7 +1771,7 @@ def verify_round(cfg=None, limit=None):
                 if isinstance(_sb, dict) and _sb.get("status") == "正在验证" and _sb.get("ip") == _mine_ip:
                     _st["standby"] = None
                     return True
-                return False
+                return gc_common.STATE_ABORT
             gc_common.update_state(_mut_cv)
         except Exception:
             pass
@@ -1777,6 +1782,7 @@ def verify_round(cfg=None, limit=None):
         except Exception:
             pass
     _ti = [0]  # 主验证候选指针（档案保留名额没用满时第二段续跑）
+    _degraded_ipqc_used = [0]  # v5.68：降级节点每轮最多 2 个实时打 ipqc，防恢复瞬间并发打爆
     def _run_main(cap):
         nonlocal done, attempted, failed, _cb_attempted, _cb_failed, failed_ips
         while _ti[0] < len(targets) and done < cap:
@@ -1803,10 +1809,16 @@ def verify_round(cfg=None, limit=None):
             finally:
                 TUNNEL.lock.release()
             attempted += 1
-            # v5.39：ipqc 第二关——选定国候选隧道验证通过后、给徽标前核验出口
-            # 身份（家宽+原生+纯净度≥90+国家一致）。不通过摘徽标记原因（不淘汰、
-            # 不计熔断失败）；ipqc 未核验降级照常给徽标、面板注明。
-            verified, _iq_why, _iq = _ipqc_gate(verified, exit_ip, n.get("cc"), cc_cfg)
+            # v5.39/v5.68：ipqc 第二关——降级节点优先排队补检，每轮最多 2 个打 live ipqc
+            _prev_iq = (_last_entry(target_ip) or {}).get("ipqc")
+            _was_degraded = isinstance(_prev_iq, dict) and _prev_iq.get("status") == "unknown"
+            if _was_degraded and _degraded_ipqc_used[0] >= 2 and verified:
+                _iq_why = None
+                _iq = _prev_iq
+            else:
+                if _was_degraded and verified:
+                    _degraded_ipqc_used[0] += 1
+                verified, _iq_why, _iq = _ipqc_gate(verified, exit_ip, n.get("cc"), cc_cfg)
             if _iq_why:
                 why = _iq_why
             if verified and is_blacklisted(target_ip, exit_ip):
