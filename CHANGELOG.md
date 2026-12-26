@@ -2,6 +2,12 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## v5.69 — 2026-12-26
+
+**节点表格横向滚动与鼠标拖动体验修复（不动 `local_dns` / `deploy.sh` / 节点连接逻辑）**：
+- `.tblwrap` 增加顺滑横向滚动、窄滚动条样式、`overscroll-behavior-x: contain` 与抓取指针（`cursor: grab` / `.dragging`）。
+- 面板脚本新增 `.tblwrap` 鼠标按住左右拖动滚动支持（自动忽略按钮、链接、输入框、下拉框与表单点击，避免误触）。
+
 ## v5.68 — 2026-12-26
 
 **全链路闭环加固（不碰 `local_dns` 分类，不改 `deploy.sh` 装机向导）**：
