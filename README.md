@@ -156,6 +156,10 @@ python3 gatecore.py watch      # 守候状态
 python3 test_udp.py            # 自检：UDP 出口与 TCP 出口是否一致
 ```
 
+## Telegram 告警（v5.68+）
+
+支持在 E2（`/etc/gatecore/alert.env`）和 A1（`/etc/gk-backup/alert.env`）配置轻量短命 Telegram 告警，未配置时静默跳过。完整配置步骤、权限要求与测试命令见 [docs/TELEGRAM-ALERTS.md](docs/TELEGRAM-ALERTS.md)。
+
 ## 安全说明
 
 - 默认只绑回环；如需对外暴露面板，请自行置于反向代理与 TLS 之后。
