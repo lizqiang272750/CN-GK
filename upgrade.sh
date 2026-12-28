@@ -17,7 +17,20 @@
 set -euo pipefail
 
 APP_DIR="${APP_DIR:-/opt/gatecore}"
-DATA_DIR="${DATA_DIR:-/opt/gatecore/data}"
+if [ -z "${DATA_DIR:-}" ]; then
+  if [ -n "${GATECORE_DATA:-}" ]; then
+    DATA_DIR="$GATECORE_DATA"
+  elif [ -d "$APP_DIR/data" ] && { [ -f "$APP_DIR/data/state.json" ] || [ -f "$APP_DIR/data/config.json" ] || [ -f "$APP_DIR/data/register_mode.json" ]; }; then
+    DATA_DIR="$APP_DIR/data"
+  else
+    DATA_DIR="$APP_DIR"
+  fi
+fi
+if [ -f "$DATA_DIR/config.json" ]; then
+  CFG_FILE="$DATA_DIR/config.json"
+else
+  CFG_FILE="$APP_DIR/config.json"
+fi
 SERVICE_NAME="${SERVICE_NAME:-gatecore}"
 PANEL_URL="${PANEL_URL:-}"
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -45,6 +58,9 @@ fi
 
 # 1. 注册模式门禁：存在且未过期直接中止
 REG_FILE="$DATA_DIR/register_mode.json"
+if [ ! -f "$REG_FILE" ] && [ -f "$APP_DIR/register_mode.json" ]; then
+  REG_FILE="$APP_DIR/register_mode.json"
+fi
 if [ -f "$REG_FILE" ]; then
   REG_ACTIVE="$(python3 - "$REG_FILE" <<'PY'
 import json, sys, time
@@ -102,15 +118,15 @@ PY
 
 # 探测本机面板 URL（绕开外网 TLS / 路径前缀）
 if [ -z "$PANEL_URL" ]; then
-  PANEL_URL="$(python3 - "$APP_DIR/config.json" <<'PY'
+  PANEL_URL="$(python3 - "$CFG_FILE" <<'PY'
 import json, sys
 try:
     cfg = json.load(open(sys.argv[1], "r", encoding="utf-8"))
-    port = cfg.get("panel_port") or 8080
+    port = cfg.get("panel_port") or 18787
     base = (cfg.get("panel_path") or "").strip("/")
     print(f"http://127.0.0.1:{port}/{base}/" if base else f"http://127.0.0.1:{port}/")
 except Exception:
-    print("http://127.0.0.1:8080/")
+    print("http://127.0.0.1:18787/")
 PY
 )"
 fi
@@ -132,8 +148,16 @@ ls -1dt "$APP_DIR"/.bak.* 2>/dev/null | tail -n +6 | xargs -r rm -rf
 
 check_health() {
   local want_ver="$1"
-  systemctl is-active --quiet "$SERVICE_NAME" || { echo "health: service not active" >&2; return 1; }
-  python3 - "$PANEL_URL" "$want_ver" "$APP_DIR/config.json" <<'PY'
+  local max_tries="${HEALTH_TIMEOUT_SEC:-20}"
+  local last_err=""
+  local i
+  for i in $(seq 1 "$max_tries"); do
+    sleep 1
+    if ! systemctl is-active --quiet "$SERVICE_NAME"; then
+      last_err="health: service not active (${i}/${max_tries}s)"
+      continue
+    fi
+    if last_err="$(python3 - "$PANEL_URL" "$want_ver" "$CFG_FILE" <<'PY' 2>&1
 import base64, json, sys, urllib.request
 url, want_ver, cfg_path = sys.argv[1], sys.argv[2], sys.argv[3]
 req = urllib.request.Request(url)
@@ -145,9 +169,14 @@ try:
         req.add_header("Authorization", "Basic " + tok)
 except Exception:
     pass
-with urllib.request.urlopen(req, timeout=8) as resp:
-    code = resp.getcode()
-    body = resp.read(512 * 1024).decode("utf-8", "replace")
+try:
+    with urllib.request.urlopen(req, timeout=2) as resp:
+        code = resp.getcode()
+        body = resp.read(512 * 1024).decode("utf-8", "replace")
+except Exception as e:
+    msg = str(e).replace(url, "<panel_url>")
+    print(f"health: request failed ({msg})", file=sys.stderr)
+    sys.exit(1)
 if code != 200:
     print(f"health: HTTP {code}", file=sys.stderr); sys.exit(1)
 if "Traceback (most recent call last)" in body:
@@ -158,6 +187,13 @@ if want_ver and want_ver not in body:
     print(f"health: version {want_ver} not found in panel body", file=sys.stderr); sys.exit(1)
 print(f"health: OK (HTTP 200, ver={want_ver})")
 PY
+)"; then
+      echo "$last_err (${i}s)"
+      return 0
+    fi
+  done
+  echo "${last_err:-health: timed out} (after ${max_tries}s)" >&2
+  return 1
 }
 
 rollback() {
@@ -171,7 +207,6 @@ rollback() {
     fi
   done
   systemctl restart "$SERVICE_NAME"
-  sleep 2
   if check_health "$OLD_VER"; then
     echo "!! 回滚成功，已确认恢复旧版本 ${OLD_VER:-unknown}" >&2
   else
@@ -200,7 +235,6 @@ if ! systemctl restart "$SERVICE_NAME"; then
   rollback
   exit 8
 fi
-sleep 2
 if ! check_health "$EXPECT_VER"; then
   rollback
   exit 9
