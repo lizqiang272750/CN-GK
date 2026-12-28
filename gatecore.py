@@ -23,7 +23,7 @@ import gc_probe
 import gc_tunnel
 import gc_panel
 import gc_archive
-VERSION = "v5.69"
+VERSION = "v5.70"
 
 from gc_common import update_state, emergency_live, emergency_live_from_disk, merged_verify_records, panel_action_begin, panel_action_end, panel_action_stale, panel_action_active, switch_wanted, heartbeat, heartbeat_stale, file_lock, atomic_multi_write, recover_pending_txn, BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, register_marker_write, register_marker_clear, register_marker_sync, register_fail_closed, exit_country_mismatch, IPQC_MIN_SCORE, blacklist_entries, blacklist_add, blacklist_remove, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, node_priority_key, upgrade_priority_key, single_conn_sec, ipqc_sort_score, speed_sort_mbps, conn_stats_text, fmt_duration, session_elapsed_sec, is_manual_pick, clear_manual_pick, emergency_status, cooldown_sec_for_why, verified_counts, next_probe_text, PROBE_OK_FRESH_SEC, STATE_ABORT, a1_feed_status, IPQC_CURRENT_DAILY_TTL_SEC
 import gc_alert
@@ -392,7 +392,7 @@ document.querySelectorAll("[data-count]").forEach(function(el){
         if(cg.getAttribute("data-sig")!==_sig){
           cg.innerHTML=s.cc_list.map(function(x){
             var _sel=(d.cc&&x.cc===d.cc)?" sel":"";
-            return "<form method=post action='"+BASE+"/country'><input type=hidden name=cc value='"+esc(x.cc)+"'><button class='ccchip"+_sel+"' title='"+esc(x.cc)+"：共 "+x.total+" 个，可切换 "+x.verified+" 个'>"+esc(x.flag||"")+" "+esc(x.cc)+" <b>"+x.verified+" / "+x.total+"</b></button></form>";
+            return "<form method=post action='"+BASE+"/country'><input type=hidden name=cc value='"+esc(x.cc)+"'><button class='ccchip"+_sel+"' title='"+esc(x.cc)+"：共 "+x.total+" 个，可切换 "+x.verified+" 个'>"+esc(x.cc)+" <b>"+x.verified+" / "+x.total+"</b></button></form>";
           }).join("");
           cg.setAttribute("data-sig",_sig);
         }
@@ -2054,9 +2054,9 @@ class Panel(BaseHTTPRequestHandler):
         _chips = []
         for _c, _e in _cc_list:
             _sel = " sel" if _c == _cc_cfg else ""
-            _chips.append("<form method=post action='%s/country'><input type=hidden name=cc value='%s'><button class='ccchip%s' title='%s：共 %d 个，可切换 %d 个'>%s %s <b>%d / %d</b></button></form>" % (
+            _chips.append("<form method=post action='%s/country'><input type=hidden name=cc value='%s'><button class='ccchip%s' title='%s：共 %d 个，可切换 %d 个'>%s <b>%d / %d</b></button></form>" % (
                 base, esc(_c), _sel, esc(_c), _e["total"], _e["verified"],
-                flag(_c), esc(_c), _e["verified"], _e["total"]))
+                esc(_c), _e["verified"], _e["total"]))
         _sel_cc = _cc_cfg or ""
         country_card = """<details class='card fold'><summary><span class=fold-title>国家选择器</span><span class=tag>只验选定国家 · 当前 %s · 点开切换</span></summary>
         <div class=fold-body><div class=mut>点选国家即切换主国家：验证、冷备队列、自动切换都只认它。选定国没有可用节点时，自动回落验证有可用节点的国家（可用节点多、质量好的优先），队列也一样回落。</div>

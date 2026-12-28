@@ -1411,7 +1411,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.69" in _data53.get("ticker", "")
+                     and "v5.70" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -3226,7 +3226,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.69" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.70" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3259,7 +3259,7 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "已验证 1 个 · 当前未验证（ipqc 不合格，不计入已验证）+ 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.69" in _html123,
+                     and _block123 is True and "v5.70" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3305,7 +3305,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.69" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.70" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3398,7 +3398,7 @@ results.append(check("W129 queue: current pinned, then speed order before durati
                      and "上次连接 2小时0分" in (_rows129[2].get("conn_text") or "")
                      and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
                      and "已连接时长" in _html129 and "未实际连接过" in _html129
-                     and "v5.69" in _html129,
+                     and "v5.70" in _html129,
                      str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
 
 # ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
@@ -3515,7 +3515,7 @@ results.append(check("W133 layout: country+note folded, queue 3-line tags, stati
                      and "已连接 · 隧道已连接" in _html133
                      and "TUNNEL ACTIVE" not in _html133 and ">LIVE<" not in _html133
                      and "id=st-cause" in _html133 and "class=cause" in _html133
-                     and "v5.69" in _html133 and "v5.69" in _data133.get("ticker", ""),
+                     and "v5.70" in _html133 and "v5.70" in _data133.get("ticker", ""),
                      _html133[:800]))
 
 
@@ -3564,7 +3564,7 @@ results.append(check("W134 current card: head state+duration, meta line, 4 metri
                      and "class=cur-actions" in _card134 and "拉黑当前出口" in _card134
                      and "radar" not in _html134 and "m-livechip" not in _html134
                      and "当前隧道</span>" in _card134 and "备用隧道" not in _card134
-                     and "v5.69" in _html134,
+                     and "v5.70" in _html134,
                      _card134[:1200]))
 
 
@@ -3775,7 +3775,7 @@ results.append(check("W139 layout v5.52: stretch align, uniform gap, queue scrol
                      and ".qtag{display:inline-block" in _html138 and "font-size:13.5px" in _html138
                      and "qr.scrollTop=_qst" in _html138
                      and "margin-top:auto" not in _html138
-                     and "v5.69" in _html138
+                     and "v5.70" in _html138
                      and "健康时也会择优切换" in _html138,
                      _html138[:600]))
 
@@ -4036,7 +4036,7 @@ results.append(check("W148 actions beside current IP, no bottom actions row, gen
                      and "/disconnect" in _html138
                      and "padding:26px" in _html138
                      and "clamp(34px,5.6vw,48px)" in _html138
-                     and "v5.69" in _html138,
+                     and "v5.70" in _html138,
                      _html138[:600]))
 
 
@@ -4186,7 +4186,7 @@ if _html151:
     results.append(check("W151e panel emergency banner html itself (bad class)",
                          "id=m-emergency" in _html151 and "alert sw sw-bad' id=m-emergency" in _html151
                          and ("补货验证中" in _html151 or "等待重连，补货暂停" in _html151)
-                         and "冷却最早到期" in _html151 and "v5.69" in _html151))
+                         and "冷却最早到期" in _html151 and "v5.70" in _html151))
 # 择优保位：已验证 ≤2 时不择优（_upgrade_env 默认当前+队首共 2 个已验证）
 e = _upgrade_env()
 del e.state["verify_status"]["203.0.113.21"]  # 只剩当前+队首 2 个已验证
@@ -5563,7 +5563,7 @@ results.append(check("W209 system chip id + api system + ipqc banner element",
                      "id=sys-chip-txt" in _html209 and "异常" in _html209
                      and (_api209.get("system") or {}).get("text") == "异常"
                      and "id=m-ipqc-breaker" in _html209
-                     and "v5.69" in _html209,
+                     and "v5.70" in _html209,
                      str(_api209.get("system"))))
 # W210 补货横幅无活动隧道等待重连（API text 本身）
 _st210 = dict(_st151)
@@ -6315,6 +6315,63 @@ results.append(check("W255 country selector list synced via API and rebuilt on a
                      and "id=cc-grid data-sig=" in _html255
                      and "cg.innerHTML=s.cc_list.map" in _src_gc_all252,
                      str(_ccl255)))
+
+# ---------------- W256-W258: v5.70 档案连败 6 天离线保护 + 国家选择器去重复国旗 ----------------
+import gc_common as _gcc256
+_now256 = time.time()
+_sel_since256 = _now256 - 40 * 86400
+_orig_em_disk256 = _gcc256.emergency_live_from_disk
+_gcc256.emergency_live_from_disk = lambda now=None: False  # 模拟已退出补货模式（_max_fails==6）
+try:
+    # W256：补货期攒到 fails=11、last_alive 仅 3 天前，退出补货后 prune 不删且 fails 不清零。
+    _k256 = "203.0.113.71|1194"
+    _d256 = {_k256: _arc_entry("203.0.113.71", "US", fails=11,
+                               last_alive=_now256 - 3 * 86400,
+                               last_probe=_now256 - 600)}
+    _n256 = _gca.archive_prune(_d256, _now256, sel_cc="US", sel_since=_sel_since256)
+    results.append(check("W256 archive_prune keeps fails=11 offline 3d after emergency exit without clearing fails",
+                         _n256 == 0 and _k256 in _d256 and _d256[_k256].get("fails") == 11,
+                         str((_n256, _d256.get(_k256)))))
+
+    # W257：last_alive 缺失/None/0 不走连败删除、只走 90 天年龄修剪；离线满 6 天且 fails>=6 正常删。
+    _e_miss = _arc_entry("203.0.113.72", "US", fails=10, last_probe=_now256 - 600)
+    _e_miss.pop("last_alive", None)
+    _e_miss["first_seen"] = _now256 - 10 * 86400
+    _e_none = _arc_entry("203.0.113.73", "US", fails=10, last_probe=_now256 - 600)
+    _e_none["last_alive"] = None
+    _e_none["first_seen"] = _now256 - 10 * 86400
+    _e_zero = _arc_entry("203.0.113.74", "US", fails=10, last_alive=0, last_probe=_now256 - 600)
+    _e_zero["first_seen"] = _now256 - 10 * 86400
+    _d257a = {"203.0.113.72|1194": _e_miss, "203.0.113.73|1194": _e_none, "203.0.113.74|1194": _e_zero}
+    _n257a = _gca.archive_prune(_d257a, _now256, sel_cc="US", sel_since=_sel_since256)
+
+    _e_old = _arc_entry("203.0.113.75", "US", fails=10, last_alive=0, last_probe=_now256 - 600)
+    _e_old["first_seen"] = _now256 - 100 * 86400
+    _d257b = {"203.0.113.75|1194": _e_old}
+    _n257b = _gca.archive_prune(_d257b, _now256, sel_cc="US", sel_since=_sel_since256)
+
+    _d257c = {"203.0.113.76|1194": _arc_entry("203.0.113.76", "US", fails=6,
+                                              last_alive=_now256 - 7 * 86400,
+                                              last_probe=_now256 - 600)}
+    _n257c = _gca.archive_prune(_d257c, _now256, sel_cc="US", sel_since=_sel_since256)
+    results.append(check("W257 archive_prune skips streak delete for missing/0 last_alive; 90d age & >=6d streak still prune",
+                         _n257a == 0 and len(_d257a) == 3
+                         and _n257b == 1 and "203.0.113.75|1194" not in _d257b
+                         and _n257c == 1 and "203.0.113.76|1194" not in _d257c,
+                         str((_n257a, list(_d257a.keys()), _n257b, _n257c))))
+finally:
+    _gcc256.emergency_live_from_disk = _orig_em_disk256
+
+# W258：国家选择器去掉重复国旗 Emoji，SSR 和轮询 JS 直接显示国码。
+_st258 = {"mode": "auto", "cc": "US", "events": [], "verify_status": {}, "current": None}
+_html258 = render_panel(_st258, pool=[US1, JP])
+_cc_js258 = _src_gc_all252.split('var cg=document.getElementById("cc-grid");', 1)[1].split("cg.setAttribute", 1)[0]
+results.append(check("W258 country selector drops duplicate flag emoji in SSR and polling JS",
+                     ">US <b>" in _html258
+                     and (gc.flag("US") + " US") not in _html258
+                     and "US US" not in _html258
+                     and "x.flag" not in _cc_js258,
+                     str((_cc_js258, _html258.find("cc-grid")))))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

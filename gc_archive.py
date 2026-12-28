@@ -77,6 +77,7 @@ ARCHIVE_DEAD_TTL_SELECTED_SEC = 7776000  # v5.54：选定国档案保留 90 天
 # v5.55 第二批：连败门槛统一 6（非当前国冻结不修剪，门槛只在该国
 # 被选定时生效）；保留期统一 90 天（冻结期不计修剪，切回靠宽限衔接）。
 ARCHIVE_MAX_FAILS = 6           # 连续 6 次重测失败 → 永久删除（统一口径）
+ARCHIVE_FAILS_MIN_AGE_SEC = ARCHIVE_MAX_FAILS * ARCHIVE_RETRY_GAP_SEC  # v5.70：连败删除须同时离线满 6 天（518400s）
 ARCHIVE_DEAD_TTL_SEC = 7776000  # 死超过 90 天没活过 → 永久删除（统一口径）
 ARCHIVE_PER_CC_MAX = 2000       # 每国分区配额（现 US 61/他国 113，2000 足够多年累计）
 ARCHIVE_RESELECT_GRACE_SEC = 2592000  # 回选宽限 30 天：切回某国后年龄不修剪
@@ -469,6 +470,11 @@ def archive_prune(data, now, sel_cc=None, sel_since=None):
                 last_alive = float(last_alive)
             except Exception:
                 last_alive = 0.0
+            _la_raw = e.get("last_alive")
+            try:
+                _la_strict = float(_la_raw) if _la_raw is not None else 0.0
+            except Exception:
+                _la_strict = 0.0
             try:
                 last_probe = float(e.get("last_probe") or 0)
             except Exception:
@@ -481,7 +487,13 @@ def archive_prune(data, now, sel_cc=None, sel_since=None):
                     _max_fails = ARCHIVE_MAX_FAILS * 2
             except Exception:
                 pass
-            _fails_dead = fails >= _max_fails and last_probe > sel_since
+            # v5.70：补货期 1 小时一测，夜间关机几小时就会攒够连败，退出补货门槛从 12 跳回 6 会误杀老主力；
+            # 连败删除须同时满足离线满 6 天（ARCHIVE_FAILS_MIN_AGE_SEC）；
+            # last_alive 缺失或 <=0 的条目不走连败删除、只走 90 天年龄修剪（防 now-0 恒真误杀）。
+            _fails_dead = (fails >= _max_fails
+                           and last_probe > sel_since
+                           and _la_strict > 0
+                           and (now - _la_strict) >= ARCHIVE_FAILS_MIN_AGE_SEC)
             _age_dead = now > max(last_alive + ARCHIVE_DEAD_TTL_SEC,
                                   _age_deadline_floor)
             if _fails_dead or _age_dead:
