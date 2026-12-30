@@ -2,6 +2,10 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## v5.71 — 2026-12-30
+
+**淘汰进档案保留冷却时间 + 死透僵尸回池再败不清零 `fails`、不伪造存活时间**。起因：2026-12-30 排查显示 `今日复活/重测(US) 10/116`（档案仅 16 个却高频乒乓重测），且已离线 16.2 天仍挂在官方源的 `50.39.199.184` 每次 `dead` 6 小时到期进池再验败踢回档案时 `fails` 都被清零（显示 `fails=0`），一直白占验证名额。根因：`gc_archive.archive_add_entry` 对新条目写死 `last_probe=0`（首轮跳过冷却）、对 `verified=False` 且缺 `last_ok` 兜底成 `now`（伪造刚活着）、对已有条目无条件重置 `fails=0`。修法：①`gc_archive.py` `archive_add_entry` 对验证失败状态（`verified=False` 且有 `why` 或 `fails>0`）保留 `vt` 作为 `last_probe`（无 `vt` 兜底 `now`，已有条目取较新），正常到期离池（`verified=True`）仍保持 `last_probe=0`；②`verified` 非真且缺 `last_ok` 时不再拿 `now` 冒充 `last_alive`；③更新已有条目时仅在真活过（`verified=True` 或 `vrec.last_ok > 原 last_alive`）才刷新 `last_alive` 并重置旧连败；全程未活过又败的保留原 `last_alive`、`fails` 递增不归零（新进条目也带 `vrec.fails`），便于紧接的 `archive_prune` 清理离线满 6 天且连败达标的僵尸；④`gatecore.py` `VERSION` 升至 `v5.71`。测试：新增 W259–W260。部署走 `upgrade.sh`。
+
 ## v5.70 — 2026-12-28
 
 **档案连败删除增加离线满 6 天下限（保住美国老主力）+ 国家选择器去掉重复国旗 Emoji**。起因：2026-12-28 排查发现 `US` 档案一周内从 `52 → 32 → 22 → 19 → 12/14` 持续缩水，`ok=529` 的 `47.150.222.73`（32.7 Mbps）已攒到 `fails=7`、`24.91.193.118` `fails=9`、`184.14.245.81` `fails=7`。根因：补货期档案加速到 1 小时重测 1 次，志愿者夜间关机数小时就会攒够 `fails=6~11`；一旦凑够 3 个节点退出补货，`_max_fails` 从 `12` 跳回 `6`，`archive_prune` 会直接永久误删仍可能复活的老主力。另 Windows 浏览器缺少彩色国旗 Emoji 字体，把国家选择器渲染成 `US US`、`JP JP`。修法：①`gc_archive.py` 新增 `ARCHIVE_FAILS_MIN_AGE_SEC = ARCHIVE_MAX_FAILS * ARCHIVE_RETRY_GAP_SEC`（6 天），`archive_prune` 连败删除须同时满足 `now - last_alive >= ARCHIVE_FAILS_MIN_AGE_SEC`；`last_alive` 缺失、`None` 或 `<=0` 的条目不走连败删除、只走 90 天年龄修剪（防 `now-0` 恒真误杀），保留未删除条目的 `fails` 不清零；②`gatecore.py` `VERSION` 升至 `v5.70`，国家选择器 SSR 与轮询 JS 去掉国旗 Emoji 直接显示国码（保留 API `stats.cc_list[].flag` 兼容旧字段）。不改补货滞回/排序双口径/择优/注册/ipqc90/A1_FEED_ENABLED（维持 `0`）/fetch-mirror.py，E2 不加进程/线程。测试：新增 W256–W258，全部 8 个测试套件及下发 `<script>` `node --check` 通过。部署走 `upgrade.sh`，回退 `.bak.v569`。

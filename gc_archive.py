@@ -313,11 +313,28 @@ def archive_add_entry(data, node, vrec, stability, now):
     if port is None and cfg:
         port = _cfg_port(cfg)
     key = archive_key(node.get("ip"), port)
-    last_ok = vrec.get("last_ok") or now
+    _is_verified = (vrec.get("verified") is True)
     try:
-        last_ok = float(last_ok)
+        _raw_last_ok = float(vrec.get("last_ok") or 0)
     except Exception:
-        last_ok = now
+        _raw_last_ok = 0.0
+    if _raw_last_ok < 0:
+        _raw_last_ok = 0.0
+    last_ok = (_raw_last_ok or float(now)) if _is_verified else _raw_last_ok
+    try:
+        _vrec_fails = max(0, int(vrec.get("fails") or 0))
+    except Exception:
+        _vrec_fails = 0
+    _is_failed_vrec = (vrec.get("verified") is False
+                       and bool(vrec.get("why") or _vrec_fails > 0))
+    if _is_failed_vrec:
+        try:
+            _vt_ts = float(vrec.get("vt") or 0)
+        except Exception:
+            _vt_ts = 0.0
+        _fail_probe_ts = _vt_ts if _vt_ts > 0 else float(now)
+    else:
+        _fail_probe_ts = 0.0
     entry = data.get(key)
     if entry is None:
         try:
@@ -334,32 +351,66 @@ def archive_add_entry(data, node, vrec, stability, now):
             "first_seen": node.get("first_seen") or now,
             "last_alive": last_ok,
             "ok_count": max(ok, 1),
-            "fails": 0,
-            # H7：失败原因/独立计数/已知出口随节点进档案，冷却与拉黑
-            # 过滤从第一轮就按原因走，不再 fails=0 永不冷却。
-            "why": vrec.get("why"),
-            "local_fails": int(vrec.get("local_fails") or 0),
-            "slow_fails": int(vrec.get("slow_fails") or 0),
-            "ipqc_fails": int(vrec.get("ipqc_fails") or 0),
+            "fails": _vrec_fails if _is_failed_vrec else 0,
+            # H7/v5.71：失败原因/独立计数/已知出口/最近验败时间随节点进档案，
+            # 冷却与拉黑过滤从第一轮就按原因走，不再 last_probe=0 首轮漏冷却。
+            "why": None if _is_verified else vrec.get("why"),
+            "local_fails": 0 if _is_verified else int(vrec.get("local_fails") or 0),
+            "slow_fails": 0 if _is_verified else int(vrec.get("slow_fails") or 0),
+            "ipqc_fails": 0 if _is_verified else int(vrec.get("ipqc_fails") or 0),
             "last_exit": vrec.get("vexit"),
             "last_mbps": vrec.get("mbps"),
             "stability": _stab,
-            "last_probe": 0,
+            "last_probe": _fail_probe_ts,
             # v5.55：归属国戳（验证成功时打的 archive_cc；无戳时以节点
             # 国家为分区归属——能进到这里说明收录口径已认它）。
             "archive_cc": ((vrec.get("archive_cc") or node.get("cc") or "").upper()),
         }
     else:
-        entry["last_alive"] = max(entry.get("last_alive") or 0, last_ok)
+        try:
+            _prev_alive = float(entry.get("last_alive") or 0)
+        except Exception:
+            _prev_alive = 0.0
+        try:
+            _prev_fails = max(0, int(entry.get("fails") or 0))
+        except Exception:
+            _prev_fails = 0
+        try:
+            _prev_probe = float(entry.get("last_probe") or 0)
+        except Exception:
+            _prev_probe = 0.0
+        _newly_alive = _is_verified or (_raw_last_ok > 0 and _raw_last_ok > _prev_alive)
+        entry["last_alive"] = max(_prev_alive, last_ok)
         entry["ok_count"] = max(int(entry.get("ok_count") or 0), ok, 1)
-        entry["fails"] = 0
-        if vrec.get("why"):
-            entry["why"] = vrec.get("why")
-        for _k in ("local_fails", "slow_fails", "ipqc_fails"):
-            try:
-                entry[_k] = max(int(entry.get(_k) or 0), int(vrec.get(_k) or 0))
-            except Exception:
-                pass
+        if _is_verified:
+            entry["fails"] = 0
+            entry["why"] = None
+            entry["local_fails"] = 0
+            entry["slow_fails"] = 0
+            entry["ipqc_fails"] = 0
+        elif _newly_alive:
+            entry["fails"] = _vrec_fails if _is_failed_vrec else 0
+            if vrec.get("why"):
+                entry["why"] = vrec.get("why")
+            for _k in ("local_fails", "slow_fails", "ipqc_fails"):
+                try:
+                    entry[_k] = int(vrec.get(_k) or 0)
+                except Exception:
+                    pass
+        else:
+            if _is_failed_vrec and _vrec_fails > 0:
+                entry["fails"] = max(_prev_fails + 1, _vrec_fails)
+            else:
+                entry["fails"] = _prev_fails
+            if vrec.get("why"):
+                entry["why"] = vrec.get("why")
+            for _k in ("local_fails", "slow_fails", "ipqc_fails"):
+                try:
+                    entry[_k] = max(int(entry.get(_k) or 0), int(vrec.get(_k) or 0))
+                except Exception:
+                    pass
+        if _fail_probe_ts > 0:
+            entry["last_probe"] = max(_prev_probe, _fail_probe_ts)
         if vrec.get("vexit"):
             entry["last_exit"] = vrec.get("vexit")
         if vrec.get("mbps") is not None:
