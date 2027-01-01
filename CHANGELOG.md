@@ -2,6 +2,10 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## v5.73 — 2027-01-01
+
+**抓取经自家家宽隧道出口绕过甲骨文 IP 过滤 + 修复 `verify_status.cc` 缺失导致回切变慢及非事务写**。起因：2027-01-01 实测确认 VPN Gate 官方 API 按请求来源 IP 分片——E2 甲骨文直连连抓 8 次 `US=0`，同期经本机 `127.0.0.1:18500` 隧道（日本家宽出口 `147.192.140.77`）连抓 5 次每次稳定返回 `US=2`（全新美国节点 `47.155.249.64`、`159.118.158.2`，后者 E2 直连 TCP 55ms 通）；另查明 `_verify_write`/`_fav_verify_write` 未落盘 `cc`，使 `_health_tick` 回切逻辑在 JP 兜底时误把 JP 新鲜徽标当成 US 新鲜徽标，卡在 `5min/10min` 检查节奏而非快速回切。修法：①`gc_nodes.py` 抽 `_parse_vpngate_csv` 共用解析，新增 `_fetch_via_tunnel()` 在当前隧道健康且非注册模式（含失效锁死）时，经本地 SOCKS5 网关并行抓取 `www.vpngate.net/api/iphone/`（HTTPS 443 优先、HTTP 80 回退，20 秒总截止、16MB 上限），结果按官方优先级 `rank=0` 合入；冷启动无隧道、注册模式或网关不可达时静默跳过，不阻塞、不增常驻线程；②`gc_probe.py` `_verify_write` / `_fav_verify_write` 落盘 `"cc"`；③`gc_tunnel.py` `_badge_restart_grace` 与 `_health_tick` 回切优先用记录 `cc` 或池内 `ip→cc`（回切不再把未知 `cc` 默认成选定国），有新鲜主国徽标时回切节奏加密为 `60s/120s`（归零维持 `120s/300s`），`last_switchback` 改为 `gc_common.update_state_fields` 事务写；④`gatecore.py` `VERSION` 升至 `v5.73` 并导出 `_fetch_via_tunnel`。测试：新增 W262–W263。部署走 `upgrade.sh`。
+
 ## v5.72 — 2027-01-01
 
 **修复 `_fetch_one` 遇 `Ping="-"` 等非数字 CSV 字段静默丢弃整行节点的 Bug**。起因：2027-01-01 排查 A1 推送源 `a1_us.csv`（12 个美国 IP）时发现 `gc_nodes._fetch_one` 只解析出 11 条，`173.79.106.163` 因官方 CSV 中 `Ping` 字段为 `"-"`（家宽禁 Ping 常见）触发 `int(r["Ping"])` 抛异常，被 `except Exception: continue` 静默丢弃；`Score`/`Speed`/`NumVpnSessions`/`Uptime` 同理无保护。修法：①`gc_nodes.py` `_fetch_one` 新增 `_int_or(val, default=0)` 安全数值解析，空值或 `"-"` 等非数字字段回落默认值（`ping` 取中性 `200`，与 `_NODE_NUM_DEFAULTS` 一致；其余取 `0`），只要 `IP` 和 `OpenVPN_ConfigData_Base64` 有效即正常入池参与验证；②`gatecore.py` `VERSION` 升至 `v5.72`。测试：新增 W261。部署走 `upgrade.sh`。

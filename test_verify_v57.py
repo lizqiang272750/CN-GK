@@ -1411,7 +1411,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.72" in _data53.get("ticker", "")
+                     and "v5.73" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -3226,7 +3226,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.72" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.73" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3259,7 +3259,7 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "已验证 1 个 · 当前未验证（ipqc 不合格，不计入已验证）+ 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.72" in _html123,
+                     and _block123 is True and "v5.73" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3305,7 +3305,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.72" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.73" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3398,7 +3398,7 @@ results.append(check("W129 queue: current pinned, then speed order before durati
                      and "上次连接 2小时0分" in (_rows129[2].get("conn_text") or "")
                      and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
                      and "已连接时长" in _html129 and "未实际连接过" in _html129
-                     and "v5.72" in _html129,
+                     and "v5.73" in _html129,
                      str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
 
 # ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
@@ -3515,7 +3515,7 @@ results.append(check("W133 layout: country+note folded, queue 3-line tags, stati
                      and "已连接 · 隧道已连接" in _html133
                      and "TUNNEL ACTIVE" not in _html133 and ">LIVE<" not in _html133
                      and "id=st-cause" in _html133 and "class=cause" in _html133
-                     and "v5.72" in _html133 and "v5.72" in _data133.get("ticker", ""),
+                     and "v5.73" in _html133 and "v5.73" in _data133.get("ticker", ""),
                      _html133[:800]))
 
 
@@ -3564,7 +3564,7 @@ results.append(check("W134 current card: head state+duration, meta line, 4 metri
                      and "class=cur-actions" in _card134 and "拉黑当前出口" in _card134
                      and "radar" not in _html134 and "m-livechip" not in _html134
                      and "当前隧道</span>" in _card134 and "备用隧道" not in _card134
-                     and "v5.72" in _html134,
+                     and "v5.73" in _html134,
                      _card134[:1200]))
 
 
@@ -3775,7 +3775,7 @@ results.append(check("W139 layout v5.52: stretch align, uniform gap, queue scrol
                      and ".qtag{display:inline-block" in _html138 and "font-size:13.5px" in _html138
                      and "qr.scrollTop=_qst" in _html138
                      and "margin-top:auto" not in _html138
-                     and "v5.72" in _html138
+                     and "v5.73" in _html138
                      and "健康时也会择优切换" in _html138,
                      _html138[:600]))
 
@@ -4036,7 +4036,7 @@ results.append(check("W148 actions beside current IP, no bottom actions row, gen
                      and "/disconnect" in _html138
                      and "padding:26px" in _html138
                      and "clamp(34px,5.6vw,48px)" in _html138
-                     and "v5.72" in _html138,
+                     and "v5.73" in _html138,
                      _html138[:600]))
 
 
@@ -4186,7 +4186,7 @@ if _html151:
     results.append(check("W151e panel emergency banner html itself (bad class)",
                          "id=m-emergency" in _html151 and "alert sw sw-bad' id=m-emergency" in _html151
                          and ("补货验证中" in _html151 or "等待重连，补货暂停" in _html151)
-                         and "冷却最早到期" in _html151 and "v5.72" in _html151))
+                         and "冷却最早到期" in _html151 and "v5.73" in _html151))
 # 择优保位：已验证 ≤2 时不择优（_upgrade_env 默认当前+队首共 2 个已验证）
 e = _upgrade_env()
 del e.state["verify_status"]["203.0.113.21"]  # 只剩当前+队首 2 个已验证
@@ -5563,7 +5563,7 @@ results.append(check("W209 system chip id + api system + ipqc banner element",
                      "id=sys-chip-txt" in _html209 and "异常" in _html209
                      and (_api209.get("system") or {}).get("text") == "异常"
                      and "id=m-ipqc-breaker" in _html209
-                     and "v5.72" in _html209,
+                     and "v5.73" in _html209,
                      str(_api209.get("system"))))
 # W210 补货横幅无活动隧道等待重连（API text 本身）
 _st210 = dict(_st151)
@@ -6471,6 +6471,128 @@ results.append(check("W261 _fetch_one tolerates Ping='-' and non-numeric CSV fie
                      and _rb261.get("speed") == 0 and _rb261.get("sessions") == 0
                      and _rb261.get("uptime") == 0,
                      str(_rows261)))
+
+# ---------------- W262: v5.73 经隧道代理抓取官方源 + 注册模式/冷启动隔离 ----------------
+_old_f1_262 = gc_nodes._fetch_one
+_old_fvt_262 = gc._fetch_via_tunnel
+_old_gs_262, _old_st_262 = gc.get_state, gc.set_state
+_old_gc_262, _old_so_262 = gc.get_config, gc._socks_open
+_old_tun_262 = gc.TUNNEL
+_old_ssl_262 = gc_nodes.ssl.create_default_context
+_st262 = {"mode": "auto", "cc": "US", "current": None, "source_down": True,
+          "verify_status": {}, "fav_status": {}, "fail_count": 0, "events": []}
+try:
+    gc.get_state = lambda: _copy229.deepcopy(_st262)
+    gc.set_state = lambda st: _st262.clear() or _st262.update(_copy229.deepcopy(st))
+    gc_nodes._fetch_one = lambda url: [node("138.64.209.183", "JP", "Japan", score=100)]
+    gc._fetch_via_tunnel = lambda: [node("159.118.158.2", "US", "United States", score=500)]
+    _pool262 = gc_nodes._fetch_nodes_impl(force=True)
+    _ips262 = {n.get("ip"): n for n in _pool262 if isinstance(n, dict)}
+    _merged_ok262 = ("159.118.158.2" in _ips262 and "138.64.209.183" in _ips262
+                     and _st262.get("source_down") is False)
+    # 隧道抓失败/返回 None 不影响直连源
+    gc._fetch_via_tunnel = lambda: None
+    _pool262_b = gc_nodes._fetch_nodes_impl(force=True)
+    _none_ok262 = any(n.get("ip") == "138.64.209.183" for n in _pool262_b if isinstance(n, dict))
+
+    # 真 _fetch_via_tunnel 守卫测试
+    gc._fetch_via_tunnel = _old_fvt_262
+    _so_calls262 = []
+    class _FakeSock262:
+        def __init__(self, payload):
+            self._buf = payload
+            self.sent = b""
+        def settimeout(self, t): pass
+        def sendall(self, data): self.sent += data
+        def recv(self, n):
+            out, self._buf = self._buf[:n], self._buf[n:]
+            return out
+        def close(self): pass
+    class _FakeSSLCtx262:
+        def wrap_socket(self, s, server_hostname=None):
+            return s
+    _cfg262_b64 = base64.b64encode(b"client\nremote 159.118.158.2 1555\nproto tcp\n").decode()
+    _http_payload262 = (
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n"
+        "*vpn_servers\n"
+        "#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,Uptime,TotalUsers,TotalTraffic,LogType,Operator,Message,OpenVPN_ConfigData_Base64\n"
+        "vpn_us,159.118.158.2,900,55,9000000,United States,US,5,1000,10,100,2weeks,op,,%s\n"
+        % _cfg262_b64
+    ).encode("utf-8")
+    gc.get_config = lambda: {"gateway_port": 18500}
+    gc._socks_open = lambda cfg, host, port, timeout=12: (_so_calls262.append((host, port)) or _FakeSock262(_http_payload262))
+    gc_nodes.ssl.create_default_context = lambda: _FakeSSLCtx262()
+    # (1) 冷启动无 current -> 跳过
+    _st262["current"] = None
+    _r262_cold = gc_nodes._fetch_via_tunnel()
+    # (2) 活跃隧道但注册模式开启 -> 跳过，绝不发 vpngate.net 流量
+    _e262 = Env(pool=[JP], dual=True)
+    _e262.set_current(JP)
+    gc.TUNNEL = _e262.tun
+    _st262["current"] = _e262.state["current"]
+    _st262["register_mode"] = {"exit_ip": JP["ip"], "node_ip": JP["ip"], "cc": "JP",
+                               "status": "ok", "expires_at": time.time() + 3600}
+    _r262_reg = gc_nodes._fetch_via_tunnel()
+    # (3) 正常活跃隧道、非注册模式 -> 返回解析后的 US 节点
+    _st262["register_mode"] = None
+    _r262_ok = gc_nodes._fetch_via_tunnel()
+finally:
+    gc_nodes._fetch_one = _old_f1_262
+    gc._fetch_via_tunnel = _old_fvt_262
+    gc.get_state, gc.set_state = _old_gs_262, _old_st_262
+    gc.get_config, gc._socks_open = _old_gc_262, _old_so_262
+    gc.TUNNEL = _old_tun_262
+    gc_nodes.ssl.create_default_context = _old_ssl_262
+results.append(check("W262 tunnel-proxied official fetch merges US, skips cold-start and register_mode",
+                     _merged_ok262 and _none_ok262
+                     and _r262_cold is None and _r262_reg is None
+                     and len(_so_calls262) == 1 and _so_calls262[0] == ("www.vpngate.net", 443)
+                     and isinstance(_r262_ok, list) and len(_r262_ok) == 1
+                     and _r262_ok[0].get("ip") == "159.118.158.2"
+                     and _r262_ok[0].get("cc") == "US",
+                     str((_merged_ok262, _none_ok262, _r262_cold, _r262_reg, _so_calls262, _r262_ok))))
+
+# ---------------- W263: v5.73 verify_status.cc 落盘 + JP 兜底回切节奏与事务写 ----------------
+e = Env(pool=[JP, US1], dual=True); e.install()
+e.state["cc"] = "US"; e.state["mode"] = "auto"
+e.set_current(JP)
+e.state["current"]["layer"] = {"kind": "fallback", "cc": "JP", "idx": 1}
+_now263 = time.time()
+_store263 = {"state": _copy229.deepcopy(e.state)}
+_orig_gs263, _orig_ss263 = gc.get_state, gc.set_state
+_orig_cn263 = _gt235.connect_node
+try:
+    gc.get_state = lambda: _copy229.deepcopy(_store263["state"])
+    gc.set_state = lambda st: _store263.__setitem__("state", _copy229.deepcopy(st))
+    # (1) _verify_write 写入 cc
+    _gcp229._verify_write(JP["ip"], True, 80, JP["ip"], node_cc="JP", selected_cc="US")
+    _cc_written263 = ((_store263["state"].get("verify_status") or {}).get(JP["ip"]) or {}).get("cc")
+    # (2) 兼容旧记录无 cc 字段：当前是 JP 兜底且仅 JP 有新鲜徽标 -> _sel_fresh_sb=False (120s/300s 节奏)
+    _store263["state"]["verify_status"] = {
+        JP["ip"]: {"verified": True, "vt": _now263, "vexit": JP["ip"]}
+    }
+    _store263["state"]["last_switchback"] = _now263 - 310
+    _store263["state"]["concurrent_sb_keep"] = "ok"
+    e.tun.ok_ips = {US1["ip"], JP["ip"]}; e.tun.exit_ok_ips = {US1["ip"], JP["ip"]}
+    _ctx263 = {"last_watch": _now263, "last_fav": _now263,
+               "last_switchback_check": _now263 - 130, "last_upgrade_check": _now263}
+    gc._health_tick({}, _ctx263)
+    _cur_after263 = (_store263["state"].get("current") or {}).get("ip")
+    _sb_after263 = float(_store263["state"].get("last_switchback") or 0)
+    _keep263 = _store263["state"].get("concurrent_sb_keep")
+    # (3) 事务写检查：gc_tunnel._health_tick 不再含旧 set_state(_st3)
+    _src_ht263 = _insp232.getsource(_gt235._health_tick)
+finally:
+    gc.get_state, gc.set_state = _orig_gs263, _orig_ss263
+    _gt235.connect_node = _orig_cn263
+results.append(check("W263 verify_status persists cc; JP fallback uses fast switchback and transactional last_switchback",
+                     _cc_written263 == "JP"
+                     and _cur_after263 == US1["ip"]
+                     and _sb_after263 >= _now263 - 5
+                     and _keep263 == "ok"
+                     and "set_state(_st3)" not in _src_ht263
+                     and "update_state_fields(last_switchback=" in _src_ht263,
+                     str((_cc_written263, _cur_after263, _sb_after263, _keep263))))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))

@@ -2918,6 +2918,11 @@ def _badge_restart_grace():
             return 0
         now = time.time()
         _extended = []
+        _ip_cc_rg = {
+            (n.get("ip") or ""): (n.get("cc") or "").upper()
+            for n in (gc_common.pool_ipcc_cached() or [])
+            if isinstance(n, dict) and n.get("ip")
+        }
         def _mut(_st):
             vs = _st.get("verify_status")
             if not isinstance(vs, dict):
@@ -2925,7 +2930,7 @@ def _badge_restart_grace():
             for ip, rec in vs.items():
                 if not isinstance(rec, dict) or rec.get("verified") is not True:
                     continue
-                if (rec.get("cc") or sel).upper() != sel:
+                if (rec.get("cc") or _ip_cc_rg.get(ip) or sel).upper() != sel:
                     continue
                 try:
                     vt = float(rec.get("vt") or 0)
@@ -4360,21 +4365,35 @@ def _health_tick(cfg, ctx):
                     # JP 兜底能坐一整晚。
                     _vs_sb = _st2.get("verify_status") or {}
                     _now_sb = time.time()
+                    _ip_cc_sb = {
+                        (n.get("ip") or ""): (n.get("cc") or "").upper()
+                        for n in (gc_common.pool_ipcc_cached() or [])
+                        if isinstance(n, dict) and n.get("ip")
+                    }
+                    try:
+                        import gc_nodes as _gcn_sb
+                        _fn_sb, = gc_common._bind("fetch_nodes")
+                        if _fn_sb is not _gcn_sb.fetch_nodes:
+                            for _n_sb in (_fn_sb() or []):
+                                if isinstance(_n_sb, dict) and _n_sb.get("ip"):
+                                    _ip_cc_sb[_n_sb["ip"]] = (_n_sb.get("cc") or "").upper()
+                    except Exception:
+                        pass
+                    if _cur2.get("ip") and _cur2.get("cc"):
+                        _ip_cc_sb[_cur2["ip"]] = (_cur2.get("cc") or "").upper()
                     _sel_fresh_sb = any(
                         isinstance(_r, dict) and _r.get("verified") is True
-                        and (_r.get("cc") or _chain2[0]).upper() == _chain2[0]
+                        and (_r.get("cc") or _ip_cc_sb.get(_ip) or "").upper() == _chain2[0]
                         and _now_sb - float(_r.get("vt") or 0) < FAV_VERIFY_TTL_SEC
-                        for _r in _vs_sb.values())
-                    _sb_gap = 300 if _sel_fresh_sb else 120
-                    _sb_cool = 600 if _sel_fresh_sb else 300
+                        for _ip, _r in _vs_sb.items())
+                    _sb_gap = 60 if _sel_fresh_sb else 120
+                    _sb_cool = 120 if _sel_fresh_sb else 300
                     if time.time() - ctx.get("last_switchback_check", 0) >= _sb_gap:
                         ctx["last_switchback_check"] = time.time()
                         if time.time() - float(_st2.get("last_switchback", 0) or 0) >= _sb_cool:
                             if _primary_ready(_chain2) is not None or not _sel_fresh_sb:
                                 add_event("主国家 %s 已有可切换节点，自动切回主国家" % _chain2[0])
-                                _st3 = get_state()
-                                _st3["last_switchback"] = int(time.time())
-                                set_state(_st3)
+                                gc_common.update_state_fields(last_switchback=int(time.time()))
                                 # M6：回切带国家约束+排除当前——只切主国家，
                                 # 不再通用选节点切到另一他国却记回切主国。
                                 connect_node(cfg, None, _chain2[0],

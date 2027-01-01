@@ -143,28 +143,10 @@ def enriched_pool(force=False):
         _enriched_build_lock.release()
 
 # ---------------------------------------------------------------- node list
-def _fetch_one(url):
-    """抓一个源的 CSV 并解析成节点行；失败抛异常，由调用方容忍。"""
-    req = urllib.request.Request(url, headers={"User-Agent": "gatecore/1.0"})
-    # M12/H12：响应封顶 16MB（5 源并行最坏 80MB，此前 32MB×5=160MB
-    # 对 1GB E2 太奢侈；官方 CSV 实际数 MB）+ 总 deadline 20 秒
-    # （分块读查时，慢滴响应拖不住抓取线程）。
-    _deadline = time.time() + 20
-    _chunks = []
-    _total = 0
-    with urllib.request.urlopen(req, timeout=20) as _resp:
-        while True:
-            if time.time() > _deadline:
-                raise RuntimeError("API 抓取超时")
-            _chunk = _resp.read(262144)
-            if not _chunk:
-                break
-            _total += len(_chunk)
-            if _total > 16 * 1024 * 1024:
-                raise RuntimeError("API 返回过大")
-            _chunks.append(_chunk)
-    _raw_b = b"".join(_chunks)
-    raw = _raw_b.decode("utf-8", "replace")
+def _parse_vpngate_csv(raw):
+    """解析 VPN Gate CSV 文本或字节为节点行列表（含 v5.72 非数字字段容错）。"""
+    if isinstance(raw, (bytes, bytearray)):
+        raw = bytes(raw).decode("utf-8", "replace")
     lines = [l for l in raw.splitlines() if l and not l.startswith("*")]
     if len(lines) < 2: raise RuntimeError("API 返回异常")
     hdr = lines[0].lstrip("#").split(",")
@@ -201,6 +183,109 @@ def _fetch_one(url):
                 pass
         except Exception: continue
     return rows
+
+
+def _fetch_one(url):
+    """抓一个源的 CSV 并解析成节点行；失败抛异常，由调用方容忍。"""
+    req = urllib.request.Request(url, headers={"User-Agent": "gatecore/1.0"})
+    # M12/H12：响应封顶 16MB（5 源并行最坏 80MB，此前 32MB×5=160MB
+    # 对 1GB E2 太奢侈；官方 CSV 实际数 MB）+ 总 deadline 20 秒
+    # （分块读查时，慢滴响应拖不住抓取线程）。
+    _deadline = time.time() + 20
+    _chunks = []
+    _total = 0
+    with urllib.request.urlopen(req, timeout=20) as _resp:
+        while True:
+            if time.time() > _deadline:
+                raise RuntimeError("API 抓取超时")
+            _chunk = _resp.read(262144)
+            if not _chunk:
+                break
+            _total += len(_chunk)
+            if _total > 16 * 1024 * 1024:
+                raise RuntimeError("API 返回过大")
+            _chunks.append(_chunk)
+    return _parse_vpngate_csv(b"".join(_chunks))
+
+
+def _fetch_via_tunnel():
+    """v5.73：经自家本地 SOCKS5 网关（当前活跃家宽隧道出口）抓官方 CSV。
+    背景：VPN Gate 按来源 IP 分片，对甲骨文机房段把美国节点过滤成 0；
+    经当前家宽隧道出口请求同一官方接口即可拿到真实美国节点子集。
+    保护：冷启动无隧道、隧道不健康、或处于注册模式（含失效锁死）时直接
+    返回 None，绝不经注册出口发 vpngate.net 流量；单测无 config.json 时不落盘。"""
+    try:
+        get_state, get_config, TUNNEL, _socks_open, register_mode, register_mode_failed = gc_common._bind(
+            "get_state", "get_config", "TUNNEL", "_socks_open", "register_mode", "register_mode_failed")
+    except Exception:
+        return None
+    try:
+        st = get_state() or {}
+        if register_mode(st) or register_mode_failed(st):
+            return None
+        _cur = st.get("current") or {}
+        if not _cur.get("ip") or int(st.get("fail_count") or 0) > 0:
+            return None
+        if (st.get("health") or {}).get("status") in ("failing", "failed"):
+            return None
+        _act = getattr(TUNNEL, "active_slot", lambda: None)()
+        if _act is None or not getattr(_act, "is_up", lambda: False)():
+            return None
+        cfg = load_json(p("config.json"), None) if get_config is gc_common.get_config else get_config()
+        if not isinstance(cfg, dict) or not isinstance(cfg.get("gateway_port"), int) or cfg.get("gateway_port") <= 0:
+            return None
+    except Exception:
+        return None
+    _deadline = time.time() + 20
+    for _port, _use_tls in ((443, True), (80, False)):
+        _rem = _deadline - time.time()
+        if _rem <= 1.0:
+            break
+        s = None
+        try:
+            s = _socks_open(cfg, "www.vpngate.net", _port, timeout=min(12.0, _rem))
+            if s is None:
+                continue
+            if _use_tls:
+                s = ssl.create_default_context().wrap_socket(s, server_hostname="www.vpngate.net")
+            s.settimeout(max(1.0, _deadline - time.time()))
+            s.sendall(b"GET /api/iphone/ HTTP/1.0\r\nHost: www.vpngate.net\r\nUser-Agent: gatecore/1.0\r\nConnection: close\r\n\r\n")
+            _chunks = []
+            _total = 0
+            while True:
+                if time.time() > _deadline:
+                    raise RuntimeError("隧道抓取超时")
+                _chunk = s.recv(65536)
+                if not _chunk:
+                    break
+                _total += len(_chunk)
+                if _total > 16 * 1024 * 1024:
+                    raise RuntimeError("隧道抓取返回过大")
+                _chunks.append(_chunk)
+            _raw = b"".join(_chunks)
+            _sep = b"\r\n\r\n" if b"\r\n\r\n" in _raw else (b"\n\n" if b"\n\n" in _raw else None)
+            if _sep is None:
+                continue
+            _hdr, _body = _raw.split(_sep, 1)
+            _status_line = _hdr.split(b"\n", 1)[0].decode("latin1", "replace").strip()
+            _parts = _status_line.split()
+            if len(_parts) < 2 or not _parts[0].startswith("HTTP/1.") or _parts[1] != "200":
+                continue
+            _rows = _parse_vpngate_csv(_body)
+            if _rows:
+                return _rows
+        except Exception:
+            continue
+        finally:
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+    return None
+
+
+_ORIG_FETCH_VIA_TUNNEL = _fetch_via_tunnel
 
 
 def get_dead():
@@ -496,7 +581,21 @@ def _fetch_nodes_impl(force=False):
         except Exception as ex:
             results[url] = ex
 
+    try:
+        _fvt_bound, = gc_common._bind("_fetch_via_tunnel")
+        _fvt = _fvt_bound if _fvt_bound is not _ORIG_FETCH_VIA_TUNNEL else _fetch_via_tunnel
+    except Exception:
+        _fvt = _fetch_via_tunnel
+    _tun_box = [None]
+
+    def grab_tunnel():
+        try:
+            _tun_box[0] = _fvt()
+        except Exception:
+            _tun_box[0] = None
+
     threads = [threading.Thread(target=grab, args=(u,), daemon=True) for u in API_URLS]
+    threads.append(threading.Thread(target=grab_tunnel, daemon=True))
     for t in threads:
         t.start()
     for t in threads:
@@ -515,6 +614,21 @@ def _fetch_nodes_impl(force=False):
                 _official_ok = True
         else:
             print("[fetch] 源失败 %s: %s" % (u, r), flush=True)
+    _tun_res = _tun_box[0]
+    if isinstance(_tun_res, list) and _tun_res:
+        _tun_added = 0
+        _tun_us = 0
+        for row in _tun_res:
+            if isinstance(row, dict):
+                row = dict(row)
+                row["_src_rank"] = 0
+                fresh.append(row)
+                _tun_added += 1
+                if (row.get("cc") or "").upper() == "US":
+                    _tun_us += 1
+        if _tun_added:
+            _official_ok = True
+            print("[fetch] 隧道代理官方源成功: 总=%d US=%d" % (_tun_added, _tun_us), flush=True)
     if not fresh:
         _note_fetch_outcome(False)
         if pool:

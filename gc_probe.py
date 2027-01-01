@@ -602,6 +602,7 @@ def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None, ipqc=None, gra
                 and (node_cc or "").upper() == (selected_cc or "").upper():
             _archive_cc = (node_cc or "").upper()
         _mbps_t = _now0 if mbps is not None else prev.get("mbps_t")
+        _rec_cc = ((node_cc or prev.get("cc") or "")).strip().upper()
         _now = time.time()
         _grace = None if (verified or not grace) else _grace_until(prev, why, _now)  # 切换试连失败 grace=False 立即摘徽标
         if _grace:
@@ -615,7 +616,7 @@ def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None, ipqc=None, gra
                       "ipqc_fails": _cnt["ipqc_fails"], "first_fail_ts": _cnt["first_fail_ts"],
                       "recheck_fails": 1, "grace_until": _grace,
                       "archive_cc": _archive_cc, "mbps_t": _mbps_t,
-                      "ipqc_unknown_streak": _iq_streak}
+                      "ipqc_unknown_streak": _iq_streak, "cc": _rec_cc}
         else:
             vs[ip] = {"verified": bool(verified), "vt": _now, "vms": ms, "vexit": exit_ip,
                       "why": why, "why_text": WHY_TEXT.get(why, "原因未知") if why else None,
@@ -625,7 +626,7 @@ def _verify_write(ip, verified, ms, exit_ip, why=None, mbps=None, ipqc=None, gra
                       "first_fail_ts": _cnt["first_fail_ts"],
                       "recheck_fails": 0, "grace_until": None,
                       "archive_cc": _archive_cc, "mbps_t": _mbps_t,
-                      "ipqc_unknown_streak": _iq_streak}
+                      "ipqc_unknown_streak": _iq_streak, "cc": _rec_cc}
         # v5.37：verify_status 修剪——7 天前的记录删（徽标 TTL 最长 2 小时，
         # 旧记录只剩占 state.json 体积、拖慢每次状态读写）。
         _cut = time.time() - 7 * 86400
@@ -682,6 +683,9 @@ def _fav_verify_write(ip, verified, ms, exit_ip, why=None, ipqc=None, node_cc=No
         ent["slow_fails"] = _cnt["slow_fails"]
         ent["ipqc_fails"] = _cnt["ipqc_fails"]
         ent["first_fail_ts"] = _cnt["first_fail_ts"]
+        _rec_cc = ((node_cc or _prev.get("cc") or _vs_prev.get("cc") or "")).strip().upper()
+        if _rec_cc:
+            ent["cc"] = _rec_cc
         if verified and node_cc and selected_cc \
                 and (node_cc or "").upper() == (selected_cc or "").upper():
             ent["archive_cc"] = (node_cc or "").upper()  # v5.55 归属戳
@@ -705,7 +709,7 @@ def _fav_verify_write(ip, verified, ms, exit_ip, why=None, ipqc=None, node_cc=No
                   "recheck_fails": ent["recheck_fails"],
                   "grace_until": ent["grace_until"],
                   "archive_cc": ent.get("archive_cc"), "mbps_t": ent.get("mbps_t"),
-                  "ipqc_unknown_streak": ent.get("ipqc_unknown_streak")}
+                  "ipqc_unknown_streak": ent.get("ipqc_unknown_streak"), "cc": _rec_cc}
         st["verify_status"] = vs
         _note_local_result(st, verified, why)  # H8 全局本机退避
         _grace_kept[0] = bool(_grace)
