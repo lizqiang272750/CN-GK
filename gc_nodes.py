@@ -168,18 +168,28 @@ def _fetch_one(url):
     lines = [l for l in raw.splitlines() if l and not l.startswith("*")]
     if len(lines) < 2: raise RuntimeError("API 返回异常")
     hdr = lines[0].lstrip("#").split(",")
+    def _int_or(val, default=0):
+        try:
+            s = str(val).strip() if val is not None else ""
+            if not s or s == "-":
+                return default
+            return int(float(s))
+        except Exception:
+            return default
+
     rows = []
     for r in csv.DictReader(io.StringIO("\n".join(lines[1:])), fieldnames=hdr):
         try:
-            cfg_b64 = r.get("OpenVPN_ConfigData_Base64") or ""
-            if not cfg_b64: continue
+            cfg_b64 = (r.get("OpenVPN_ConfigData_Base64") or "").strip()
+            ip_s = (r.get("IP") or "").strip()
+            if not cfg_b64 or not ip_s: continue
             rows.append({
-                "host": r["HostName"], "ip": r["IP"],
-                "hostname": r["HostName"], "operator": r.get("Operator", ""),
-                "score": int(r["Score"]), "ping": int(r["Ping"]),
-                "speed": int(r["Speed"]), "cc": r["CountryShort"],
-                "country": r["CountryLong"], "sessions": int(r["NumVpnSessions"]),
-                "uptime": int(r["Uptime"]), "cfg": cfg_b64,
+                "host": r.get("HostName") or "", "ip": ip_s,
+                "hostname": r.get("HostName") or "", "operator": r.get("Operator") or "",
+                "score": _int_or(r.get("Score"), 0), "ping": _int_or(r.get("Ping"), 200),
+                "speed": _int_or(r.get("Speed"), 0), "cc": r.get("CountryShort") or "",
+                "country": r.get("CountryLong") or "", "sessions": _int_or(r.get("NumVpnSessions"), 0),
+                "uptime": _int_or(r.get("Uptime"), 0), "cfg": cfg_b64,
             })
             # M13：解析 endpoint（port/proto），同 IP 多端口时认端口。
             try:

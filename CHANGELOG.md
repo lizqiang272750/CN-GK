@@ -2,6 +2,10 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## v5.72 — 2027-01-01
+
+**修复 `_fetch_one` 遇 `Ping="-"` 等非数字 CSV 字段静默丢弃整行节点的 Bug**。起因：2027-01-01 排查 A1 推送源 `a1_us.csv`（12 个美国 IP）时发现 `gc_nodes._fetch_one` 只解析出 11 条，`173.79.106.163` 因官方 CSV 中 `Ping` 字段为 `"-"`（家宽禁 Ping 常见）触发 `int(r["Ping"])` 抛异常，被 `except Exception: continue` 静默丢弃；`Score`/`Speed`/`NumVpnSessions`/`Uptime` 同理无保护。修法：①`gc_nodes.py` `_fetch_one` 新增 `_int_or(val, default=0)` 安全数值解析，空值或 `"-"` 等非数字字段回落默认值（`ping` 取中性 `200`，与 `_NODE_NUM_DEFAULTS` 一致；其余取 `0`），只要 `IP` 和 `OpenVPN_ConfigData_Base64` 有效即正常入池参与验证；②`gatecore.py` `VERSION` 升至 `v5.72`。测试：新增 W261。部署走 `upgrade.sh`。
+
 ## v5.71 — 2026-12-30
 
 **淘汰进档案保留冷却时间 + 死透僵尸回池再败不清零 `fails`、不伪造存活时间**。起因：2026-12-30 排查显示 `今日复活/重测(US) 10/116`（档案仅 16 个却高频乒乓重测），且已离线 16.2 天仍挂在官方源的 `50.39.199.184` 每次 `dead` 6 小时到期进池再验败踢回档案时 `fails` 都被清零（显示 `fails=0`），一直白占验证名额。根因：`gc_archive.archive_add_entry` 对新条目写死 `last_probe=0`（首轮跳过冷却）、对 `verified=False` 且缺 `last_ok` 兜底成 `now`（伪造刚活着）、对已有条目无条件重置 `fails=0`。修法：①`gc_archive.py` `archive_add_entry` 对验证失败状态（`verified=False` 且有 `why` 或 `fails>0`）保留 `vt` 作为 `last_probe`（无 `vt` 兜底 `now`，已有条目取较新），正常到期离池（`verified=True`）仍保持 `last_probe=0`；②`verified` 非真且缺 `last_ok` 时不再拿 `now` 冒充 `last_alive`；③更新已有条目时仅在真活过（`verified=True` 或 `vrec.last_ok > 原 last_alive`）才刷新 `last_alive` 并重置旧连败；全程未活过又败的保留原 `last_alive`、`fails` 递增不归零（新进条目也带 `vrec.fails`），便于紧接的 `archive_prune` 清理离线满 6 天且连败达标的僵尸；④`gatecore.py` `VERSION` 升至 `v5.71`。测试：新增 W259–W260。部署走 `upgrade.sh`。

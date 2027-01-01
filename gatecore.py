@@ -23,7 +23,7 @@ import gc_probe
 import gc_tunnel
 import gc_panel
 import gc_archive
-VERSION = "v5.71"
+VERSION = "v5.72"
 
 from gc_common import update_state, emergency_live, emergency_live_from_disk, merged_verify_records, panel_action_begin, panel_action_end, panel_action_stale, panel_action_active, switch_wanted, heartbeat, heartbeat_stale, file_lock, atomic_multi_write, recover_pending_txn, BASE, DATA, API_URLS, POOL_TTL, POOL_MAX, PROBE_INTERVAL_SEC, PROBE_BATCH, TUN_DEV, TUN_DEV_A, TUN_DEV_B, TABLE_A, TABLE_B, FW_MARK_MAIN, FW_MARK_A, FW_MARK_B, DEFAULT_CHAIN, FAV_VERIFY_TTL_SEC, VERIFY_TTL_SEC, EXIT_CHECK_URL, INBOUND_DETAIL_TEXT, p, load_json, save_json, get_config, get_state, set_state, add_event, set_switch, switch_busy, is_oracle_exit, REGISTER_MODE_TTL_SEC, register_mode, register_mode_failed, register_marker_write, register_marker_clear, register_marker_sync, register_fail_closed, exit_country_mismatch, IPQC_MIN_SCORE, blacklist_entries, blacklist_add, blacklist_remove, is_blacklisted, close_session_in_state, conn_stats_score, stability_score, stable_long_score, node_priority_key, upgrade_priority_key, single_conn_sec, ipqc_sort_score, speed_sort_mbps, conn_stats_text, fmt_duration, session_elapsed_sec, is_manual_pick, clear_manual_pick, emergency_status, cooldown_sec_for_why, verified_counts, next_probe_text, PROBE_OK_FRESH_SEC, STATE_ABORT, a1_feed_status, IPQC_CURRENT_DAILY_TTL_SEC
 import gc_alert
