@@ -2,6 +2,10 @@
 
 本仓库是 [Geokkk/gatecore](https://github.com/Geokkk/gatecore) 的维护分支（fork）。上游的改动见上游仓库；这里只记录本分支自己的版本。
 
+## v5.74 — 2027-01-01
+
+**修复主国已验证归零且池内候选全冷却时仍强行回切硬撞死节点 + 后台自动回切未成不挂红框横幅**。起因：2027-01-01 `v5.73` 修准 `verify_status.cc` 后，唤醒了 `v5.59` 原本因 `cc` 缺失而休眠的归零强行回切分支——当池内唯一美国节点已处于失败冷却期时，`_health_tick` 仍每 5 分钟调用 `connect_node(only_cc="US")`，`connect_node` 的归零兜底硬试会无视冷却拿 `geotun1` 撞死节点，失败后在面板顶部写出红色「自动切换全部候选失败，当前连接保持（未断网）」。修法：①`gc_tunnel.py` `_health_tick` 自动回切在 `_primary_ready` 为空且归零时，先核对池内是否存在未排除、未拉黑、不在冷却期内的主国候选；全冷却时直接跳过回切，把空闲槽让给后台验证和档案复活；②`gc_tunnel.py` `_connect_node_impl` 仅在非后台回切（`end_reason != "switchback"`）或断网（`_kept=False`）时写红色 `切换失败` 横幅，后台回切保持当前兜底连接时只记事件日志、不弹红框；③`gatecore.py` `VERSION` 升至 `v5.74`。测试：新增 W264。部署走 `upgrade.sh`。
+
 ## v5.73 — 2027-01-01
 
 **抓取经自家家宽隧道出口绕过甲骨文 IP 过滤 + 修复 `verify_status.cc` 缺失导致回切变慢及非事务写**。起因：2027-01-01 实测确认 VPN Gate 官方 API 按请求来源 IP 分片——E2 甲骨文直连连抓 8 次 `US=0`，同期经本机 `127.0.0.1:18500` 隧道（日本家宽出口 `147.192.140.77`）连抓 5 次每次稳定返回 `US=2`（全新美国节点 `47.155.249.64`、`159.118.158.2`，后者 E2 直连 TCP 55ms 通）；另查明 `_verify_write`/`_fav_verify_write` 未落盘 `cc`，使 `_health_tick` 回切逻辑在 JP 兜底时误把 JP 新鲜徽标当成 US 新鲜徽标，卡在 `5min/10min` 检查节奏而非快速回切。修法：①`gc_nodes.py` 抽 `_parse_vpngate_csv` 共用解析，新增 `_fetch_via_tunnel()` 在当前隧道健康且非注册模式（含失效锁死）时，经本地 SOCKS5 网关并行抓取 `www.vpngate.net/api/iphone/`（HTTPS 443 优先、HTTP 80 回退，20 秒总截止、16MB 上限），结果按官方优先级 `rank=0` 合入；冷启动无隧道、注册模式或网关不可达时静默跳过，不阻塞、不增常驻线程；②`gc_probe.py` `_verify_write` / `_fav_verify_write` 落盘 `"cc"`；③`gc_tunnel.py` `_badge_restart_grace` 与 `_health_tick` 回切优先用记录 `cc` 或池内 `ip→cc`（回切不再把未知 `cc` 默认成选定国），有新鲜主国徽标时回切节奏加密为 `60s/120s`（归零维持 `120s/300s`），`last_switchback` 改为 `gc_common.update_state_fields` 事务写；④`gatecore.py` `VERSION` 升至 `v5.73` 并导出 `_fetch_via_tunnel`。测试：新增 W262–W263。部署走 `upgrade.sh`。

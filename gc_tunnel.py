@@ -2783,8 +2783,9 @@ def _connect_node_impl(cfg, target, cc_hint="", track_switch=False, exclude_ip=N
             gc_common.update_state(_mut_fail)
         if target is None:
             if _kept:
-                set_switch({"ip": "", "cc": ""}, "failed",
-                           "自动切换全部候选失败，当前连接保持（未断网）")
+                if end_reason != "switchback":
+                    set_switch({"ip": "", "cc": ""}, "failed",
+                               "自动切换全部候选失败，当前连接保持（未断网）")
             else:
                 set_switch({"ip": "", "cc": ""}, "failed", "自动切换全部候选失败，当前无可用出口")
         if track_switch and target is not None:
@@ -4365,20 +4366,27 @@ def _health_tick(cfg, ctx):
                     # JP 兜底能坐一整晚。
                     _vs_sb = _st2.get("verify_status") or {}
                     _now_sb = time.time()
-                    _ip_cc_sb = {
-                        (n.get("ip") or ""): (n.get("cc") or "").upper()
-                        for n in (gc_common.pool_ipcc_cached() or [])
-                        if isinstance(n, dict) and n.get("ip")
-                    }
                     try:
                         import gc_nodes as _gcn_sb
                         _fn_sb, = gc_common._bind("fetch_nodes")
                         if _fn_sb is not _gcn_sb.fetch_nodes:
-                            for _n_sb in (_fn_sb() or []):
-                                if isinstance(_n_sb, dict) and _n_sb.get("ip"):
-                                    _ip_cc_sb[_n_sb["ip"]] = (_n_sb.get("cc") or "").upper()
+                            _ip_cc_sb = {
+                                (_n_sb.get("ip") or ""): (_n_sb.get("cc") or "").upper()
+                                for _n_sb in (_fn_sb() or [])
+                                if isinstance(_n_sb, dict) and _n_sb.get("ip")
+                            }
+                        else:
+                            _ip_cc_sb = {
+                                (n.get("ip") or ""): (n.get("cc") or "").upper()
+                                for n in (gc_common.pool_ipcc_cached() or [])
+                                if isinstance(n, dict) and n.get("ip")
+                            }
                     except Exception:
-                        pass
+                        _ip_cc_sb = {
+                            (n.get("ip") or ""): (n.get("cc") or "").upper()
+                            for n in (gc_common.pool_ipcc_cached() or [])
+                            if isinstance(n, dict) and n.get("ip")
+                        }
                     if _cur2.get("ip") and _cur2.get("cc"):
                         _ip_cc_sb[_cur2["ip"]] = (_cur2.get("cc") or "").upper()
                     _sel_fresh_sb = any(
@@ -4391,7 +4399,23 @@ def _health_tick(cfg, ctx):
                     if time.time() - ctx.get("last_switchback_check", 0) >= _sb_gap:
                         ctx["last_switchback_check"] = time.time()
                         if time.time() - float(_st2.get("last_switchback", 0) or 0) >= _sb_cool:
-                            if _primary_ready(_chain2) is not None or not _sel_fresh_sb:
+                            _ready_sb = _primary_ready(_chain2)
+                            _has_noncool_sb = False
+                            if _ready_sb is None and not _sel_fresh_sb:
+                                _excl_sb = _st2.get("excluded") or {}
+                                for _ip_p, _cc_p in _ip_cc_sb.items():
+                                    if not _ip_p or _ip_p == _cur2.get("ip") or _cc_p != _chain2[0]:
+                                        continue
+                                    if float(_excl_sb.get(_ip_p) or 0) > _now_sb:
+                                        continue
+                                    _v_p = _vs_sb.get(_ip_p)
+                                    if is_blacklisted(_ip_p, (_v_p or {}).get("vexit") if isinstance(_v_p, dict) else None):
+                                        continue
+                                    if _record_in_cooldown(_v_p, True, _now_sb):
+                                        continue
+                                    _has_noncool_sb = True
+                                    break
+                            if _ready_sb is not None or _has_noncool_sb:
                                 add_event("主国家 %s 已有可切换节点，自动切回主国家" % _chain2[0])
                                 gc_common.update_state_fields(last_switchback=int(time.time()))
                                 # M6：回切带国家约束+排除当前——只切主国家，

@@ -1411,7 +1411,7 @@ results.append(check("W53 /api/state returns live data consistent with the panel
                      and _data53.get("stats", {}).get("verified_n") == 1
                      and _data53.get("vmap", {}).get("203.0.113.21", {}).get("s") == "ok"
                      and _data53.get("vmap", {}).get("138.64.209.183", {}).get("s") == "ok"
-                     and "v5.73" in _data53.get("ticker", "")
+                     and "v5.74" in _data53.get("ticker", "")
                      and _data53.get("mode_chip") == "智能自动 · US优先",
                      str(_data53)))
 
@@ -3226,7 +3226,7 @@ results.append(check("W122 non-selected cc not ipqc-checked; queue/vmap/panel sh
                      _gate122 == (True, None, None) and _fetch122 == []
                      and (_data122.get("queue", {}).get("rows") or [{}])[0].get("ipqc") == "ipqc 100分"
                      and _data122.get("vmap", {}).get("203.0.113.21", {}).get("ipqc") == "ipqc 100分"
-                     and "ipqc 100分" in _html122 and "v5.73" in _html122,
+                     and "ipqc 100分" in _html122 and "v5.74" in _html122,
                      str((_gate122, _fetch122, _data122.get("queue"), _data122.get("vmap")))))
 
 
@@ -3259,7 +3259,7 @@ results.append(check("W123 current node pinned in queue with ipqc fail shown; re
                      and "不通过" in (_rows123[0].get("ipqc") or "")
                      and "已验证 1 个 · 当前未验证（ipqc 不合格，不计入已验证）+ 冷备 1" in (_data123.get("queue", {}).get("sum") or "")
                      and "203.0.113.22" in _html123 and "当前连接" in _html123
-                     and _block123 is True and "v5.73" in _html123,
+                     and _block123 is True and "v5.74" in _html123,
                      str((_rows123, _data123.get("queue", {}).get("sum"), _block123))))
 
 
@@ -3305,7 +3305,7 @@ results.append(check("W125 blacklisted: no badge, not in queue, api/panel list, 
                      and _data125.get("vmap", {}).get("203.0.113.21", {}).get("s") == "blacklisted"
                      and len(_data125.get("blacklist") or []) == 1
                      and "拉黑当前出口" in _html125 and "拉黑出口" in _html125
-                     and "解除" in _html125 and _block125 is True and "v5.73" in _html125,
+                     and "解除" in _html125 and _block125 is True and "v5.74" in _html125,
                      str((_v125, _rows125, _data125.get("blacklist")))))
 
 # ---------------- W126: v5.42 — archive + manual switch refuse blacklisted ----------------
@@ -3398,7 +3398,7 @@ results.append(check("W129 queue: current pinned, then speed order before durati
                      and "上次连接 2小时0分" in (_rows129[2].get("conn_text") or "")
                      and (_data129.get("current") or {}).get("conn_text") == "1小时2分"
                      and "已连接时长" in _html129 and "未实际连接过" in _html129
-                     and "v5.73" in _html129,
+                     and "v5.74" in _html129,
                      str((_rows129, (_data129.get("current") or {}).get("conn_text")))))
 
 # ---------------- W130: v5.43 — switch commit closes old session; disconnect records ----------------
@@ -3515,7 +3515,7 @@ results.append(check("W133 layout: country+note folded, queue 3-line tags, stati
                      and "已连接 · 隧道已连接" in _html133
                      and "TUNNEL ACTIVE" not in _html133 and ">LIVE<" not in _html133
                      and "id=st-cause" in _html133 and "class=cause" in _html133
-                     and "v5.73" in _html133 and "v5.73" in _data133.get("ticker", ""),
+                     and "v5.74" in _html133 and "v5.74" in _data133.get("ticker", ""),
                      _html133[:800]))
 
 
@@ -3564,7 +3564,7 @@ results.append(check("W134 current card: head state+duration, meta line, 4 metri
                      and "class=cur-actions" in _card134 and "拉黑当前出口" in _card134
                      and "radar" not in _html134 and "m-livechip" not in _html134
                      and "当前隧道</span>" in _card134 and "备用隧道" not in _card134
-                     and "v5.73" in _html134,
+                     and "v5.74" in _html134,
                      _card134[:1200]))
 
 
@@ -3775,7 +3775,7 @@ results.append(check("W139 layout v5.52: stretch align, uniform gap, queue scrol
                      and ".qtag{display:inline-block" in _html138 and "font-size:13.5px" in _html138
                      and "qr.scrollTop=_qst" in _html138
                      and "margin-top:auto" not in _html138
-                     and "v5.73" in _html138
+                     and "v5.74" in _html138
                      and "健康时也会择优切换" in _html138,
                      _html138[:600]))
 
@@ -4036,7 +4036,7 @@ results.append(check("W148 actions beside current IP, no bottom actions row, gen
                      and "/disconnect" in _html138
                      and "padding:26px" in _html138
                      and "clamp(34px,5.6vw,48px)" in _html138
-                     and "v5.73" in _html138,
+                     and "v5.74" in _html138,
                      _html138[:600]))
 
 
@@ -4186,7 +4186,7 @@ if _html151:
     results.append(check("W151e panel emergency banner html itself (bad class)",
                          "id=m-emergency" in _html151 and "alert sw sw-bad' id=m-emergency" in _html151
                          and ("补货验证中" in _html151 or "等待重连，补货暂停" in _html151)
-                         and "冷却最早到期" in _html151 and "v5.73" in _html151))
+                         and "冷却最早到期" in _html151 and "v5.74" in _html151))
 # 择优保位：已验证 ≤2 时不择优（_upgrade_env 默认当前+队首共 2 个已验证）
 e = _upgrade_env()
 del e.state["verify_status"]["203.0.113.21"]  # 只剩当前+队首 2 个已验证
@@ -5563,7 +5563,7 @@ results.append(check("W209 system chip id + api system + ipqc banner element",
                      "id=sys-chip-txt" in _html209 and "异常" in _html209
                      and (_api209.get("system") or {}).get("text") == "异常"
                      and "id=m-ipqc-breaker" in _html209
-                     and "v5.73" in _html209,
+                     and "v5.74" in _html209,
                      str(_api209.get("system"))))
 # W210 补货横幅无活动隧道等待重连（API text 本身）
 _st210 = dict(_st151)
@@ -6593,6 +6593,53 @@ results.append(check("W263 verify_status persists cc; JP fallback uses fast swit
                      and "set_state(_st3)" not in _src_ht263
                      and "update_state_fields(last_switchback=" in _src_ht263,
                      str((_cc_written263, _cur_after263, _sb_after263, _keep263))))
+
+# ---------------- W264: v5.74 全冷却跳过回切 + 后台回切失败不弹红框 ----------------
+e = Env(pool=[JP, US1], dual=True); e.install()
+e.state["cc"] = "US"; e.state["mode"] = "auto"
+e.set_current(JP)
+e.state["current"]["layer"] = {"kind": "fallback", "cc": "JP", "idx": 1}
+_now264 = time.time()
+e.state["verify_status"] = {
+    JP["ip"]: {"verified": True, "vt": _now264, "cc": "JP", "vexit": JP["ip"]},
+    US1["ip"]: {"verified": False, "vt": _now264 - 30, "why": "node_noresponse", "fails": 1, "cc": "US"},
+}
+e.tun.ok_ips = {JP["ip"]}; e.tun.exit_ok_ips = {JP["ip"]}
+gc._health_tick({}, {"last_watch": _now264, "last_fav": _now264,
+                     "last_switchback_check": 0, "last_upgrade_check": _now264})
+_starts264_a = [ev for ev in e.tun.log if ev[0] == "start_idle"]
+_sw264_a = e.state.get("switch")
+
+# (2) 非冷却回切失败保持当前 JP：尝试一次并记冷却，但不写红色 switch.status=failed 横幅
+e.state["verify_status"] = {
+    JP["ip"]: {"verified": True, "vt": _now264, "cc": "JP", "vexit": JP["ip"]},
+}
+e.state["last_switchback"] = 0
+e.state["switch"] = None
+e.tun.log = []
+gc._health_tick({}, {"last_watch": _now264, "last_fav": _now264,
+                     "last_switchback_check": 0, "last_upgrade_check": _now264})
+_starts264_b = [ev[2] for ev in e.tun.log if ev[0] == "start_idle"]
+_us_rec264_b = (e.state.get("verify_status") or {}).get(US1["ip"]) or {}
+_sw264_b = e.state.get("switch") or {}
+_cur264_b = (e.state.get("current") or {}).get("ip")
+
+# (3) 真正的故障切换（非 switchback）全部候选失败时即使保持当前连接仍弹红框
+e.state["switch"] = None
+e.state["verify_status"] = {
+    JP["ip"]: {"verified": True, "vt": _now264, "cc": "JP", "vexit": JP["ip"]},
+}
+_r264_c = gc.connect_node({}, None, "US", only_cc="US", end_reason="health_fail")
+_sw264_c = e.state.get("switch") or {}
+results.append(check("W264 all-cooldown switchback skipped; bg switchback hides red banner; fault switch still shows it",
+                     len(_starts264_a) == 0 and not _sw264_a
+                     and _starts264_b == [US1["ip"]]
+                     and _cur264_b == JP["ip"]
+                     and _us_rec264_b.get("verified") is False
+                     and _sw264_b.get("status") != "failed"
+                     and _r264_c == "kept_current"
+                     and _sw264_c.get("status") == "failed",
+                     str((_starts264_a, _sw264_a, _starts264_b, _cur264_b, _us_rec264_b, _sw264_b, _r264_c, _sw264_c))))
 
 print()
 print("ALL PASS" if all(results) else "SOME FAILED (%d/%d)" % (sum(results), len(results)))
